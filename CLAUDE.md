@@ -49,6 +49,13 @@ Les 3 versions partagent le même code source (monorepo Expo). Les fichiers `.we
 - PKCE flow sur mobile, implicit flow sur web (détecté automatiquement)
 - Logs détaillés via objet `authLog` dans AuthContext (utile pour debugging)
 - Cold-start deep link géré pour le retour OAuth sur Android
+- **Gardes de navigation** (pièges connus) :
+  - `login` est la route initiale de la pile : l'écran reste monté **sous** l'app une fois connecté. Sa redirection
+    vers `/(tabs)` ne s'exécute donc que lorsqu'il est l'écran affiché (`useIsFocused`). Sans ce garde, chaque
+    changement de réseau (signal perdu / retrouvé) ramenait l'utilisateur à l'accueil — formulaire de prise fermé.
+  - `(tabs)/_layout.tsx` attend de connaître l'état du réseau (`isConnected !== null`) avant de renvoyer un
+    utilisateur déjà connu vers le login ; sinon l'accès hors-ligne depuis le login bouclait (login ↔ onglets).
+  - Règle générale : un écran qui redirige dans un `useEffect` dépendant du réseau doit vérifier qu'il est affiché.
 
 ---
 

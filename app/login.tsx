@@ -1,3 +1,4 @@
+import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import {
@@ -22,6 +23,7 @@ export default function LoginScreen() {
   const { session, initializing, cachedUserId, signInWithGoogle, signInWithFacebook, signInWithEmail } = useAuth();
   const { t } = useSettings();
   const isConnected = useNetworkStatus();
+  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
 
   const [loading, setLoading] = useState(false);
@@ -31,6 +33,12 @@ export default function LoginScreen() {
   const DEV_PASSWORD = 'TestPeche2024!';
 
   useEffect(() => {
+    // Cet écran est la route initiale de la pile : il reste monté SOUS l'app une
+    // fois connecté. Il ne doit rediriger que lorsqu'il est l'écran affiché —
+    // sinon chaque changement de réseau (signal perdu / retrouvé) relançait la
+    // redirection et ramenait l'utilisateur à l'accueil, même au milieu de la
+    // saisie d'une prise.
+    if (!isFocused) return;
     if (initializing) return;
     if (session) {
       router.replace('/(tabs)');
@@ -41,7 +49,7 @@ export default function LoginScreen() {
     if (isConnected === false && cachedUserId) {
       router.replace('/(tabs)');
     }
-  }, [initializing, session, isConnected, cachedUserId]);
+  }, [isFocused, initializing, session, isConnected, cachedUserId]);
 
   const handleGoogleLogin = async () => {
     if (loading) return;
