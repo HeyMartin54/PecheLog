@@ -555,6 +555,39 @@ units_temp (C|F), units_weight (lb|kg), units_length (in|cm)
 
 ---
 
+## 🛠 Appliquer un changement sur Supabase (procédure)
+
+Projet Supabase : `qgkwbjnqzhcesxtucrvt`. C'est la **base réelle** de l'utilisateur (ses prises) : il n'existe
+**pas de base d'essai**. L'utilisateur ne veut pas exécuter de SQL à la main : quand une session dispose d'un
+accès (connecteur Supabase, ou jeton d'accès enregistré sur l'environnement), l'assistant applique lui-même
+les scripts — en respectant ces règles, quel que soit l'outil :
+
+1. **Scripts versionnés seulement** : tout changement de schéma est un fichier de `supabase/`, additif et
+   rejouable, déjà poussé sur la branche. Pas de SQL improvisé qui modifie le schéma.
+2. **Essai à blanc d'abord** : exécuter le script dans une transaction **annulée** pour prouver qu'il s'applique
+   au schéma réel. Les scripts portent leur propre `begin; … commit;` : pour l'essai, remplacer le `commit;`
+   final par `rollback;`. Avec un outil de migration qui ouvre sa propre transaction, retirer ces deux lignes.
+3. **Appliquer**, puis **vérifier** par des requêtes en lecture seule (tables, policies, fonctions, droits) et
+   rapporter le résultat tel quel.
+4. **Ne jamais exécuter `supabase/reset_database.sql`** sur ce projet (il détruit toutes les données), ni aucune
+   instruction destructrice (`DROP TABLE`, `TRUNCATE`, `DELETE` / `UPDATE` de masse) sans demande explicite de
+   l'utilisateur dans la conversation.
+5. Ne pas créer, mettre en pause ni supprimer de projet Supabase ; ne pas modifier les réglages d'authentification.
+6. **Secrets** (clés d'API d'IA, etc.) : jamais dans le chat ni dans le dépôt. L'utilisateur les saisit lui-même
+   dans Supabase (Edge Functions › Secrets).
+7. Mettre à jour le tableau ci-dessous après chaque application.
+
+| Script | État sur le projet réel |
+|--------|-------------------------|
+| `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ⏳ **pas encore appliqué** (15 décembre 2026) |
+
+Après `lure_catalog_migration.sql` :
+- ajouter l'utilisateur à `app_admins` (lire son `id` dans `auth.users` ; s'il y a plusieurs comptes, demander lequel) ;
+- vérifier que le bucket `catch-media` est public et que l'envoi sous `lures/<userId>/…` est permis par ses policies ;
+- exécuter les requêtes de vérification données à la fin du script.
+
+---
+
 ## 🌐 Variables d'environnement
 
 | Variable | Obligatoire | Usage |
