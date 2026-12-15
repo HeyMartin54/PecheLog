@@ -16,21 +16,14 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import LureFormModal from '@/components/LureFormModal';
 import LurePicker from '@/components/LurePicker';
-import {
-  createUserLure,
-  loadLuresWithCache,
-  setCachedLures,
-  type UserLure,
-} from '@/lib/lureStorage';
+import type { UserLure } from '@/lib/lureStorage';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
 import { reverseGeocodeLakeName } from '@/lib/hooks/useLocation';
 import { getPositionSafe } from '@/lib/locationSafe';
 import { isOnline } from '@/lib/net';
 import { SPECIES_CONFIG } from '@/lib/species';
 import { colors, radius, spacing, typography } from '@/lib/theme';
-import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import {
   addFrequentCompanions,
@@ -46,7 +39,6 @@ import {
 export default function PlanTripScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { user } = useAuth();
   const { t } = useSettings();
   const { mode } = useLocalSearchParams<{ mode?: string }>();
   const isEditMode = mode === 'edit';
@@ -59,8 +51,6 @@ export default function PlanTripScreen() {
   const [frequentCompanions, setFrequentCompanions] = useState<string[]>([]);
   const [luresSelected, setLuresSelected] = useState<string[]>([]);
   const [showLurePicker, setShowLurePicker] = useState(false);
-  const [showLureForm, setShowLureForm] = useState(false);
-  const [userLures, setUserLures] = useState<UserLure[]>([]);
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [locationLoading, setLocationLoading] = useState(false);
@@ -72,11 +62,6 @@ export default function PlanTripScreen() {
   const [editHadLakes, setEditHadLakes] = useState(false);
 
   const companionInputRef = useRef<TextInput>(null);
-
-  useEffect(() => {
-    if (!user?.id) return;
-    loadLuresWithCache(user.id).then(setUserLures);
-  }, [user?.id]);
 
   // Load frequent companions, then either active trip (edit) or prefill (relaunch) or GPS
   useEffect(() => {
@@ -417,30 +402,15 @@ export default function PlanTripScreen() {
         </TouchableOpacity>
       </View>
 
-      {/* ── Lure picker modal ───────────────────────────────────────── */}
+      {/* ── Lure picker modal ─────────────────────────────────────────
+          Le sélecteur lit lui-même la boîte à leurres et gère « Créer un nouveau
+          leurre » : le leurre créé revient par onSelect, donc est coché. */}
       <LurePicker
         visible={showLurePicker}
         selectedLureName={null}
         selectedLureNames={luresSelected}
-        userLures={userLures}
         onSelect={handleLureConfirm}
-        onCreateNew={() => { setShowLurePicker(false); setShowLureForm(true); }}
         onClose={() => setShowLurePicker(false)}
-      />
-      <LureFormModal
-        visible={showLureForm}
-        onSave={async (data) => {
-          if (!user?.id) return;
-          setShowLureForm(false);
-          const created = await createUserLure(user.id, data);
-          if (created) {
-            const updated = [...userLures, created].sort((a, b) => a.name.localeCompare(b.name));
-            setUserLures(updated);
-            await setCachedLures(user.id, updated);
-            setLuresSelected((prev) => [...prev, created.name]);
-          }
-        }}
-        onClose={() => setShowLureForm(false)}
       />
     </KeyboardAvoidingView>
   );

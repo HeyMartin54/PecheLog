@@ -1,9 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   Image,
   StyleSheet,
@@ -14,126 +13,75 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import LureFormModal from '@/components/LureFormModal';
-import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
-import {
-  createUserLure,
-  deleteUserLure,
-  loadLuresWithCache,
-  setCachedLures,
-  updateUserLure,
-  type UserLure,
-} from '@/lib/lureStorage';
-import { supabase } from '@/lib/supabase';
+import { notify } from '@/lib/dialogs';
+import { lureOutcomeNotice, useLureBox, type LureOutcome } from '@/lib/hooks/useLureBox';
+import { lurePhotoUrl } from '@/lib/lureCatalog';
+import { formatLureSpecs, type CatalogLure, type LureDraft } from '@/lib/lureSpecs';
+import type { UserLure } from '@/lib/lureStorage';
+import { isOnline } from '@/lib/net';
 import { colors, radius, spacing, typography } from '@/lib/theme';
-import { uploadLureMedia } from '@/lib/uploadLureMedia';
+
+// ─── Mes leurres (ma boîte) ───────────────────────────────────────────────────
+// Liste de MA boîte (disponible hors-ligne). Toucher un leurre ouvre son détail ;
+// « + » crée un leurre ; « Catalogue commun » cherche dans les fiches partagées.
 
 export default function MyLuresScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { user } = useAuth();
   const { t } = useSettings();
+  const box = useLureBox();
+  const { refresh } = box;
 
-  const [lures, setLures] = useState<UserLure[]>([]);
-  const [loading, setLoading] = useState(true);
   const [formVisible, setFormVisible] = useState(false);
-  const [editingLure, setEditingLure] = useState<UserLure | undefined>(undefined);
 
-  const load = useCallback(async () => {
-    if (!user?.id) return;
-    setLoading(true);
-    const result = await loadLuresWithCache(user.id);
-    setLures(result);
-    setLoading(false);
-  }, [user?.id]);
+  // À chaque retour sur l'écran : relire la boîte (au plus une fois toutes les 15 s).
+  useFocusEffect(
+    useCallback(() => {
+      void refresh();
+    }, [refresh]),
+  );
 
-  useEffect(() => {
-    load();
-  }, [load]);
+  const catalogEnabled = box.catalogAvailable !== false;
 
-  const openCreate = () => {
-    setEditingLure(undefined);
-    setFormVisible(true);
-  };
-
-  const openEdit = (lure: UserLure) => {
-    setEditingLure(lure);
-    setFormVisible(true);
-  };
-
-  const resolvePhotoUrl = async (
-    localPhotoUri: string | null | undefined,
-    existingPhotoUrl: string | null | undefined,
-    userId: string,
-  ): Promise<string | null> => {
-    if (localPhotoUri === null) return null;
-    if (localPhotoUri === undefined) return existingPhotoUrl ?? null;
-    if (localPhotoUri.startsWith('https://')) return localPhotoUri;
-    try {
-      const { storagePath } = await uploadLureMedia(localPhotoUri, userId);
-      const { data: urlData } = supabase.storage.from('catch-media').getPublicUrl(storagePath);
-      return urlData.publicUrl;
-    } catch {
-      Alert.alert(t('lures.photoWarnTitle'), t('lures.photoWarnBody'));
-      return existingPhotoUrl ?? null;
-    }
-  };
-
-  const handleSave = async (data: {
-    name: string;
-    size: string | null;
-    color: string | null;
-    notes: string | null;
-    localPhotoUri: string | null | undefined;
-  }) => {
-    if (!user?.id) return;
-    setFormVisible(false);
-
-    const { localPhotoUri, ...lureData } = data;
-    const photo_url = await resolvePhotoUrl(localPhotoUri, editingLure?.photo_url, user.id);
-
-    if (editingLure) {
-      const ok = await updateUserLure(editingLure.id, { ...lureData, photo_url });
-      if (!ok) {
-        Alert.alert(t('common.error'), t('lures.editError'));
-        return;
-      }
-      const updated = lures.map((l) =>
-        l.id === editingLure.id ? { ...l, ...lureData, photo_url } : l,
-      );
-      setLures(updated);
-      await setCachedLures(user.id, updated);
-    } else {
-      const created = await createUserLure(user.id, { ...lureData, photo_url });
-      if (!created) {
-        Alert.alert(t('common.error'), t('lures.createError'));
-        return;
-      }
-      const updated = [...lures, created].sort((a, b) => a.name.localeCompare(b.name));
-      setLures(updated);
-      await setCachedLures(user.id, updated);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!editingLure || !user?.id) return;
-    setFormVisible(false);
-    const ok = await deleteUserLure(editingLure.id);
-    if (!ok) {
-      Alert.alert(t('common.error'), t('lures.deleteError'));
+  const openCreate = async () => {
+    if (!box.canWrite) {
+      notify(t('lureBox.fail.no_session.title'), t('lureBox.fail.no_session.body'));
       return;
     }
-    const updated = lures.filter((l) => l.id !== editingLure.id);
-    setLures(updated);
-    await setCachedLures(user.id, updated);
+    if (!(await isOnline())) {
+      notify(t('lureBox.fail.offline.title'), t('lureBox.fail.offline.body'));
+      return;
+    }
+    setFormVisible(true);
   };
 
+  const finishCreate = (outcome: LureOutcome): boolean => {
+    const notice = lureOutcomeNotice(outcome, t);
+    if (notice) notify(notice.title, notice.body);
+    if (!outcome.ok) return false;
+    setFormVisible(false);
+    return true;
+  };
+
+  const handleCreate = async (draft: LureDraft) => finishCreate(await box.createLure(draft));
+  const handleUseExisting = async (lure: CatalogLure) => finishCreate(await box.addFromCatalog(lure.id));
+
   const renderItem = ({ item }: { item: UserLure }) => {
-    const subtitle = [item.size, item.color].filter(Boolean).join(' · ');
+    const photo = lurePhotoUrl(item);
+    const specs = formatLureSpecs(item.catalog, t);
+    const subtitle = item.catalog
+      ? (item.catalog.category ?? '')
+      : [item.size, item.color].filter(Boolean).join(' · ');
+    const isPrivate = !item.catalog_lure_id;
     return (
-      <TouchableOpacity style={styles.row} onPress={() => openEdit(item)} activeOpacity={0.8}>
-        {item.photo_url ? (
-          <Image source={{ uri: item.photo_url }} style={styles.lurePhoto} resizeMode="cover" />
+      <TouchableOpacity
+        style={styles.row}
+        onPress={() => router.push({ pathname: '/lure-detail', params: { userLureId: item.id } })}
+        activeOpacity={0.8}
+      >
+        {photo ? (
+          <Image source={{ uri: photo }} style={styles.lurePhoto} resizeMode="cover" />
         ) : (
           <View style={styles.lureIcon}>
             <Text style={styles.lureIconText}>🪝</Text>
@@ -144,14 +92,37 @@ export default function MyLuresScreen() {
           {!!subtitle && (
             <Text style={styles.rowSubtitle} numberOfLines={1}>{subtitle}</Text>
           )}
+          {!!specs && (
+            <Text style={styles.rowSpecs} numberOfLines={1}>{specs}</Text>
+          )}
           {!!item.notes && (
             <Text style={styles.rowNotes} numberOfLines={1}>{item.notes}</Text>
           )}
         </View>
+        {isPrivate && catalogEnabled && (
+          <View style={styles.privateBadge}>
+            <Text style={styles.privateBadgeText}>{t('lureDetail.private')}</Text>
+          </View>
+        )}
         <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
       </TouchableOpacity>
     );
   };
+
+  const catalogEntry = catalogEnabled ? (
+    <TouchableOpacity
+      style={styles.catalogEntry}
+      onPress={() => router.push('/lure-catalog')}
+      activeOpacity={0.8}
+    >
+      <Text style={styles.catalogEntryIcon}>🌐</Text>
+      <View style={styles.rowInfo}>
+        <Text style={styles.catalogEntryTitle}>{t('catalog.title')}</Text>
+        <Text style={styles.rowNotes} numberOfLines={2}>{t('lures.catalogEntrySub')}</Text>
+      </View>
+      <Ionicons name="chevron-forward" size={18} color={colors.accent} />
+    </TouchableOpacity>
+  ) : null;
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
@@ -161,40 +132,44 @@ export default function MyLuresScreen() {
           onPress={() => router.back()}
           style={styles.backBtn}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          accessibilityRole="button"
+          accessibilityLabel={t('common.back')}
         >
           <Ionicons name="chevron-back" size={22} color={colors.textPrimary} />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>{t('settings.myLures')}</Text>
         <TouchableOpacity
-          onPress={openCreate}
+          onPress={() => void openCreate()}
           style={styles.addBtn}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          accessibilityRole="button"
+          accessibilityLabel={t('lures.create')}
         >
           <Ionicons name="add" size={24} color={colors.accent} />
         </TouchableOpacity>
       </View>
 
-      {loading ? (
+      {box.loading ? (
         <View style={styles.centered}>
           <ActivityIndicator color={colors.accent} />
         </View>
       ) : (
         <FlatList
-          data={lures}
+          data={box.lures}
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
           contentContainerStyle={[
             styles.listContent,
             { paddingBottom: spacing.lg + insets.bottom },
-            lures.length === 0 && styles.listEmpty,
           ]}
           showsVerticalScrollIndicator={false}
+          ListHeaderComponent={catalogEntry}
           ListEmptyComponent={
             <View style={styles.emptyState}>
               <Text style={styles.emptyIcon}>🎣</Text>
               <Text style={styles.emptyTitle}>{t('lures.empty')}</Text>
               <Text style={styles.emptySubtitle}>{t('lures.emptySub')}</Text>
-              <TouchableOpacity style={styles.emptyCreateBtn} onPress={openCreate} activeOpacity={0.8}>
+              <TouchableOpacity style={styles.emptyCreateBtn} onPress={() => void openCreate()} activeOpacity={0.8}>
                 <Text style={styles.emptyCreateBtnText}>{t('lures.create')}</Text>
               </TouchableOpacity>
             </View>
@@ -204,9 +179,9 @@ export default function MyLuresScreen() {
 
       <LureFormModal
         visible={formVisible}
-        lure={editingLure}
-        onSave={handleSave}
-        onDelete={editingLure ? handleDelete : undefined}
+        catalogEnabled={catalogEnabled}
+        onSave={handleCreate}
+        onUseExisting={handleUseExisting}
         onClose={() => setFormVisible(false)}
       />
     </View>
@@ -253,10 +228,27 @@ const styles = StyleSheet.create({
   listContent: {
     padding: spacing.lg,
     gap: spacing.sm,
+    flexGrow: 1,
   },
-  listEmpty: {
-    flex: 1,
-    justifyContent: 'center',
+  catalogEntry: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.accentStrong,
+    backgroundColor: colors.accentSubtle,
+  },
+  catalogEntryIcon: {
+    fontSize: 24,
+  },
+  catalogEntryTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.accent,
   },
   row: {
     flexDirection: 'row',
@@ -289,6 +281,7 @@ const styles = StyleSheet.create({
   },
   rowInfo: {
     flex: 1,
+    minWidth: 0,
     gap: 2,
   },
   rowName: {
@@ -298,14 +291,32 @@ const styles = StyleSheet.create({
   },
   rowSubtitle: {
     fontSize: 12,
+    color: colors.textMuted,
+  },
+  rowSpecs: {
+    fontSize: 12,
     color: colors.accent,
   },
   rowNotes: {
     fontSize: 12,
     color: colors.textMuted,
   },
+  privateBadge: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderRadius: radius.full,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface2,
+  },
+  privateBadgeText: {
+    fontSize: 11,
+    color: colors.textMuted,
+  },
   emptyState: {
+    flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
     paddingVertical: spacing.xxxl,
     gap: spacing.md,
   },

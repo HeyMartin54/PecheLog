@@ -51,12 +51,12 @@ CREATE TRIGGER on_auth_user_created
   FOR EACH ROW EXECUTE FUNCTION handle_new_user();
 ```
 
-### user_lures — Leurres personnalisés par utilisateur
+### user_lures — Ma boîte à leurres (privée, par utilisateur)
 ```sql
 CREATE TABLE user_lures (
   id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id     UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
-  name        TEXT NOT NULL,
+  name        TEXT NOT NULL,          -- « mon nom pour ce leurre » : c'est ce texte que catches.lure enregistre
   size        TEXT,
   color       TEXT,
   notes       TEXT,
@@ -69,6 +69,77 @@ CREATE POLICY "user_lures_own" ON user_lures
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
 ```
+
+Colonnes ajoutées par les migrations (dossier `supabase/`) :
+
+| Colonne | Ajoutée par | Rôle |
+|---------|-------------|------|
+| `photo_url TEXT` | `add_lure_photo_migration.sql` | ma photo du leurre (URL publique du bucket `catch-media`) |
+| `catalog_lure_id UUID` → `lure_catalog(id)` | `lure_catalog_migration.sql` | fiche du catalogue commun liée (NULL = leurre privé) |
+
+`UNIQUE (user_id, catalog_lure_id)` : une même fiche n'est qu'une fois dans une boîte.
+
+### Catalogue commun de leurres ✅ (utilisé par le client) — `supabase/lure_catalog_migration.sql`
+
+> **Le script fait foi** — il n'est pas recopié ici (≈ 600 lignes). L'exécuter une fois dans
+> Supabase > SQL Editor > New query > Run. Il est ré-exécutable et tient dans une seule transaction :
+> s'il échoue, rien n'est modifié. Il ne touche ni `catches`, ni `trips`, ni `catch_media`.
+
+**`lure_catalog`** — une fiche = un produit (marque + modèle + grosseur + couleur), commune à tous.
+
+| Colonnes | Détail |
+|----------|--------|
+| `brand`, `model` (obligatoire), `size_label`, `color_name` | identité saisie |
+| `display_name`, `identity_key`, `search_text` | **calculées par un trigger** à chaque écriture. `identity_key` = nom sans accents, casse, espaces ni ponctuation → index **unique parmi les fiches actives** (garde anti-doublon) |
+| `category` | une des 9 catégories (valeurs françaises, `LURE_CATEGORIES` côté client) |
+| `depth_min_m`, `depth_max_m` | profondeur visée, **mètres**, 0–150 |
+| `speed_min_kmh`, `speed_max_kmh` | vitesse de traîne, **km/h**, 0–40 |
+| `target_species TEXT[]` | espèces ciblées (12 max) |
+| `usage_notes` | conseil d'utilisation (600 caractères max) |
+| `specs_source` (`user`/`ai`), `specs_verified` | origine des caractéristiques ; `false` = « IA – à vérifier » (Phase 2) |
+| `photo_path` | chemin dans le bucket `catch-media` (`lures/<userId>/<fichier>`), **jamais une URL** |
+| `created_by`, `status` (`active`/`merged`/`hidden`), `merged_into`, dates | propriété et modération |
+
+Droits (RLS + privilèges par colonne) :
+- **Lecture** : utilisateurs connectés ; une fiche `hidden` n'est visible que de son créateur et de l'admin.
+- **Création** : aucun `INSERT` direct — uniquement par `publish_lure`.
+- **Modification** : le créateur ou un administrateur, et seulement les colonnes métier
+  (jamais `created_by`, `status`, `merged_into`).
+- **Suppression** : aucune. L'administrateur masque ou fusionne.
+
+**`app_admins(user_id)`** — administrateurs du catalogue. Aucune policy : invisible pour l'app, gérée
+depuis le SQL Editor. Séparée de `profiles` exprès (un utilisateur peut modifier son propre profil).
+
+**Fonctions** (SECURITY DEFINER, `search_path` vide, vérifications explicites — même style que `redeem_zone_code`) :
+
+| Fonction | Rôle |
+|----------|------|
+| `is_admin()` | vrai si l'appelant est dans `app_admins` |
+| `publish_lure(p_payload jsonb)` | retrouve la fiche par `identity_key` ou la crée, puis l'ajoute à ma boîte (ou relie un de mes leurres privés, dont le nom est conservé) — une seule transaction. Retourne `{ was_existing, box_existing, user_lure, catalog }` |
+| `add_lure_to_box(p_lure_id uuid)` | ajoute une fiche existante à ma boîte ; suit les fusions ; relie un leurre privé du même nom au lieu de le dupliquer |
+| `merge_lures(p_from uuid, p_into uuid)` | **admin** : fusionne un doublon dans la fiche à garder et re-pointe les boîtes |
+| `lure_norm(text)`, `lure_display_name(...)` | normalisation et nom affiché (reproduites à l'identique dans `lib/lureSpecs.ts`) |
+
+**Après le script — une fois, à la main** (remplacer le courriel par celui de son compte) :
+```sql
+-- Se nommer administrateur du catalogue
+insert into public.app_admins (user_id)
+select id from auth.users where email = 'ton-courriel@exemple.com'
+on conflict do nothing;
+
+-- Vérifier
+select count(*) as fiches from public.lure_catalog;   -- 0 au départ
+select count(*) as admins from public.app_admins;     -- 1
+```
+
+**Modération** (au besoin, depuis le SQL Editor) :
+```sql
+update public.lure_catalog set status = 'hidden' where id = '<id>';   -- masquer une fiche
+select public.merge_lures('<id du doublon>', '<id à garder>');        -- fusionner deux fiches
+```
+
+> L'ancienne table `lures` (`supabase/lures_migration.sql`, 80 leurres pré-remplis) n'est lue par aucun
+> écran : elle est **dépréciée** et peut rester en place.
 
 ### trips — Voyages de pêche
 ```sql
@@ -478,10 +549,18 @@ ALTER TABLE catches ADD COLUMN IF NOT EXISTS trip_id TEXT;
 ```sql
 -- Créer le bucket pour les photos/vidéos (dans Supabase Dashboard > Storage)
 -- Nom : catch-media
--- Public : false
+-- Public : true  (voir la note ci-dessous)
 -- Taille max : 50MB
 -- Types acceptés : image/jpeg, image/png, image/heic, video/mp4, video/quicktime
 ```
+
+> **Bucket public requis.** L'app affiche les photos par **URL publique** (`getPublicUrl`) : photos de prises
+> (`catch-detail.tsx`), photos de leurres (`user_lures.photo_url`) et photo de référence des fiches du catalogue
+> (`lure_catalog.photo_path`, vue par les autres utilisateurs). Avec un bucket privé, aucune de ces photos ne
+> s'affiche. Conséquence à connaître : une photo est lisible par quiconque en possède l'adresse (adresse longue
+> et non devinable, mais pas un contrôle d'accès).
+>
+> Dossiers utilisés : `<userId>/…` pour les médias de prises, `lures/<userId>/…` pour les photos de leurres.
 
 ---
 

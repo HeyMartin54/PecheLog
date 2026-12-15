@@ -12,6 +12,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { AuthProvider } from '@/contexts/AuthContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { SettingsProvider } from '@/contexts/SettingsContext';
+import { refreshLureBox } from '@/lib/hooks/useLureBox';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { trySyncOfflineCatches } from '@/lib/offlineSync';
 
@@ -73,6 +74,8 @@ function SyncManager() {
     const ready = isConnected === true && !!user?.id;
     if (ready && !prevReady.current) {
       trySyncOfflineCatches(user!.id);
+      // Même moment pour relire la boîte à leurres (fiches modifiées pendant l'absence de signal).
+      refreshLureBox(user!.id);
     }
     prevReady.current = ready;
   }, [isConnected, user?.id]);
@@ -96,6 +99,8 @@ function RootLayoutNav() {
               <Stack.Screen name="catch-detail" options={{ headerShown: false }} />
               <Stack.Screen name="plan-trip" options={{ headerShown: false }} />
               <Stack.Screen name="my-lures" options={{ headerShown: false }} />
+              <Stack.Screen name="lure-detail" options={{ headerShown: false }} />
+              <Stack.Screen name="lure-catalog" options={{ headerShown: false }} />
               <Stack.Screen name="my-species" options={{ headerShown: false }} />
               <Stack.Screen name="log-catch" options={{ headerShown: false }} />
               <Stack.Screen name="modal" options={{ presentation: 'modal' }} />

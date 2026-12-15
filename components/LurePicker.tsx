@@ -1,7 +1,8 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   FlatList,
   Image,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   StyleSheet,
@@ -9,20 +10,32 @@ import {
   TextInput,
   TouchableOpacity,
   View,
-  KeyboardAvoidingView,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { colors, radius, spacing, typography } from '@/lib/theme';
+
+import LureFormModal from '@/components/LureFormModal';
 import { useSettings } from '@/contexts/SettingsContext';
+import { notify } from '@/lib/dialogs';
+import { lureOutcomeNotice, useLureBox, type LureOutcome } from '@/lib/hooks/useLureBox';
+import { lurePhotoUrl } from '@/lib/lureCatalog';
+import { formatLureSpecs, normalizeLureText, type CatalogLure, type LureDraft } from '@/lib/lureSpecs';
 import type { UserLure } from '@/lib/lureStorage';
+import { isOnline } from '@/lib/net';
+import { colors, radius, spacing, typography } from '@/lib/theme';
+
+// ─── Sélecteur de leurre ──────────────────────────────────────────────────────
+// Liste MA boîte (lue du cache : fonctionne hors-ligne) avec, sous chaque leurre,
+// ses caractéristiques (profondeur · vitesse · espèces). « Créer un nouveau
+// leurre » ouvre le formulaire par-dessus ; le leurre créé est sélectionné.
+// Utilisé par le formulaire de prise, le voyage, la planification et le détail.
 
 type Props = {
   visible: boolean;
+  /** Sélection simple : le nom du leurre choisi. */
   selectedLureName: string | null;
+  /** Sélection multiple (planification) : le sélecteur reste ouvert après un choix. */
   selectedLureNames?: string[];
-  userLures: UserLure[];
   onSelect: (lure: UserLure) => void;
-  onCreateNew: () => void;
   onClose: () => void;
 };
 
@@ -30,45 +43,108 @@ export default function LurePicker({
   visible,
   selectedLureName,
   selectedLureNames,
-  userLures,
   onSelect,
-  onCreateNew,
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
   const { t } = useSettings();
+  const box = useLureBox();
   const [search, setSearch] = useState('');
+  const [showForm, setShowForm] = useState(false);
+
+  const isMulti = selectedLureNames != null;
 
   const handleClose = useCallback(() => {
     setSearch('');
+    setShowForm(false);
     onClose();
   }, [onClose]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return userLures;
-    return userLures.filter(
-      (l) =>
-        l.name.toLowerCase().includes(q) ||
-        (l.color ?? '').toLowerCase().includes(q) ||
-        (l.size ?? '').toLowerCase().includes(q),
-    );
-  }, [userLures, search]);
+  // Texte de recherche de chaque leurre : nom, grosseur, couleur, fiche, catégorie, espèces.
+  const haystacks = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const l of box.lures) {
+      map.set(
+        l.id,
+        normalizeLureText(
+          [
+            l.name,
+            l.size,
+            l.color,
+            l.catalog?.display_name,
+            l.catalog?.category,
+            ...(l.catalog?.target_species ?? []),
+          ]
+            .filter(Boolean)
+            .join(' '),
+        ),
+      );
+    }
+    return map;
+  }, [box.lures]);
 
+  const filtered = useMemo(() => {
+    const terms = normalizeLureText(search).split(' ').filter(Boolean);
+    if (terms.length === 0) return box.lures;
+    return box.lures.filter((l) => {
+      const haystack = haystacks.get(l.id) ?? '';
+      return terms.every((term) => haystack.includes(term));
+    });
+  }, [box.lures, haystacks, search]);
+
+  // ── Création depuis le sélecteur ──────────────────────────────────────────
+  const openCreate = async () => {
+    if (!box.canWrite) {
+      notify(t('lureBox.fail.no_session.title'), t('lureBox.fail.no_session.body'));
+      return;
+    }
+    if (!(await isOnline())) {
+      notify(t('lureBox.fail.offline.title'), t('lureBox.fail.offline.body'));
+      return;
+    }
+    setShowForm(true);
+  };
+
+  /** Après une création / un ajout : avertit si besoin, puis sélectionne le leurre. */
+  const finishCreate = (outcome: LureOutcome): boolean => {
+    const notice = lureOutcomeNotice(outcome, t);
+    if (notice) notify(notice.title, notice.body);
+    if (!outcome.ok) return false;
+    setShowForm(false);
+    if (isMulti) {
+      // onSelect bascule la sélection : ne pas désélectionner un leurre déjà choisi.
+      if (!selectedLureNames.includes(outcome.lure.name)) onSelect(outcome.lure);
+    } else {
+      onSelect(outcome.lure);
+      handleClose();
+    }
+    return true;
+  };
+
+  const handleCreate = async (draft: LureDraft) => finishCreate(await box.createLure(draft));
+  const handleUseExisting = async (catalogLure: CatalogLure) =>
+    finishCreate(await box.addFromCatalog(catalogLure.id));
+
+  // ── Liste ─────────────────────────────────────────────────────────────────
   const renderItem = useCallback(
     ({ item }: { item: UserLure }) => {
       const isSelected = selectedLureNames != null
         ? selectedLureNames.includes(item.name)
         : selectedLureName === item.name;
-      const subtitle = [item.size, item.color].filter(Boolean).join(' · ');
+      const photo = lurePhotoUrl(item);
+      const specs = formatLureSpecs(item.catalog, t);
+      // Leurre du catalogue : caractéristiques (ou catégorie). Leurre privé : grosseur · couleur.
+      const subtitle = item.catalog
+        ? (item.catalog.category ?? '')
+        : [item.size, item.color].filter(Boolean).join(' · ');
       return (
         <TouchableOpacity
           style={[styles.row, isSelected && styles.rowSelected]}
           onPress={() => { onSelect(item); if (selectedLureNames == null) handleClose(); }}
           activeOpacity={0.8}
         >
-          {item.photo_url ? (
-            <Image source={{ uri: item.photo_url }} style={styles.lurePhoto} resizeMode="cover" />
+          {photo ? (
+            <Image source={{ uri: photo }} style={styles.lurePhoto} resizeMode="cover" />
           ) : (
             <View style={[styles.lureIcon, isSelected && styles.lureIconSelected]}>
               <Text style={styles.lureIconText}>🪝</Text>
@@ -78,7 +154,10 @@ export default function LurePicker({
             <Text style={[styles.rowName, isSelected && styles.rowNameSelected]} numberOfLines={1}>
               {item.name}
             </Text>
-            {!!subtitle && (
+            {!!specs && (
+              <Text style={styles.rowSpecs} numberOfLines={1}>{specs}</Text>
+            )}
+            {!specs && !!subtitle && (
               <Text style={styles.rowSubtitle} numberOfLines={1}>{subtitle}</Text>
             )}
           </View>
@@ -90,7 +169,7 @@ export default function LurePicker({
         </TouchableOpacity>
       );
     },
-    [selectedLureName, selectedLureNames, onSelect, handleClose],
+    [selectedLureName, selectedLureNames, onSelect, handleClose, t],
   );
 
   return (
@@ -108,7 +187,7 @@ export default function LurePicker({
         <View style={[styles.header, { paddingTop: insets.top + spacing.md }]}>
           <Text style={styles.headerTitle}>{t('picker.title')}</Text>
           <TouchableOpacity onPress={handleClose} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-            <Text style={styles.closeBtn}>✕</Text>
+            <Text style={styles.closeBtn}>{isMulti ? t('picker.done') : '✕'}</Text>
           </TouchableOpacity>
         </View>
 
@@ -143,10 +222,10 @@ export default function LurePicker({
             <View style={styles.emptyState}>
               <Text style={styles.emptyIcon}>🪝</Text>
               <Text style={styles.emptyText}>
-                {userLures.length === 0 ? t('picker.emptyBox') : t('picker.noResult')}
+                {box.lures.length === 0 ? t('picker.emptyBox') : t('picker.noResult')}
               </Text>
               <Text style={styles.emptySubtext}>
-                {userLures.length === 0 ? t('picker.emptyBoxSub') : t('picker.noResultSub')}
+                {box.lures.length === 0 ? t('picker.emptyBoxSub') : t('picker.noResultSub')}
               </Text>
             </View>
           }
@@ -156,12 +235,22 @@ export default function LurePicker({
         <View style={[styles.footer, { paddingBottom: spacing.md + insets.bottom }]}>
           <TouchableOpacity
             style={styles.createBtn}
-            onPress={() => { handleClose(); onCreateNew(); }}
+            onPress={() => void openCreate()}
             activeOpacity={0.8}
           >
             <Text style={styles.createBtnText}>{t('picker.createNew')}</Text>
           </TouchableOpacity>
         </View>
+
+        {/* Formulaire de création, par-dessus le sélecteur */}
+        <LureFormModal
+          visible={showForm}
+          catalogEnabled={box.catalogAvailable !== false}
+          initialModel={search.trim() || undefined}
+          onSave={handleCreate}
+          onUseExisting={handleUseExisting}
+          onClose={() => setShowForm(false)}
+        />
       </KeyboardAvoidingView>
     </Modal>
   );
@@ -186,7 +275,8 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
   },
   closeBtn: {
-    fontSize: 18,
+    fontSize: 16,
+    fontWeight: '600',
     color: colors.textMuted,
     paddingHorizontal: 4,
   },
@@ -263,6 +353,7 @@ const styles = StyleSheet.create({
   },
   rowInfo: {
     flex: 1,
+    minWidth: 0,
   },
   rowName: {
     fontSize: 15,
@@ -277,6 +368,10 @@ const styles = StyleSheet.create({
   rowSubtitle: {
     fontSize: 12,
     color: colors.textMuted,
+  },
+  rowSpecs: {
+    fontSize: 12,
+    color: colors.accent,
   },
   checkBadge: {
     width: 24,

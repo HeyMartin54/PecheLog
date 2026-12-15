@@ -21,7 +21,6 @@ import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 
 import LocationPickerMap from '@/components/LocationPickerMap';
-import LureFormModal from '@/components/LureFormModal';
 import LurePicker from '@/components/LurePicker';
 import ShareCatchCard from '@/components/ShareCatchCard';
 import { buildCatchShareMessage, shareCatchText } from '@/lib/shareCatch';
@@ -33,12 +32,6 @@ import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { displayLength, displayWeight, storeLength, storeWeight } from '@/lib/settingsStorage';
-import {
-  createUserLure,
-  loadLuresWithCache,
-  setCachedLures,
-  type UserLure,
-} from '@/lib/lureStorage';
 
 import type { CatchMedia, SizeCategory } from '@/lib/types';
 
@@ -202,8 +195,6 @@ export default function CatchDetailScreen() {
   const [showLocationPicker, setShowLocationPicker] = useState(false);
   const [pickerCoord, setPickerCoord] = useState<{ latitude: number; longitude: number } | null>(null);
   const [showLurePicker, setShowLurePicker] = useState(false);
-  const [showLureForm, setShowLureForm] = useState(false);
-  const [userLures, setUserLures] = useState<UserLure[]>([]);
 
   // Date/heure éditable + météo associée
   const [editDateTime, setEditDateTime] = useState<Date>(() => new Date());
@@ -221,11 +212,6 @@ export default function CatchDetailScreen() {
     if (!id) return;
     loadCatch();
   }, [id, isConnected]);
-
-  useEffect(() => {
-    if (!user?.id) return;
-    loadLuresWithCache(user.id).then(setUserLures);
-  }, [user?.id]);
 
   // Arrivée depuis « Dupliquer » : ouvrir directement en mode édition (une seule fois)
   useEffect(() => {
@@ -953,28 +939,12 @@ export default function CatchDetailScreen() {
           ) : (
             <InfoRow label={t('map.lure')} value={catch_.lure ?? '—'} />
           )}
+          {/* Le sélecteur lit la boîte à leurres et gère « Créer un nouveau leurre ». */}
           <LurePicker
             visible={showLurePicker}
             selectedLureName={lure || null}
-            userLures={userLures}
             onSelect={(l) => { setLure(l.name); setShowLurePicker(false); }}
-            onCreateNew={() => { setShowLurePicker(false); setShowLureForm(true); }}
             onClose={() => setShowLurePicker(false)}
-          />
-          <LureFormModal
-            visible={showLureForm}
-            onSave={async (data) => {
-              if (!user?.id) return;
-              setShowLureForm(false);
-              const created = await createUserLure(user.id, data);
-              if (created) {
-                const updated = [...userLures, created].sort((a, b) => a.name.localeCompare(b.name));
-                setUserLures(updated);
-                await setCachedLures(user.id, updated);
-                setLure(created.name);
-              }
-            }}
-            onClose={() => setShowLureForm(false)}
           />
           <EditableRow
             label={t('detail.depthFt')}
