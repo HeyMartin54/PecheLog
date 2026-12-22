@@ -5,6 +5,8 @@
 //    que supabase-js rapporte un fetch qui échoue) ;
 //  • session absente → erreur SESSION_MISSING (garde de lib/supabase.ts) ;
 //  • pannes injectables pour une table / opération donnée ;
+//  • colonnes connues (facultatif) : une clé inconnue dans les données envoyées
+//    est refusée (PGRST204, HTTP 400), comme le fait PostgREST ;
 //  • latence optionnelle, pour tester ce qui arrive PENDANT une requête.
 
 type Row = Record<string, unknown>;
@@ -24,6 +26,8 @@ export const server = {
   latencyMs: 0,
   /** Pannes à injecter : la première qui correspond est consommée */
   failures: [] as { table: string; op: Op; result: Result }[],
+  /** Colonnes de chaque table (si renseigné : toute autre clé est refusée) */
+  columns: {} as Record<string, string[]>,
   /** Journal de toutes les requêtes reçues */
   log: [] as { table: string; op: Op; payload?: unknown }[],
   /** Appelé au début de chaque requête (pour agir « pendant » un envoi) */
@@ -35,6 +39,7 @@ export const server = {
     this.sessionUserId = 'user-1';
     this.latencyMs = 0;
     this.failures = [];
+    this.columns = {};
     this.log = [];
     this.onRequest = null;
   },
@@ -99,6 +104,23 @@ class Builder implements PromiseLike<Result> {
 
     const failureIndex = server.failures.findIndex((f) => f.table === this.table && f.op === this.op);
     if (failureIndex !== -1) return server.failures.splice(failureIndex, 1)[0].result;
+
+    // Clé inconnue dans les données écrites : PostgREST refuse toute la requête
+    const known = server.columns[this.table];
+    if (known && (this.op === 'insert' || this.op === 'upsert' || this.op === 'update')) {
+      const written = (Array.isArray(this.payload) ? this.payload : [this.payload]) as Row[];
+      const unknown = written.flatMap((r) => Object.keys(r ?? {})).find((k) => !known.includes(k));
+      if (unknown) {
+        return {
+          data: null,
+          error: {
+            message: `Could not find the '${unknown}' column of '${this.table}' in the schema cache`,
+            code: 'PGRST204',
+          },
+          status: 400,
+        };
+      }
+    }
 
     const rows = server.rows(this.table);
     const matches = (r: Row) => this.filters.every((f) => f(r));
@@ -170,6 +192,13 @@ class Builder implements PromiseLike<Result> {
 
 export const supabase = {
   from: (table: string) => new Builder(table),
+  storage: {
+    from: (bucket: string) => ({
+      getPublicUrl: (path: string) => ({
+        data: { publicUrl: `https://fake.supabase.co/storage/v1/object/public/${bucket}/${path}` },
+      }),
+    }),
+  },
   auth: {
     getSession: async () => ({
       data: {

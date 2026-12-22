@@ -43,9 +43,9 @@ import { displayLength, displayWeight, storeLength, storeWeight } from '@/lib/se
 import {
   createUserLure,
   loadLuresWithCache,
-  setCachedLures,
   type UserLure,
 } from '@/lib/lureStorage';
+import { attachLurePhoto, isLocalLurePhoto } from '@/lib/uploadLureMedia';
 
 import type { CatchMedia, SizeCategory } from '@/lib/types';
 
@@ -1031,15 +1031,25 @@ export default function CatchDetailScreen() {
             onSave={async (data) => {
               if (!user?.id) return;
               setShowLureForm(false);
-              const created = await createUserLure(user.id, data);
-              if (created) {
-                const updated = [...userLures.filter((l) => l.id !== created.id), created]
-                  .sort((a, b) => a.name.localeCompare(b.name));
-                setUserLures(updated);
-                await setCachedLures(user.id, updated);
-                setLure(created.name);
-              } else {
+              const userId = user.id;
+              const created = await createUserLure(userId, data);
+              if (!created) {
                 Alert.alert(t('common.error'), t('lures.createError'));
+                return;
+              }
+              setUserLures((prev) =>
+                [...prev.filter((l) => l.id !== created.id), created]
+                  .sort((a, b) => a.name.localeCompare(b.name)),
+              );
+              setLure(created.name);
+              // La photo choisie part ensuite, sans faire attendre le formulaire
+              if (isLocalLurePhoto(data.localPhotoUri)) {
+                const withPhoto = await attachLurePhoto(userId, created, data.localPhotoUri);
+                if (withPhoto) {
+                  setUserLures((prev) => prev.map((l) => (l.id === withPhoto.id ? withPhoto : l)));
+                } else {
+                  Alert.alert(t('lures.photoWarnTitle'), t('lures.photoWarnBody'));
+                }
               }
             }}
             onClose={() => setShowLureForm(false)}

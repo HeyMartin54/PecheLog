@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -26,7 +26,7 @@ import {
 } from '@/lib/lureStorage';
 import { supabase } from '@/lib/supabase';
 import { colors, radius, spacing, typography } from '@/lib/theme';
-import { uploadLureMedia } from '@/lib/uploadLureMedia';
+import { attachLurePhoto, isLocalLurePhoto, uploadLureMedia } from '@/lib/uploadLureMedia';
 
 export default function MyLuresScreen() {
   const router = useRouter();
@@ -39,6 +39,8 @@ export default function MyLuresScreen() {
   const [loading, setLoading] = useState(true);
   const [formVisible, setFormVisible] = useState(false);
   const [editingLure, setEditingLure] = useState<UserLure | undefined>(undefined);
+  // Un enregistrement à la fois (double appui = deux leurres identiques)
+  const savingRef = useRef(false);
 
   // Liste locale immédiate (disponible hors-ligne), puis mise à jour si le
   // serveur répond : l'écran n'attend plus le réseau pour s'afficher.
@@ -85,46 +87,66 @@ export default function MyLuresScreen() {
     notes: string | null;
     localPhotoUri: string | null | undefined;
   }) => {
-    if (!user?.id) return;
+    // Identité LOCALE : hors-ligne avec une session expirée, `user` est absent
+    // mais l'utilisateur est connu. Avant, « Sauvegarder » ne faisait alors rien.
+    const userId = knownUserId;
+    if (!userId || savingRef.current) return;
+    savingRef.current = true;
     setFormVisible(false);
 
-    const { localPhotoUri, ...lureData } = data;
-    const photo_url = await resolvePhotoUrl(localPhotoUri, editingLure?.photo_url, user.id);
+    try {
+      const { localPhotoUri, ...lureData } = data;
 
-    if (editingLure) {
-      const ok = await updateUserLure(editingLure.id, { ...lureData, photo_url });
-      if (!ok) {
-        Alert.alert(t('common.error'), t('lures.editError'));
+      if (editingLure) {
+        // Modifier un leurre demande le serveur (comme modifier une prise)
+        const photo_url = await resolvePhotoUrl(localPhotoUri, editingLure.photo_url, userId);
+        const ok = await updateUserLure(editingLure.id, { ...lureData, photo_url });
+        if (!ok) {
+          Alert.alert(t('common.error'), t('lures.editError'));
+          return;
+        }
+        const updated = lures.map((l) =>
+          l.id === editingLure.id ? { ...l, ...lureData, photo_url } : l,
+        );
+        setLures(updated);
+        await setCachedLures(userId, updated);
         return;
       }
-      const updated = lures.map((l) =>
-        l.id === editingLure.id ? { ...l, ...lureData, photo_url } : l,
-      );
-      setLures(updated);
-      await setCachedLures(user.id, updated);
-    } else {
-      const created = await createUserLure(user.id, { ...lureData, photo_url });
+
+      // Création : le leurre existe tout de suite (localement si le serveur ne
+      // répond pas) ; la photo choisie est envoyée ensuite.
+      const created = await createUserLure(userId, lureData);
       if (!created) {
         Alert.alert(t('common.error'), t('lures.createError'));
         return;
       }
-      const updated = [...lures, created].sort((a, b) => a.name.localeCompare(b.name));
-      setLures(updated);
-      await setCachedLures(user.id, updated);
+      setLures((prev) =>
+        [...prev.filter((l) => l.id !== created.id), created].sort((a, b) => a.name.localeCompare(b.name)),
+      );
+      if (isLocalLurePhoto(localPhotoUri)) {
+        const withPhoto = await attachLurePhoto(userId, created, localPhotoUri);
+        if (withPhoto) setLures((prev) => prev.map((l) => (l.id === withPhoto.id ? withPhoto : l)));
+        else Alert.alert(t('lures.photoWarnTitle'), t('lures.photoWarnBody'));
+      }
+    } finally {
+      savingRef.current = false;
     }
   };
 
   const handleDelete = async () => {
-    if (!editingLure || !user?.id) return;
+    const userId = knownUserId;
+    if (!editingLure || !userId) return;
     setFormVisible(false);
     const ok = await deleteUserLure(editingLure.id);
-    if (!ok) {
+    // Un leurre encore « en attente » n'existe que sur l'appareil : il peut
+    // être retiré sans le serveur.
+    if (!ok && !editingLure.pending) {
       Alert.alert(t('common.error'), t('lures.deleteError'));
       return;
     }
     const updated = lures.filter((l) => l.id !== editingLure.id);
     setLures(updated);
-    await setCachedLures(user.id, updated);
+    await setCachedLures(userId, updated);
   };
 
   const renderItem = ({ item }: { item: UserLure }) => {

@@ -1,5 +1,5 @@
 import * as ImagePicker from 'expo-image-picker';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Image,
@@ -47,8 +47,12 @@ export default function LureFormModal({ visible, lure, onSave, onDelete, onClose
   const [form, setForm] = useState<LureFormData>({ name: '', size: '', color: '', notes: '' });
   const [localPhotoUri, setLocalPhotoUri] = useState<string | null | undefined>(undefined);
 
+  // Un seul enregistrement par ouverture : un double appui créait deux leurres
+  const submitted = useRef(false);
+
   useEffect(() => {
     if (visible) {
+      submitted.current = false;
       setForm({
         name: lure?.name ?? '',
         size: lure?.size ?? '',
@@ -60,11 +64,13 @@ export default function LureFormModal({ visible, lure, onSave, onDelete, onClose
   }, [visible, lure]);
 
   const handleSave = () => {
+    if (submitted.current) return;
     const name = form.name.trim();
     if (!name) {
       Alert.alert(t('lureForm.nameRequired'), t('lureForm.nameRequiredBody'));
       return;
     }
+    submitted.current = true;
     onSave({
       name,
       size: form.size.trim() || null,

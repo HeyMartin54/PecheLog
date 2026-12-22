@@ -21,10 +21,10 @@ import LureFormModal from '@/components/LureFormModal';
 import LurePicker from '@/components/LurePicker';
 import {
   createUserLure,
-  setCachedLures,
   watchLures,
   type UserLure,
 } from '@/lib/lureStorage';
+import { attachLurePhoto, isLocalLurePhoto } from '@/lib/uploadLureMedia';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
@@ -866,14 +866,24 @@ export default function LogCatchScreen() {
                 setShowLureForm(false);
                 // Sans réseau, le leurre est créé localement et envoyé plus tard
                 const created = await createUserLure(knownUserId, data);
-                if (created) {
-                  const updated = [...userLures.filter((l) => l.id !== created.id), created]
-                    .sort((a, b) => a.name.localeCompare(b.name));
-                  setUserLures(updated);
-                  await setCachedLures(knownUserId, updated);
-                  setSelectedLure(created);
-                } else {
+                if (!created) {
                   Alert.alert(t('common.error'), t('lures.createError'));
+                  return;
+                }
+                setUserLures((prev) =>
+                  [...prev.filter((l) => l.id !== created.id), created]
+                    .sort((a, b) => a.name.localeCompare(b.name)),
+                );
+                setSelectedLure(created);
+                // La photo choisie part ensuite, sans faire attendre le formulaire
+                if (isLocalLurePhoto(data.localPhotoUri)) {
+                  const withPhoto = await attachLurePhoto(knownUserId, created, data.localPhotoUri);
+                  if (withPhoto) {
+                    setUserLures((prev) => prev.map((l) => (l.id === withPhoto.id ? withPhoto : l)));
+                    setSelectedLure((prev) => (prev?.id === withPhoto.id ? withPhoto : prev));
+                  } else {
+                    Alert.alert(t('lures.photoWarnTitle'), t('lures.photoWarnBody'));
+                  }
                 }
               }}
               onClose={() => setShowLureForm(false)}

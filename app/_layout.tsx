@@ -3,7 +3,7 @@ import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native
 import { useFonts } from 'expo-font';
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect } from 'react';
 import { StyleSheet, View } from 'react-native';
 import 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -13,6 +13,7 @@ import { AuthProvider } from '@/contexts/AuthContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { SettingsProvider } from '@/contexts/SettingsContext';
 import { setCatchStoreUser } from '@/lib/catchStore';
+import { setTripStorageUser } from '@/lib/tripStorage';
 import { setSyncIdentity, startSyncEngine } from '@/lib/syncEngine';
 
 export {
@@ -58,8 +59,9 @@ const styles = StyleSheet.create({
   },
 });
 
-// Branche l'identité de l'utilisateur sur les deux services locaux de l'app :
+// Branche l'identité de l'utilisateur sur les services locaux de l'app :
 //  - le magasin des prises (lecture locale immédiate pour tous les écrans) ;
+//  - les voyages (rangés par compte) ;
 //  - le moteur de synchronisation (envoi de la file dès que possible).
 // Les règles de déclenchement sont dans lib/syncEngine.ts.
 function SyncManager() {
@@ -68,6 +70,15 @@ function SyncManager() {
   const knownUserId = sessionUserId ?? cachedUserId;
 
   useEffect(() => startSyncEngine(), []);
+
+  // Les voyages sont rangés par compte, et les écrans les lisent directement
+  // (pas d'abonnement comme pour les prises). Le compte doit donc être connu du
+  // rangement AVANT que les écrans ne relisent : un effet « layout » s'exécute
+  // avant tous les effets ordinaires du même rendu, quel que soit l'ordre des
+  // composants.
+  useLayoutEffect(() => {
+    setTripStorageUser(knownUserId);
+  }, [knownUserId]);
 
   useEffect(() => {
     // Les données locales sont chargées dès que l'on sait QUI est l'utilisateur,
@@ -90,7 +101,9 @@ function RootLayoutNav() {
           <View style={styles.root}>
             <Stack>
               <Stack.Screen name="login" options={{ headerShown: false }} />
-              <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+              {/* gestureEnabled: false — sur iOS, le balayage « retour » depuis un
+                  onglet ne doit pas ramener à l'écran de connexion resté dessous */}
+              <Stack.Screen name="(tabs)" options={{ headerShown: false, gestureEnabled: false }} />
               <Stack.Screen name="auth/callback" options={{ headerShown: false }} />
               <Stack.Screen name="catch-detail" options={{ headerShown: false }} />
               <Stack.Screen name="plan-trip" options={{ headerShown: false }} />

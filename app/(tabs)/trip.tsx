@@ -144,6 +144,11 @@ export default function TripScreen() {
   const [userLures, setUserLures] = useState<UserLure[]>([]);
   const [showLurePickerForQuick, setShowLurePickerForQuick] = useState(false);
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Gardes synchrones : deux appuis rapprochés (doigts mouillés, gants) ne
+  // doivent créer ni deux prises ni deux voyages — l'état React n'est visible
+  // qu'au rendu suivant, trop tard pour arrêter le second appui.
+  const quickCatchBusy = useRef(false);
+  const startTripBusy = useRef(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -195,7 +200,8 @@ export default function TripScreen() {
 
   // ── Démarrage rapide : voyage créé immédiatement, lac résolu en arrière-plan ─
   const handleQuickStartTrip = async () => {
-    if (startingTrip) return;
+    if (startingTrip || startTripBusy.current) return;
+    startTripBusy.current = true;
     setStartingTrip(true);
     try {
       const trip: Trip = {
@@ -230,6 +236,7 @@ export default function TripScreen() {
       console.warn('[TripScreen] handleQuickStartTrip error:', e);
       Alert.alert(t('common.error'), t('plan.startError'));
     } finally {
+      startTripBusy.current = false;
       setStartingTrip(false);
     }
   };
@@ -279,7 +286,9 @@ export default function TripScreen() {
   const handleQuickCatch = async () => {
     // Hors-ligne sans session : cachedUserId permet la mise en file d'attente
     const effectiveUserId = user?.id ?? cachedUserId;
-    if (!effectiveUserId) return;
+    if (!effectiveUserId || quickCatchBusy.current) return;
+    quickCatchBusy.current = true;
+    let saved = false;
     setQuickState('loading');
 
     try {
@@ -351,15 +360,23 @@ export default function TripScreen() {
         sizeCategory: last?.sizeCategory,
       });
 
+      saved = true;
       setQuickState('success');
       // Compteur inconnu (null) → le laisser inconnu plutôt que d'afficher un faux « 1 »
       setTripCatchCount((c) => (c == null ? c : c + 1));
       if (successTimer.current) clearTimeout(successTimer.current);
-      successTimer.current = setTimeout(() => setQuickState('idle'), 2500);
+      // Le bouton redevient disponible quand la confirmation disparaît
+      successTimer.current = setTimeout(() => {
+        quickCatchBusy.current = false;
+        setQuickState('idle');
+      }, 2500);
     } catch (e) {
       console.warn('[QuickCatch] Erreur', e);
       Alert.alert(t('common.error'), t('log.saveFailed'));
       setQuickState('idle');
+    } finally {
+      // Prise enregistrée : la garde est levée par le minuteur ci-dessus
+      if (!saved) quickCatchBusy.current = false;
     }
   };
 

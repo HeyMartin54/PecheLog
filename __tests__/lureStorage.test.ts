@@ -152,3 +152,46 @@ describe('leurres : création hors-ligne', () => {
     expect(await getCachedLures(USER)).toEqual([]);
   });
 });
+
+describe('leurres : création depuis le formulaire', () => {
+  // Ce que le formulaire (LureFormModal) remet à l'écran : les champs du leurre
+  // PLUS la photo choisie, qui n'est pas une colonne de la table.
+  const formData = { name: 'Cuillère maison', size: '2', color: 'Argent', notes: null, localPhotoUri: null };
+  const LURE_TABLE_COLUMNS = ['id', 'user_id', 'name', 'size', 'color', 'notes', 'photo_url', 'created_at', 'updated_at'];
+
+  beforeEach(() => {
+    server.columns.user_lures = LURE_TABLE_COLUMNS; // le vrai serveur refuse toute autre clé
+  });
+
+  it('RÉGRESSION : en ligne, le leurre est créé (le champ « photo » du formulaire n\'est pas envoyé comme colonne)', async () => {
+    const created = await createUserLure(USER, formData);
+
+    // Avant : refus du serveur (colonne inconnue) → « Impossible de créer ce leurre »
+    expect(created).not.toBeNull();
+    expect(serverLures()).toHaveLength(1);
+    expect(Object.keys(serverLures()[0]).sort()).toEqual(
+      ['color', 'id', 'name', 'notes', 'photo_url', 'size', 'user_id'],
+    );
+  });
+
+  it('hors-ligne puis retour du réseau : même résultat', async () => {
+    goOffline();
+    const created = await createUserLure(USER, formData);
+    expect(created?.pending).toBe(true);
+    expect(created).not.toHaveProperty('localPhotoUri');
+
+    goOnline();
+    expect(await syncPendingLures(USER)).toBe(true);
+    expect(serverLures().map((l) => l.name)).toEqual(['Cuillère maison']);
+  });
+
+  it('en ligne : le leurre créé est tout de suite dans la liste locale (disponible si le réseau tombe ensuite)', async () => {
+    await setCachedLures(USER, [lure('l1', 'Rapala')]);
+
+    const created = await createUserLure(USER, formData);
+    goOffline();
+
+    expect((await loadLuresWithCache(USER)).map((l) => l.name)).toEqual(['Cuillère maison', 'Rapala']);
+    expect((await getCachedLures(USER)).find((l) => l.id === created?.id)?.pending).toBeUndefined();
+  });
+});

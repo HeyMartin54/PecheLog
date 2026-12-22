@@ -21,9 +21,9 @@ import LurePicker from '@/components/LurePicker';
 import {
   createUserLure,
   watchLures,
-  setCachedLures,
   type UserLure,
 } from '@/lib/lureStorage';
+import { attachLurePhoto, isLocalLurePhoto } from '@/lib/uploadLureMedia';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
 import { reverseGeocodeLakeName } from '@/lib/hooks/useLocation';
 import { getPositionSafe } from '@/lib/locationSafe';
@@ -437,14 +437,23 @@ export default function PlanTripScreen() {
           setShowLureForm(false);
           // Sans réseau, le leurre est créé localement et envoyé plus tard
           const created = await createUserLure(knownUserId, data);
-          if (created) {
-            const updated = [...userLures.filter((l) => l.id !== created.id), created]
-              .sort((a, b) => a.name.localeCompare(b.name));
-            setUserLures(updated);
-            await setCachedLures(knownUserId, updated);
-            setLuresSelected((prev) => [...prev, created.name]);
-          } else {
+          if (!created) {
             Alert.alert(t('common.error'), t('lures.createError'));
+            return;
+          }
+          setUserLures((prev) =>
+            [...prev.filter((l) => l.id !== created.id), created]
+              .sort((a, b) => a.name.localeCompare(b.name)),
+          );
+          setLuresSelected((prev) => (prev.includes(created.name) ? prev : [...prev, created.name]));
+          // La photo choisie part ensuite, sans faire attendre le formulaire
+          if (isLocalLurePhoto(data.localPhotoUri)) {
+            const withPhoto = await attachLurePhoto(knownUserId, created, data.localPhotoUri);
+            if (withPhoto) {
+              setUserLures((prev) => prev.map((l) => (l.id === withPhoto.id ? withPhoto : l)));
+            } else {
+              Alert.alert(t('lures.photoWarnTitle'), t('lures.photoWarnBody'));
+            }
           }
         }}
         onClose={() => setShowLureForm(false)}

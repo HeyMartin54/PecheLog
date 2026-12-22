@@ -11,6 +11,11 @@ import { getSessionUserId, supabase } from '@/lib/supabase';
 //
 // Lire le voyage actif ne fait JAMAIS de requête réseau : le formulaire de
 // prise s'en sert pour étiqueter la prise et ne doit pas attendre.
+//
+// Les voyages sont rangés PAR COMPTE (comme le cache des prises). Avant, ils
+// étaient communs à l'appareil : après un changement de compte, le second
+// voyait le voyage actif du premier, étiquetait ses prises avec, et pouvait
+// même envoyer au serveur les voyages du premier sous son propre nom.
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -46,8 +51,73 @@ const PREFILL_TRIP_KEY = '@pechelog_prefill_trip';
 const TRIPS_DIRTY_KEY = '@pechelog_trips_dirty';
 /** IDs de voyages supprimés localement, à supprimer aussi sur le serveur. */
 const TRIP_DELETES_KEY = '@pechelog_trip_deletes';
+/** Compte auquel ont été attribués les voyages d'avant le rangement par compte. */
+const LEGACY_OWNER_KEY = '@pechelog_trips_legacy_owner';
 const HISTORY_MAX = 20;
 const REQUEST_TIMEOUT_MS = 10_000;
+
+/** Clés propres à chaque compte. */
+const USER_SCOPED_KEYS = [
+  ACTIVE_TRIP_KEY,
+  TRIP_HISTORY_KEY,
+  TRIPS_DIRTY_KEY,
+  TRIP_DELETES_KEY,
+  PREFILL_TRIP_KEY,
+  LAST_CATCH_KEY,
+  FREQUENT_COMPANIONS_KEY,
+];
+
+// ─── À qui appartiennent les voyages lus et écrits ici ───────────────────────
+
+let owner: string | null = null;
+let ownerReady: Promise<void> = Promise.resolve();
+
+function scopedKey(base: string, userId: string | null): string {
+  return userId ? `${base}:${userId}` : base;
+}
+
+/**
+ * Installation d'avant le rangement par compte : les voyages présents sur
+ * l'appareil sont attribués, UNE fois, au premier compte connu (celui qui les
+ * voyait jusque-là). Copie et marqueur partent dans la même écriture.
+ */
+async function adoptLegacyTrips(userId: string): Promise<void> {
+  if ((await AsyncStorage.getItem(LEGACY_OWNER_KEY)) != null) return;
+  const legacy = await AsyncStorage.multiGet(USER_SCOPED_KEYS);
+  const copies = legacy
+    .filter((pair): pair is [string, string] => pair[1] != null)
+    .map(([key, value]): [string, string] => [scopedKey(key, userId), value]);
+  await AsyncStorage.multiSet([...copies, [LEGACY_OWNER_KEY, userId]]);
+  await AsyncStorage.multiRemove(USER_SCOPED_KEYS);
+}
+
+/**
+ * Indique quel compte utilise l'app (identité locale : fonctionne sans réseau
+ * ni session valide). À appeler à chaque changement d'utilisateur connu.
+ */
+export function setTripStorageUser(userId: string | null): Promise<void> {
+  if (userId === owner) return ownerReady;
+  owner = userId;
+  if (userId) {
+    ownerReady = ownerReady
+      .then(() => adoptLegacyTrips(userId))
+      .catch((e) => console.warn('[TripStorage] reprise des voyages existants:', e));
+  }
+  return ownerReady;
+}
+
+/** Compte courant, une fois ses données prêtes à être lues. */
+async function currentOwner(): Promise<string | null> {
+  await ownerReady;
+  return owner;
+}
+
+/** Tests uniquement. */
+export function resetTripStorageForTests(): void {
+  owner = null;
+  ownerReady = Promise.resolve();
+  pushing = null;
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -95,9 +165,13 @@ function sortHistory(list: Trip[]): Trip[] {
   return [...list].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, HISTORY_MAX);
 }
 
-async function markDirty(): Promise<void> {
-  try { await AsyncStorage.setItem(TRIPS_DIRTY_KEY, '1'); } catch { /* rien */ }
+async function markDirty(userId: string | null): Promise<void> {
+  try { await AsyncStorage.setItem(scopedKey(TRIPS_DIRTY_KEY, userId), '1'); } catch { /* rien */ }
 }
+
+const readActive = (userId: string | null) => readJson<Trip | null>(scopedKey(ACTIVE_TRIP_KEY, userId), null);
+const readHistory = (userId: string | null) => readJson<Trip[]>(scopedKey(TRIP_HISTORY_KEY, userId), []);
+const readDeletes = (userId: string | null) => readJson<string[]>(scopedKey(TRIP_DELETES_KEY, userId), []);
 
 /** Pousse les changements locaux sans faire attendre l'interface. */
 function pushInBackground(): void {
@@ -107,44 +181,61 @@ function pushInBackground(): void {
 // ─── Lecture locale (instantanée, aucun réseau) ──────────────────────────────
 
 export async function loadActiveTrip(): Promise<Trip | null> {
-  return readJson<Trip | null>(ACTIVE_TRIP_KEY, null);
+  return readActive(await currentOwner());
 }
 
 export async function loadTripHistory(): Promise<Trip[]> {
-  return readJson<Trip[]>(TRIP_HISTORY_KEY, []);
+  return readHistory(await currentOwner());
 }
 
 // ─── Écritures (locales, puis poussées en arrière-plan) ──────────────────────
 
 export async function saveActiveTrip(trip: Trip): Promise<void> {
-  await AsyncStorage.setItem(ACTIVE_TRIP_KEY, JSON.stringify(trip));
-  await markDirty();
+  const userId = await currentOwner();
+  // Un seul voyage actif à la fois : en démarrer un AUTRE termine le précédent,
+  // qui rejoint l'historique. (« Relancer ce voyage » est proposé même pendant
+  // un voyage : l'ancien voyage actif disparaissait alors de l'appareil tout en
+  // restant « en cours » sur le serveur, d'où il revenait plus tard.)
+  const previous = await readActive(userId);
+  if (previous && previous.id !== trip.id) {
+    const ended: Trip = { ...previous, endedAt: new Date().toISOString() };
+    const history = (await readHistory(userId)).filter((t) => t.id !== previous.id);
+    history.unshift(ended);
+    await AsyncStorage.setItem(scopedKey(TRIP_HISTORY_KEY, userId), JSON.stringify(sortHistory(history)));
+  }
+  await AsyncStorage.setItem(scopedKey(ACTIVE_TRIP_KEY, userId), JSON.stringify(trip));
+  await markDirty(userId);
   pushInBackground();
 }
 
 export async function endActiveTrip(): Promise<void> {
-  const trip = await loadActiveTrip();
+  const userId = await currentOwner();
+  const trip = await readActive(userId);
   if (!trip) return;
 
   const ended: Trip = { ...trip, endedAt: new Date().toISOString() };
-  const history = (await loadTripHistory()).filter((t) => t.id !== trip.id);
+  const history = (await readHistory(userId)).filter((t) => t.id !== trip.id);
   history.unshift(ended);
-  await AsyncStorage.setItem(TRIP_HISTORY_KEY, JSON.stringify(sortHistory(history)));
-  await AsyncStorage.removeItem(ACTIVE_TRIP_KEY);
-  await markDirty();
+  await AsyncStorage.setItem(scopedKey(TRIP_HISTORY_KEY, userId), JSON.stringify(sortHistory(history)));
+  await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, userId));
+  await markDirty(userId);
   pushInBackground();
 }
 
 export async function deleteTripFromHistory(tripId: string): Promise<void> {
-  const history = await loadTripHistory();
-  await AsyncStorage.setItem(TRIP_HISTORY_KEY, JSON.stringify(history.filter((t) => t.id !== tripId)));
+  const userId = await currentOwner();
+  const history = await readHistory(userId);
+  await AsyncStorage.setItem(
+    scopedKey(TRIP_HISTORY_KEY, userId),
+    JSON.stringify(history.filter((t) => t.id !== tripId)),
+  );
 
   // La suppression est mémorisée : sans réseau, elle sera rejouée plus tard
   // (sinon le voyage réapparaîtrait à la prochaine lecture du serveur).
-  const deletes = await readJson<string[]>(TRIP_DELETES_KEY, []);
+  const deletes = await readDeletes(userId);
   if (!deletes.includes(tripId)) deletes.push(tripId);
-  await AsyncStorage.setItem(TRIP_DELETES_KEY, JSON.stringify(deletes));
-  await markDirty();
+  await AsyncStorage.setItem(scopedKey(TRIP_DELETES_KEY, userId), JSON.stringify(deletes));
+  await markDirty(userId);
   pushInBackground();
 }
 
@@ -155,17 +246,22 @@ type PushOutcome = 'clean' | 'dirty' | 'failed';
 let pushing: Promise<boolean> | null = null;
 
 async function doPush(): Promise<PushOutcome> {
-  const dirtyFlag = await AsyncStorage.getItem(TRIPS_DIRTY_KEY);
+  // Tout le passage travaille pour UN compte : celui connu au départ.
+  const forUser = await currentOwner();
+  const dirtyFlag = await AsyncStorage.getItem(scopedKey(TRIPS_DIRTY_KEY, forUser));
   if (dirtyFlag === '0') return 'clean';
   if (!(await mayReachNetwork())) return 'failed';
   const userId = await getSessionUserId(REQUEST_TIMEOUT_MS);
   if (!userId) return 'failed';
+  // La session ouverte doit être celle du propriétaire de ces voyages : on
+  // n'envoie jamais les voyages d'un compte sous le nom d'un autre.
+  if (forUser && userId !== forUser) return 'failed';
 
   // Lecture APRÈS les attentes réseau : c'est l'état local le plus récent.
   const [active, history, deletes] = await Promise.all([
-    loadActiveTrip(),
-    loadTripHistory(),
-    readJson<string[]>(TRIP_DELETES_KEY, []),
+    readActive(forUser),
+    readHistory(forUser),
+    readDeletes(forUser),
   ]);
   const snapshot = JSON.stringify([active, history, deletes]);
 
@@ -212,14 +308,14 @@ async function doPush(): Promise<PushOutcome> {
 
   // Un changement local survenu PENDANT l'envoi n'a pas été poussé : on repasse.
   const [activeNow, historyNow, deletesNow] = await Promise.all([
-    loadActiveTrip(),
-    loadTripHistory(),
-    readJson<string[]>(TRIP_DELETES_KEY, []),
+    readActive(forUser),
+    readHistory(forUser),
+    readDeletes(forUser),
   ]);
   if (JSON.stringify([activeNow, historyNow, deletesNow]) !== snapshot) return 'dirty';
 
-  await AsyncStorage.removeItem(TRIP_DELETES_KEY);
-  await AsyncStorage.setItem(TRIPS_DIRTY_KEY, '0');
+  await AsyncStorage.removeItem(scopedKey(TRIP_DELETES_KEY, forUser));
+  await AsyncStorage.setItem(scopedKey(TRIPS_DIRTY_KEY, forUser), '0');
   return 'clean';
 }
 
@@ -263,11 +359,14 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
 
     // Pousser AVANT de lire : sinon l'état serveur périmé écraserait un voyage
     // créé ou terminé hors-ligne.
+    const forUser = await currentOwner();
     const pushed = await syncLocalTripsToSupabase();
     if (!pushed) return null;
 
     const userId = await getSessionUserId(REQUEST_TIMEOUT_MS);
     if (!userId) return null;
+    // Même règle que pour l'envoi : la session doit être celle du compte affiché
+    if (forUser && userId !== forUser) return null;
 
     const [activeRes, historyRes] = await Promise.all([
       withTimeout(
@@ -299,10 +398,13 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
       return null;
     }
 
+    // Le compte a changé pendant la lecture : ce résultat n'est plus le sien.
+    if ((await currentOwner()) !== forUser) return null;
+
     // Un changement local est survenu pendant la lecture → il prime ; la
     // prochaine réconciliation le prendra en compte.
-    if ((await AsyncStorage.getItem(TRIPS_DIRTY_KEY)) !== '0') {
-      return { active: await loadActiveTrip(), history: await loadTripHistory() };
+    if ((await AsyncStorage.getItem(scopedKey(TRIPS_DIRTY_KEY, forUser))) !== '0') {
+      return { active: await readActive(forUser), history: await readHistory(forUser) };
     }
 
     const history = sortHistory(
@@ -310,9 +412,9 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
     );
     const active = activeRes.data ? rowToTrip(activeRes.data as Record<string, unknown>) : null;
 
-    await AsyncStorage.setItem(TRIP_HISTORY_KEY, JSON.stringify(history));
-    if (active) await AsyncStorage.setItem(ACTIVE_TRIP_KEY, JSON.stringify(active));
-    else await AsyncStorage.removeItem(ACTIVE_TRIP_KEY);
+    await AsyncStorage.setItem(scopedKey(TRIP_HISTORY_KEY, forUser), JSON.stringify(history));
+    if (active) await AsyncStorage.setItem(scopedKey(ACTIVE_TRIP_KEY, forUser), JSON.stringify(active));
+    else await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, forUser));
 
     return { active, history };
   } catch (e) {
@@ -324,40 +426,41 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
 // ─── Pré-remplissage (Relancer ce voyage) — local uniquement ─────────────────
 
 export async function savePrefillTrip(trip: Trip): Promise<void> {
-  await AsyncStorage.setItem(PREFILL_TRIP_KEY, JSON.stringify(trip));
+  await AsyncStorage.setItem(scopedKey(PREFILL_TRIP_KEY, await currentOwner()), JSON.stringify(trip));
 }
 
 export async function loadPrefillTrip(): Promise<Trip | null> {
-  return readJson<Trip | null>(PREFILL_TRIP_KEY, null);
+  return readJson<Trip | null>(scopedKey(PREFILL_TRIP_KEY, await currentOwner()), null);
 }
 
 export async function clearPrefillTrip(): Promise<void> {
-  await AsyncStorage.removeItem(PREFILL_TRIP_KEY);
+  await AsyncStorage.removeItem(scopedKey(PREFILL_TRIP_KEY, await currentOwner()));
 }
 
 // ─── Derniers réglages de prise — local uniquement ───────────────────────────
 
 export async function saveLastCatchSettings(settings: LastCatchSettings): Promise<void> {
-  await AsyncStorage.setItem(LAST_CATCH_KEY, JSON.stringify(settings));
+  await AsyncStorage.setItem(scopedKey(LAST_CATCH_KEY, await currentOwner()), JSON.stringify(settings));
 }
 
 export async function loadLastCatchSettings(): Promise<LastCatchSettings | null> {
-  return readJson<LastCatchSettings | null>(LAST_CATCH_KEY, null);
+  return readJson<LastCatchSettings | null>(scopedKey(LAST_CATCH_KEY, await currentOwner()), null);
 }
 
 // ─── Compagnons fréquents — local uniquement ─────────────────────────────────
 
 export async function addFrequentCompanions(names: string[]): Promise<void> {
-  const existing = await readJson<string[]>(FREQUENT_COMPANIONS_KEY, []);
+  const key = scopedKey(FREQUENT_COMPANIONS_KEY, await currentOwner());
+  const existing = await readJson<string[]>(key, []);
   for (const name of names) {
     if (name.trim() && !existing.includes(name.trim())) {
       existing.unshift(name.trim());
     }
   }
   if (existing.length > 30) existing.splice(30);
-  await AsyncStorage.setItem(FREQUENT_COMPANIONS_KEY, JSON.stringify(existing));
+  await AsyncStorage.setItem(key, JSON.stringify(existing));
 }
 
 export async function loadFrequentCompanions(): Promise<string[]> {
-  return readJson<string[]>(FREQUENT_COMPANIONS_KEY, []);
+  return readJson<string[]>(scopedKey(FREQUENT_COMPANIONS_KEY, await currentOwner()), []);
 }

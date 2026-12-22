@@ -165,11 +165,25 @@ export function watchLures(userId: string, onUpdate: (lures: UserLure[]) => void
  * Crée un leurre. Sans réseau, il est enregistré localement et utilisable tout
  * de suite ; il sera envoyé plus tard. Retourne null seulement si le serveur a
  * explicitement refusé la création.
+ *
+ * Seules les colonnes de la table sont envoyées : les écrans passent ici les
+ * données du formulaire telles quelles, qui contiennent aussi la photo choisie
+ * (`localPhotoUri`). Envoyée comme colonne, elle faisait refuser toute la
+ * création par le serveur (« colonne inconnue ») dès que l'on était en ligne.
  */
 export async function createUserLure(userId: string, input: LureInput): Promise<UserLure | null> {
   const id = generateUuid();
-  const row = { id, user_id: userId, ...input, photo_url: input.photo_url ?? null };
+  const row = {
+    id,
+    user_id: userId,
+    name: input.name,
+    size: input.size ?? null,
+    color: input.color ?? null,
+    notes: input.notes ?? null,
+    photo_url: input.photo_url ?? null,
+  };
 
+  let created: UserLure | null = null;
   if (await isOnline()) {
     try {
       const { data, error } = await withTimeout(
@@ -177,18 +191,24 @@ export async function createUserLure(userId: string, input: LureInput): Promise<
         REQUEST_TIMEOUT_MS,
         'createUserLure',
       );
-      if (!error && data) return data as UserLure;
-      const transient =
-        !error || isNetworkError(error) || error.message?.includes(SESSION_MISSING_MESSAGE);
-      if (!transient) return null; // refus explicite du serveur
+      if (!error && data) {
+        created = data as UserLure;
+      } else {
+        const transient =
+          !error || isNetworkError(error) || error.message?.includes(SESSION_MISSING_MESSAGE);
+        if (!transient) return null; // refus explicite du serveur
+      }
     } catch {
       /* timeout / réseau : on bascule sur la création locale */
     }
   }
 
-  const local: UserLure = { ...row, created_at: new Date().toISOString(), pending: true };
+  // Dans tous les cas le leurre rejoint la liste locale : il reste proposé si le
+  // réseau tombe juste après, et « en attente » s'il n'a pas pu être envoyé.
+  const local: UserLure =
+    created ?? { ...row, created_at: new Date().toISOString(), pending: true };
   const cached = await getCachedLures(userId);
-  await setCachedLures(userId, [...cached.filter((l) => l.id !== id), local].sort(byName));
+  await setCachedLures(userId, [...cached.filter((l) => l.id !== local.id), local].sort(byName));
   return local;
 }
 

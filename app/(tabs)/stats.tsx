@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useSettings } from '@/contexts/SettingsContext';
 import { useCatches } from '@/lib/hooks/useCatches';
+import { bestDay, dayKeyToLocalDate, daySlotIndex } from '@/lib/statsMath';
 import { getSpeciesConfig } from '@/lib/species';
 import { colors, radius, shadow, spacing, typography } from '@/lib/theme';
 
@@ -40,11 +41,13 @@ const PERIOD_LABEL_KEYS: Record<Period, string> = {
   all: 'stats.periodAll',
 };
 
+// Même ordre que DAY_SLOTS (lib/statsMath.ts), qui porte les bornes horaires :
+// matin 5-10 h, midi 10-14 h, après-midi 14-18 h, soir et nuit 18-5 h.
 const TIME_SLOTS = [
-  { labelKey: 'stats.morning', icon: 'sunny-outline' as const, range: [5, 10] },
-  { labelKey: 'stats.noon', icon: 'partly-sunny-outline' as const, range: [10, 14] },
-  { labelKey: 'stats.afternoon', icon: 'sunny' as const, range: [14, 18] },
-  { labelKey: 'stats.evening', icon: 'moon-outline' as const, range: [18, 29] },
+  { labelKey: 'stats.morning', icon: 'sunny-outline' as const },
+  { labelKey: 'stats.noon', icon: 'partly-sunny-outline' as const },
+  { labelKey: 'stats.afternoon', icon: 'sunny' as const },
+  { labelKey: 'stats.evening', icon: 'moon-outline' as const },
 ];
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -699,9 +702,8 @@ export default function StatsScreen() {
     const slots = TIME_SLOTS.map((s) => ({ ...s, label: t(s.labelKey), count: 0 }));
     for (const c of filtered) {
       const h = new Date(c.caught_at).getHours();
-      for (const slot of slots) {
-        if (h >= slot.range[0] && h < slot.range[1]) { slot.count++; break; }
-      }
+      // Heure locale ; les prises de nuit (minuit-5 h) comptent avec la soirée
+      if (!Number.isNaN(h)) slots[daySlotIndex(h)].count++;
     }
     return slots;
   }, [filtered, t]);
@@ -733,13 +735,8 @@ export default function StatsScreen() {
       .filter((c) => c.length_inches != null)
       .sort((a, b) => (b.length_inches ?? 0) - (a.length_inches ?? 0))[0] ?? null;
     const trophyCount = filtered.filter((c) => c.size_category === 'trophy').length;
-    const dayMap = new Map<string, number>();
-    for (const c of filtered) {
-      const day = new Date(c.caught_at).toISOString().slice(0, 10);
-      dayMap.set(day, (dayMap.get(day) ?? 0) + 1);
-    }
-    const bestDayCount = dayMap.size > 0 ? Math.max(...dayMap.values()) : 0;
-    const bestDayKey = [...dayMap.entries()].find(([, v]) => v === bestDayCount)?.[0] ?? null;
+    // Journée du pêcheur (heure locale), pas la journée UTC
+    const { key: bestDayKey, count: bestDayCount } = bestDay(filtered);
     return { heaviest, longest, trophyCount, bestDayCount, bestDayKey };
   }, [filtered]);
 
@@ -973,7 +970,7 @@ export default function StatsScreen() {
                     iconColor={colors.accent}
                     value={String(records.bestDayCount)}
                     sublabel={t('stats.bestDay')}
-                    species={new Date(records.bestDayKey).toLocaleDateString(locale, {
+                    species={dayKeyToLocalDate(records.bestDayKey).toLocaleDateString(locale, {
                       day: 'numeric',
                       month: 'short',
                     })}

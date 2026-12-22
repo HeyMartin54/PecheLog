@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   Image,
+  Platform,
   StyleSheet,
   ScrollView,
   Text,
@@ -9,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -172,6 +175,23 @@ export default function HomeScreen() {
 
   const [displayName, setDisplayName] = useState<string | null>(null);
   const knownUserId = user?.id ?? cachedUserId;
+
+  // Android : « retour » sur l'accueil = quitter l'app (elle passe à
+  // l'arrière-plan), comme partout sur Android. Sans cela, le retour dépilait
+  // les onglets et faisait réapparaître l'écran de connexion resté monté
+  // dessous, qui renvoyait aussitôt vers de NOUVEAUX onglets (état perdu).
+  // Actif seulement quand l'accueil est l'écran affiché : sur un écran ouvert
+  // par-dessus (saisie, détail), le retour garde son comportement normal.
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== 'android') return undefined;
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        BackHandler.exitApp();
+        return true;
+      });
+      return () => subscription.remove();
+    }, []),
+  );
 
   const summary = useMemo<HomeSummary>(() => {
     const lakeSet = new Set(
