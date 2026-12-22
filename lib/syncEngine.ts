@@ -67,6 +67,8 @@ let unsubscribers: (() => void)[] = [];
 let runPromise: Promise<EngineResult> | null = null;
 let rerunReason: SyncReason | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Motif de la demande qui attend son minuteur de regroupement. */
+let debounceReason: SyncReason = 'start';
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryIndex = 0;
 
@@ -220,6 +222,19 @@ export function requestSync(reason: SyncReason): void {
   if (!started) return;
   if (reason !== 'retry') retryIndex = 0;
   if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = null;
+  // App en arrière-plan : lancer le passage tout de suite. Sur Android, les
+  // minuteurs JavaScript ne se déclenchent pas tant que l'activité est en pause
+  // (JavaTimerManager de React Native) : un retour du réseau reçu téléphone
+  // verrouillé armait le minuteur ci-dessous, et rien ne partait avant le
+  // retour au premier plan. Ce qui reste vrai : un processus qu'Android a gelé
+  // ou tué ne peut pas synchroniser (ni les réessais, qui dépendent d'un
+  // minuteur) ; c'est le prochain retour au premier plan qui s'en charge.
+  if (AppState.currentState !== 'active') {
+    run(reason).catch(() => undefined);
+    return;
+  }
+  debounceReason = reason;
   debounceTimer = setTimeout(() => {
     debounceTimer = null;
     run(reason).catch(() => undefined);
@@ -270,6 +285,14 @@ export function startSyncEngine(): () => void {
 
   const appStateSub = AppState.addEventListener('change', (status: AppStateStatus) => {
     if (status === 'active') requestSync('foreground');
+    else if (debounceTimer) {
+      // L'app quitte le premier plan alors qu'une demande attend son minuteur de
+      // regroupement (prise enregistrée juste avant de verrouiller le téléphone) :
+      // ce minuteur ne se déclencherait qu'au retour. La lancer maintenant.
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+      run(debounceReason).catch(() => undefined);
+    }
   });
   unsubscribers.push(() => appStateSub.remove());
 

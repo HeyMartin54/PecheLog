@@ -51,6 +51,12 @@ const advance = (ms: number) => jest.advanceTimersByTimeAsync(ms);
 
 let appStateHandler: ((status: string) => void) | null = null;
 
+/** L'app passe au premier plan ou le quitte, comme le rapporte React Native. */
+function setAppState(status: 'active' | 'background'): void {
+  (AppState as { currentState: string }).currentState = status;
+  appStateHandler?.(status);
+}
+
 beforeEach(async () => {
   jest.useFakeTimers();
   await AsyncStorage.clear();
@@ -60,6 +66,7 @@ beforeEach(async () => {
   resetTripStorageForTests();
   await setCatchStoreUser(USER);
   appStateHandler = null;
+  (AppState as { currentState: string }).currentState = 'active';
   jest.spyOn(AppState, 'addEventListener').mockImplementation(((_type: string, handler: (s: string) => void) => {
     appStateHandler = handler;
     return { remove: jest.fn() };
@@ -482,6 +489,81 @@ describe('moteur de synchronisation : voyages', () => {
 
     expect(catches()).toHaveLength(1);
     expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, error: null });
+  });
+});
+
+describe('moteur de synchronisation : app en arrière-plan', () => {
+  // Sur Android, les minuteurs JavaScript ne se déclenchent pas tant que l'app
+  // est en arrière-plan (JavaTimerManager les suspend avec l'activité). Jest ne
+  // peut pas reproduire cela : ces tests vérifient le côté JavaScript, c'est-à-
+  // dire qu'AUCUN minuteur n'est nécessaire pour lancer le passage (le temps
+  // simulé n'avance pas).
+  const withoutTimers = () => advance(0);
+
+  it('RÉGRESSION : un retour du réseau reçu en arrière-plan lance le passage sans attendre de minuteur', async () => {
+    // Avant : l'événement armait le minuteur de regroupement (400 ms), suspendu
+    // en arrière-plan → rien ne partait avant le retour au premier plan.
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload() });
+    await advance(1000);
+    setAppState('background'); // téléphone verrouillé, ou autre app devant
+    await withoutTimers();
+    expect(catches()).toHaveLength(0);
+
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    await withoutTimers();
+
+    expect(catches()).toHaveLength(1);
+    expect(await getQueue()).toEqual([]);
+  });
+
+  it('RÉGRESSION : une prise enregistrée juste avant de verrouiller le téléphone part quand même', async () => {
+    // La demande attendait son minuteur de regroupement quand l'app a quitté le
+    // premier plan : elle est lancée à ce moment-là.
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    await enqueueCatch({ payload: payload() });
+    expect(catches()).toHaveLength(0);
+
+    setAppState('background');
+    await withoutTimers();
+
+    expect(catches()).toHaveLength(1);
+  });
+
+  it('en arrière-plan, un passage en échec ne tourne pas en boucle : le réessai attend son minuteur', async () => {
+    server.online = false;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    setAppState('background');
+    await enqueueCatch({ payload: payload() });
+    for (let i = 0; i < 5; i++) await withoutTimers();
+    expect(server.count('catches', 'insert')).toBe(1);
+
+    // Retour au premier plan : le passage est demandé comme avant
+    server.online = true;
+    setAppState('active');
+    await advance(1000);
+    expect(catches()).toHaveLength(1);
+  });
+
+  it('au premier plan, les demandes rapprochées restent regroupées', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    await enqueueCatch({ payload: payload({ notes: 'A' }) });
+    await advance(300);
+    expect(server.count('catches', 'insert')).toBe(0);
+    await enqueueCatch({ payload: payload({ notes: 'B' }) });
+    await advance(300); // le délai est reparti de zéro avec la seconde demande
+    expect(server.count('catches', 'insert')).toBe(0);
+
+    await advance(200);
+    expect(catches()).toHaveLength(2);
   });
 });
 
