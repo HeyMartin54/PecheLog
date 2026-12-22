@@ -25,6 +25,7 @@ import {
   type UserLure,
 } from '@/lib/lureStorage';
 import { attachLurePhoto, isLocalLurePhoto } from '@/lib/uploadLureMedia';
+import { useNavigation } from '@react-navigation/native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
@@ -195,6 +196,9 @@ function fmtTime(d: Date): string {
 
 export default function LogCatchScreen() {
   const router = useRouter();
+  // `router.back()` agit sur l'écran du DESSUS, quel qu'il soit : avant de
+  // naviguer après une attente, on demande à `navigation` si c'est encore nous.
+  const navigation = useNavigation();
   const { user, cachedUserId } = useAuth();
   // Identité locale : suffit pour saisir une prise, même sans session valide
   const knownUserId = user?.id ?? cachedUserId;
@@ -670,6 +674,10 @@ export default function LogCatchScreen() {
     } else {
       Alert.alert(t('log.offlineTitle'), t('log.offlineBody'));
     }
+    // Le pêcheur a pu quitter le formulaire pendant l'enregistrement (copie
+    // d'une longue vidéo) et ouvrir autre chose : `router.back()` fermerait
+    // CET écran-là. La prise est enregistrée ; la navigation n'est plus à nous.
+    if (!navigation.isFocused()) return;
     navigateAfterSave();
   };
 

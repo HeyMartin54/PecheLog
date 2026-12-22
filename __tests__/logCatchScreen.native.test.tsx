@@ -34,6 +34,11 @@ jest.mock('expo-router', () => ({
   useRouter: () => mockRouter,
   useLocalSearchParams: () => mockParams.current,
 }));
+// Le formulaire est-il encore l'écran du dessus ? (navigation.isFocused())
+const mockNavigation = { focused: true };
+jest.mock('@react-navigation/native', () => ({
+  useNavigation: () => ({ isFocused: () => mockNavigation.focused }),
+}));
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
@@ -229,6 +234,7 @@ beforeEach(async () => {
   mockRouter.canGoBack.mockReset();
   mockRouter.canGoBack.mockReturnValue(true);
   mockParams.current = {};
+  mockNavigation.focused = true;
   mockDialogs.shown.date = null;
   mockDialogs.shown.time = null;
   mockDialogs.opened = [];
@@ -464,6 +470,44 @@ describe('formulaire de prise : retour après l\'enregistrement', () => {
 
     expect(mockRouter.back).not.toHaveBeenCalled();
     expect(mockRouter.replace).toHaveBeenCalledWith('/(tabs)/trip');
+  });
+
+  it('RÉGRESSION : formulaire quitté PENDANT l\'enregistrement → la prise est enregistrée, aucun autre écran n\'est fermé', async () => {
+    const r = await renderForm();
+    const save = button(r, 'log.save');
+
+    await act(async () => {
+      const saving = save.props.onPress();
+      // Copie d'une longue vidéo : le pêcheur appuie sur « retour » et ouvre
+      // autre chose. Le formulaire n'est plus l'écran du dessus.
+      mockNavigation.focused = false;
+      await saving;
+    });
+    await flush();
+
+    expect(await getQueue()).toHaveLength(1);
+    // La prise est enregistrée, et on le dit
+    expect(alertSpy).toHaveBeenCalledWith('log.offlineTitle', 'log.offlineBody');
+    // Avant : router.back() fermait l'écran ouvert entre-temps
+    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
+  });
+
+  it('formulaire sans écran derrière lui, quitté pendant l\'enregistrement : pas de remplacement non plus', async () => {
+    mockRouter.canGoBack.mockReturnValue(false);
+    const r = await renderForm();
+    const save = button(r, 'log.save');
+
+    await act(async () => {
+      const saving = save.props.onPress();
+      mockNavigation.focused = false;
+      await saving;
+    });
+    await flush();
+
+    expect(await getQueue()).toHaveLength(1);
+    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
   });
 });
 
