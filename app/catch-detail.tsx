@@ -35,6 +35,7 @@ import { requestSync } from '@/lib/syncEngine';
 import { generateUuid } from '@/lib/uuid';
 import { getQueueItem, removeQueueItem, resolveMediaUri } from '@/lib/offlineQueue';
 import { useCatches } from '@/lib/hooks/useCatches';
+import { useCatchMediaUrls } from '@/lib/hooks/useCatchMediaUrls';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
@@ -140,6 +141,9 @@ export default function CatchDetailScreen() {
   const [weightLbs, setWeightLbs] = useState('');
   const [lengthInches, setLengthInches] = useState('');
   const [mediaItems, setMediaItems] = useState<CatchMedia[]>([]);
+  // Le bucket `catch-media` est privé : les médias envoyés s'affichent par des
+  // adresses signées (jamais `getPublicUrl`). Donne l'adresse à passer à <Image>.
+  const mediaUri = useCatchMediaUrls(mediaItems, isConnected);
   const [newMedia, setNewMedia] = useState<{ uri: string; type: 'photo' | 'video' }[]>([]);
   // Médias locaux d'une prise en attente (pas encore envoyés)
   const [pendingMedia, setPendingMedia] = useState<{ uri: string; type: 'photo' | 'video' }[]>([]);
@@ -582,14 +586,9 @@ export default function CatchDetailScreen() {
   }
 
   // Première photo de la prise, pour la carte visuelle de partage
-  const sharePhotoUri = (() => {
-    const photo = mediaItems.find((m) => m.media_type === 'photo');
-    if (!photo) return null;
-    if (photo.uploaded) {
-      return supabase.storage.from('catch-media').getPublicUrl(photo.storage_path).data.publicUrl;
-    }
-    return photo.local_uri;
-  })();
+  // (adresse signée si elle est envoyée, sinon son fichier local).
+  const sharePhoto = mediaItems.find((m) => m.media_type === 'photo');
+  const sharePhotoUri = sharePhoto ? mediaUri(sharePhoto, 'full') : null;
 
   async function handleShareText() {
     if (!catch_) return;
@@ -947,9 +946,8 @@ export default function CatchDetailScreen() {
                 </View>
               ))}
               {mediaItems.map((item) => {
-                const uri = item.uploaded
-                  ? supabase.storage.from('catch-media').getPublicUrl(item.thumbnail_path ?? item.storage_path).data.publicUrl
-                  : item.local_uri ?? undefined;
+                // null = rien à afficher (hors-ligne sans fichier local, vidéo sans vignette…)
+                const uri = mediaUri(item, 'thumbnail');
                 return (
                   <View key={item.id} style={styles.mediaThumbnail}>
                     {uri ? (

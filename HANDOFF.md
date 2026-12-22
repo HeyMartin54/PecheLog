@@ -25,9 +25,10 @@ Ce qui a changé pour ce chantier dans la fusion :
 - **Photos de leurres : bucket public `lure-media`**, plus `catch-media`. Sur le projet Supabase réel,
   `catch-media` est **privé** et n'accepte un envoi que dans `<userId>/…` : l'envoi vers `lures/<userId>/…`
   y était refusé. `uploadFileToStorage` prend maintenant le bucket en paramètre.
-- `catch-media` privé a une autre conséquence, **pas encore corrigée ici** : `catch-detail.tsx` affiche les
-  photos de prises par `getPublicUrl`, qui ne fonctionne que pour un bucket public → une photo de prise envoyée
-  ne peut pas s'afficher (voir `DATABASE.md`, « Storage Buckets »). À garder en tête pour le constat R-C2.
+- `catch-media` privé avait une autre conséquence : `catch-detail.tsx` affichait les photos de prises par
+  `getPublicUrl`, qui ne fonctionne que pour un bucket public → une photo de prise envoyée ne pouvait pas
+  s'afficher. **Corrigé dans cette branche** : adresses signées (`lib/catchMedia.ts`,
+  `lib/hooks/useCatchMediaUrls.ts`), le bucket reste privé. À relire avec le constat R-C2 (photos du détail).
 - Gardes de navigation (`login`, `(tabs)/_layout`) : la version de ce chantier a été gardée telle quelle.
 - Vérifications après fusion : voir la fin de `CLAUDE.md` et le message de commit de la fusion.
 
