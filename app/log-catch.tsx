@@ -33,6 +33,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { storeLength, storeWeight } from '@/lib/settingsStorage';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
+import { pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 import { getPositionSafe, watchFirstPosition } from '@/lib/locationSafe';
 import { fetchWithTimeout, isOnline } from '@/lib/net';
 import { getCatchStoreSnapshot } from '@/lib/catchStore';
@@ -436,8 +437,8 @@ export default function LogCatchScreen() {
   // Date et heure de la prise
   const [catchDateTime, setCatchDateTime] = useState<Date>(() => new Date());
   catchMomentRef.current = catchDateTime;
+  // iOS seulement : sélecteur intégré à l'écran (Android : dialogues, voir plus bas)
   const [showDateTimePicker, setShowDateTimePicker] = useState(false);
-  const [datePickerMode, setDatePickerMode] = useState<'date' | 'time'>('date');
   // Web : états string intermédiaires pour les TextInput
   const [webDate, setWebDate] = useState(() => fmtDate(new Date()));
   const [webTime, setWebTime] = useState(() => fmtTime(new Date()));
@@ -508,41 +509,37 @@ export default function LogCatchScreen() {
 
   const handleDateTimeCommit = async (dt: Date) => {
     setCatchDateTime(dt);
+    // Sans attendre le prochain rendu : une position qui arrive entre-temps
+    // doit demander la météo de CE moment.
+    catchMomentRef.current = dt;
     setWebDate(fmtDate(dt));
     setWebTime(fmtTime(dt));
     if (!effectiveCoords) return;
     await refreshWeather(effectiveCoords.latitude, effectiveCoords.longitude, dt);
   };
+  // Toujours la version du dernier rendu : les dialogues Android répondent
+  // bien après le rendu qui les a ouverts (position reçue entre-temps).
+  const handleDateTimeCommitRef = useRef(handleDateTimeCommit);
+  handleDateTimeCommitRef.current = handleDateTimeCommit;
 
-  const handlePickerChange = (event: { type?: string } | undefined, selected?: Date) => {
-    if (Platform.OS === 'android') {
-      setShowDateTimePicker(false);
-      // Sur Android, une fermeture sans choix (Annuler, retour) appelle quand
-      // même onChange AVEC la valeur de départ : tester `selected` ne suffit pas.
-      if (event?.type === 'dismissed' || !selected) {
-        if (datePickerMode === 'time') {
-          // La date vient d'être choisie à l'étape précédente : on la garde,
-          // avec l'heure inchangée, et la météo suit.
-          handleDateTimeCommit(catchDateTime);
-          setDatePickerMode('date');
-        }
-        return;
-      }
-      if (datePickerMode === 'date') {
-        const merged = new Date(selected);
-        merged.setHours(catchDateTime.getHours(), catchDateTime.getMinutes(), 0, 0);
-        setCatchDateTime(merged);
-        setDatePickerMode('time');
-        setShowDateTimePicker(true);
-      } else {
-        const merged = new Date(catchDateTime);
-        merged.setHours(selected.getHours(), selected.getMinutes(), 0, 0);
-        handleDateTimeCommit(merged);
-        setDatePickerMode('date');
-      }
-    } else {
-      if (selected) handleDateTimeCommit(selected);
-    }
+  // iOS : sélecteur intégré à l'écran.
+  const handlePickerChange = (_event: unknown, selected?: Date) => {
+    if (selected) handleDateTimeCommit(selected);
+  };
+
+  // Android : calendrier puis horloge, ouverts UNE fois par un appel. Le
+  // composant <DateTimePicker> rouvrait le dialogue à chaque nouveau rendu de
+  // l'écran (position, météo, leurres…) : le jour en cours de choix était
+  // effacé, et le résultat allait à la fonction d'un rendu périmé, qui ne
+  // connaissait pas la position reçue entre-temps (météo d'une autre heure).
+  //  - Annuler au calendrier : rien ne change ;
+  //  - Annuler à l'horloge : le jour choisi est gardé, heure inchangée.
+  // Aucun état « occupé » : la promesse d'un second appel fait pendant qu'un
+  // dialogue est ouvert peut ne jamais revenir (lib/androidDateTimePicker.ts).
+  const handlePickAndroidDateTime = () => {
+    pickAndroidDateTime(catchMomentRef.current, { maximumDate: new Date() })
+      .then((picked) => (picked ? handleDateTimeCommitRef.current(picked) : undefined))
+      .catch((error) => console.warn('[LogCatch] Date de la prise', error));
   };
 
   const handlePickMedia = async () => {
@@ -765,8 +762,8 @@ export default function LogCatchScreen() {
                   <TouchableOpacity
                     style={styles.dateTimeButton}
                     onPress={() => {
-                      setDatePickerMode('date');
-                      setShowDateTimePicker(true);
+                      if (Platform.OS === 'android') handlePickAndroidDateTime();
+                      else setShowDateTimePicker(true);
                     }}
                     activeOpacity={0.8}
                   >
@@ -784,8 +781,8 @@ export default function LogCatchScreen() {
                   {showDateTimePicker && (
                     <DateTimePicker
                       value={catchDateTime}
-                      mode={Platform.OS === 'ios' ? 'datetime' : datePickerMode}
-                      display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                      mode="datetime"
+                      display="spinner"
                       maximumDate={new Date()}
                       onChange={handlePickerChange}
                       locale={locale}

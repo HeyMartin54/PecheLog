@@ -38,15 +38,74 @@ jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
 
-// Sélecteur de date natif : on garde ses props pour simuler « OK » et « Annuler »
-const mockDatePicker: { props: Record<string, any> | null } = { props: null };
-jest.mock('@react-native-community/datetimepicker', () => ({
-  __esModule: true,
-  default: (props: Record<string, any>) => {
-    mockDatePicker.props = props;
-    return null;
-  },
-}));
+// Sélecteur de date et d'heure. Android : le VRAI code JavaScript de la
+// bibliothèque (le composant et DateTimePickerAndroid.open), au-dessus de
+// dialogues natifs simulés d'après son code Java (DatePickerModule.java /
+// TimePickerModule.java, open()) : un appel reçu pendant que le dialogue est
+// affiché ne l'ouvre pas une 2e fois — il REMET sa valeur à celle reçue, et la
+// promesse de cet appel n'est jamais tenue. iOS : on garde les props du
+// composant intégré à l'écran.
+type MockDialog = {
+  mode: 'date' | 'time';
+  /** Valeur affichée par le dialogue (ms). */
+  value: number;
+  settle: (result: { action: string; timestamp?: number; utcOffset?: number }) => void;
+};
+const mockDialogs = {
+  shown: { date: null, time: null } as Record<'date' | 'time', MockDialog | null>,
+  /** Dialogues réellement ouverts, dans l'ordre. */
+  opened: [] as MockDialog[],
+  /** Appels reçus pendant que le dialogue était affiché : sa valeur est écrasée. */
+  resets: [] as { mode: 'date' | 'time'; value: number }[],
+};
+const mockIosPicker: { props: Record<string, any> | null } = { props: null };
+jest.mock('@react-native-community/datetimepicker/src/picker', () => {
+  const picker = (mode: 'date' | 'time') => ({
+    open: (options: { value: number }) =>
+      new Promise((resolve) => {
+        const shown = mockDialogs.shown[mode];
+        if (shown) {
+          shown.value = options.value;
+          mockDialogs.resets.push({ mode, value: options.value });
+          return;
+        }
+        const dialog: MockDialog = {
+          mode,
+          value: options.value,
+          settle: (result) => {
+            if (mockDialogs.shown[mode] !== dialog) return;
+            mockDialogs.shown[mode] = null;
+            resolve(result);
+          },
+        };
+        mockDialogs.shown[mode] = dialog;
+        mockDialogs.opened.push(dialog);
+      }),
+    dismiss: async () => {
+      const shown = mockDialogs.shown[mode];
+      shown?.settle({ action: 'dismissedAction' });
+      return !!shown;
+    },
+  });
+  return { __esModule: true, default: { date: picker('date'), time: picker('time') } };
+});
+jest.mock('@react-native-community/datetimepicker/src/DateTimePickerAndroid', () =>
+  jest.requireActual('@react-native-community/datetimepicker/src/DateTimePickerAndroid.android.js'),
+);
+jest.mock('@react-native-community/datetimepicker', () => {
+  const ReactActual = require('react');
+  const { DateTimePickerAndroid } = require('@react-native-community/datetimepicker/src/DateTimePickerAndroid');
+  const AndroidComponent = jest.requireActual('@react-native-community/datetimepicker/src/datetimepicker.android.js').default;
+  return {
+    __esModule: true,
+    DateTimePickerAndroid,
+    default: (props: Record<string, any>) => {
+      if (require('react-native').Platform.OS === 'android') return ReactActual.createElement(AndroidComponent, props);
+      mockIosPicker.props = props;
+      return null;
+    },
+  };
+});
 
 type MockPosition = { coords: { latitude: number; longitude: number; speed: number | null } };
 const mockLocation = {
@@ -170,7 +229,11 @@ beforeEach(async () => {
   mockRouter.canGoBack.mockReset();
   mockRouter.canGoBack.mockReturnValue(true);
   mockParams.current = {};
-  mockDatePicker.props = null;
+  mockDialogs.shown.date = null;
+  mockDialogs.shown.time = null;
+  mockDialogs.opened = [];
+  mockDialogs.resets = [];
+  mockIosPicker.props = null;
   Object.assign(mockLocation, {
     permission: 'granted',
     position: { coords: { latitude: 46.9412, longitude: -71.3871, speed: 1.5 } },
@@ -405,13 +468,33 @@ describe('formulaire de prise : retour après l\'enregistrement', () => {
 });
 
 describe('formulaire de prise : date, heure et météo', () => {
+  /** Le dialogue affiché (échec net s'il n'y en a pas). */
+  function dialog(mode: 'date' | 'time'): MockDialog {
+    const shown = mockDialogs.shown[mode];
+    if (!shown) throw new Error(`aucun dialogue « ${mode} » affiché`);
+    return shown;
+  }
+
+  /** « OK » : Android rend le jour choisi (calendrier) ou l'heure choisie (horloge). */
+  async function confirmDialog(mode: 'date' | 'time', picked: Date) {
+    const shown = dialog(mode);
+    const result = new Date(shown.value);
+    if (mode === 'date') result.setFullYear(picked.getFullYear(), picked.getMonth(), picked.getDate());
+    else result.setHours(picked.getHours(), picked.getMinutes(), 0, 0);
+    await act(async () => { shown.settle({ action: `${mode}SetAction`, timestamp: result.getTime(), utcOffset: 0 }); });
+  }
+
+  /** « Annuler », retour, toucher à côté. */
+  async function cancelDialog(mode: 'date' | 'time') {
+    const shown = dialog(mode);
+    await act(async () => { shown.settle({ action: 'dismissedAction' }); });
+  }
+
   /** Ouvre le sélecteur Android puis choisit une date et une heure. */
   async function pickMoment(r: ReactTestRenderer, date: Date) {
     await press(r, '📅');
-    expect(mockDatePicker.props?.mode).toBe('date');
-    await act(async () => { mockDatePicker.props!.onChange({ type: 'set' }, date); });
-    expect(mockDatePicker.props?.mode).toBe('time');
-    await act(async () => { mockDatePicker.props!.onChange({ type: 'set' }, date); });
+    await confirmDialog('date', date);
+    await confirmDialog('time', date);
     await flush(60);
   }
 
@@ -466,16 +549,14 @@ describe('formulaire de prise : date, heure et météo', () => {
   it('RÉGRESSION Android : « Annuler » dans le calendrier ferme le sélecteur sans rien changer', async () => {
     const r = await renderForm();
     await press(r, '📅');
-    const shown = mockDatePicker.props!.value as Date;
+    const shown = new Date(dialog('date').value);
 
-    // Android rappelle onChange avec la valeur de DÉPART quand on annule
-    mockDatePicker.props = { ...mockDatePicker.props!, mode: 'closed-marker' };
-    const onChange = (r.root.findAll((n) => typeof n.props.onChange === 'function' && n.props.mode === 'date')[0]).props.onChange;
-    await act(async () => { onChange({ type: 'dismissed' }, shown); });
+    await cancelDialog('date');
     await flush();
 
     // Le sélecteur d'heure ne s'ouvre PAS à la suite (avant : il s'ouvrait)
-    expect(r.root.findAll((n) => typeof n.props.onChange === 'function' && (n.props.mode === 'date' || n.props.mode === 'time'))).toHaveLength(0);
+    expect(mockDialogs.shown.time).toBeNull();
+    expect(mockDialogs.opened).toHaveLength(1);
 
     await press(r, 'log.save');
     await flush();
@@ -489,10 +570,8 @@ describe('formulaire de prise : date, heure et météo', () => {
     const threeDaysAgo = new Date(initial.getTime() - 3 * 24 * 3_600_000);
 
     await press(r, '📅');
-    await act(async () => { mockDatePicker.props!.onChange({ type: 'set' }, threeDaysAgo); });
-    expect(mockDatePicker.props?.mode).toBe('time');
-    const timeValue = mockDatePicker.props!.value as Date;
-    await act(async () => { mockDatePicker.props!.onChange({ type: 'dismissed' }, timeValue); });
+    await confirmDialog('date', threeDaysAgo);
+    await cancelDialog('time');
     await flush(60);
 
     await press(r, 'log.save');
@@ -501,5 +580,132 @@ describe('formulaire de prise : date, heure et météo', () => {
     const saved = new Date(item.payload.caught_at);
     expect(saved.getDate()).toBe(threeDaysAgo.getDate());
     expect(saved.getHours()).toBe(initial.getHours());
+  });
+
+  it('RÉGRESSION Android : un nouveau rendu de l\'écran ne touche pas au dialogue ouvert (le jour en cours de choix n\'est pas effacé)', async () => {
+    const r = await renderForm();
+    const initial = new Date();
+    const twoDaysAgo = new Date(initial.getTime() - 2 * 24 * 3_600_000);
+
+    await press(r, '📅');
+    expect(mockDialogs.opened.map((d) => d.mode)).toEqual(['date']);
+
+    // N'importe quel nouveau rendu : position, météo, liste des leurres…
+    await act(async () => { r.update(<LogCatchScreen />); });
+    await flush();
+    expect(mockDialogs.resets).toEqual([]);
+    expect(mockDialogs.opened).toHaveLength(1);
+
+    await confirmDialog('date', twoDaysAgo);
+    expect(mockDialogs.opened.map((d) => d.mode)).toEqual(['date', 'time']);
+    // L'horloge s'ouvre sur le jour choisi, à l'heure de départ
+    expect(new Date(dialog('time').value).getDate()).toBe(twoDaysAgo.getDate());
+    expect(new Date(dialog('time').value).getHours()).toBe(initial.getHours());
+
+    await act(async () => { r.update(<LogCatchScreen />); });
+    await flush();
+    expect(mockDialogs.resets).toEqual([]);
+    expect(mockDialogs.opened).toHaveLength(2);
+
+    await confirmDialog('time', twoDaysAgo);
+    await flush(60);
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(Math.abs(Date.parse(item.payload.caught_at) - twoDaysAgo.getTime())).toBeLessThan(60_000);
+  });
+
+  it('RÉGRESSION Android : position reçue pendant que l\'horloge est ouverte → la météo est celle de l\'heure CHOISIE', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    mockLocation.position = null;
+    const r = await renderForm();
+    const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000);
+
+    // Le pêcheur ouvre le sélecteur AVANT que le GPS ait répondu
+    await press(r, '📅');
+    await confirmDialog('date', threeHoursAgo);
+    expect(mockDialogs.shown.time).not.toBeNull();
+
+    // La position arrive : l'écran se redessine, la météo de l'heure de départ est demandée
+    const watch = mockLocation.watches[mockLocation.watches.length - 1];
+    await act(async () => { watch.callback({ coords: { latitude: 48.4321, longitude: -71.0567, speed: 2 } }); });
+    await flush(60);
+    expect(mockDialogs.resets).toEqual([]);
+
+    // OK sur l'horloge : le résultat est traité avec la position du MOMENT
+    await confirmDialog('time', threeHoursAgo);
+    await flush(60);
+    await press(r, 'log.save');
+    await flush();
+
+    const [item] = await getQueue();
+    expect(Math.abs(Date.parse(item.payload.caught_at) - threeHoursAgo.getTime())).toBeLessThan(60_000);
+    expect(item.payload).toMatchObject({
+      latitude: 48.4321,
+      // Météo d'il y a trois heures (historique), pas celle de maintenant (30 °C)
+      temperature_c: 5,
+      weather_conditions: 'Pluie',
+    });
+  });
+
+  it('Android : deux appuis sur le bouton de date → un seul dialogue, et le choix est quand même appliqué', async () => {
+    const r = await renderForm();
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 3_600_000);
+
+    // Le second appel ne reçoit jamais de réponse d'Android : rien ne doit en dépendre
+    await press(r, '📅');
+    await press(r, '📅');
+    expect(mockDialogs.opened).toHaveLength(1);
+
+    await confirmDialog('date', twoDaysAgo);
+    await confirmDialog('time', twoDaysAgo);
+    await flush(60);
+    expect(mockDialogs.opened.map((d) => d.mode)).toEqual(['date', 'time']);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(Math.abs(Date.parse(item.payload.caught_at) - twoDaysAgo.getTime())).toBeLessThan(60_000);
+  });
+
+  it('Android : le calendrier ne propose pas de date future, et aucun composant <DateTimePicker> n\'est monté', async () => {
+    const r = await renderForm();
+    const before = Date.now();
+    const spy = jest.spyOn(
+      jest.requireMock('@react-native-community/datetimepicker').DateTimePickerAndroid,
+      'open',
+    );
+
+    await press(r, '📅');
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    const args = spy.mock.calls[0][0] as { mode: string; value: Date; maximumDate?: Date };
+    expect(args.mode).toBe('date');
+    expect(Math.abs(args.value.getTime() - before)).toBeLessThan(5000);
+    expect(Math.abs((args.maximumDate as Date).getTime() - before)).toBeLessThan(5000);
+    expect(mockIosPicker.props).toBeNull();
+    expect(r.root.findAll((n) => typeof n.props.onChange === 'function' && n.props.maximumDate != null)).toHaveLength(0);
+    await cancelDialog('date');
+  });
+
+  it('iOS : le sélecteur intégré à l\'écran est gardé, et la météo suit le moment choisi', async () => {
+    jest.requireActual('react-native').Platform.OS = 'ios';
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+    const yesterday = new Date(Date.now() - 26 * 3_600_000);
+
+    await press(r, '📅');
+    expect(mockDialogs.opened).toHaveLength(0);
+    expect(mockIosPicker.props).toMatchObject({ mode: 'datetime', display: 'spinner' });
+    await act(async () => { mockIosPicker.props!.onChange({ type: 'set' }, yesterday); });
+    await flush(60);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(Date.parse(item.payload.caught_at)).toBe(yesterday.getTime());
+    expect(item.payload).toMatchObject({ temperature_c: 5, weather_conditions: 'Pluie' });
   });
 });
