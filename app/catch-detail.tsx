@@ -34,7 +34,7 @@ import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/cat
 import { discardPendingCatch, requestWeatherBackfill } from '@/lib/offlineSync';
 import { requestSync } from '@/lib/syncEngine';
 import { generateUuid } from '@/lib/uuid';
-import { getQueueItem, removeQueueItem, resolveMediaUri } from '@/lib/offlineQueue';
+import { getQueueItem, removeQueueItem, resolveMediaUri, subscribeQueue } from '@/lib/offlineQueue';
 import { useCatches } from '@/lib/hooks/useCatches';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { useAuth } from '@/contexts/AuthContext';
@@ -148,8 +148,13 @@ export default function CatchDetailScreen() {
   const [lengthInches, setLengthInches] = useState('');
   const [mediaItems, setMediaItems] = useState<CatchMedia[]>([]);
   const [newMedia, setNewMedia] = useState<{ uri: string; type: 'photo' | 'video' }[]>([]);
-  // Médias locaux d'une prise en attente (pas encore envoyés)
-  const [pendingMedia, setPendingMedia] = useState<{ uri: string; type: 'photo' | 'video' }[]>([]);
+  // Fichiers locaux de la file d'attente pour cette prise : pas encore envoyés,
+  // ou refusés par le serveur (la prise elle-même peut déjà être synchronisée)
+  const [pendingMedia, setPendingMedia] = useState<
+    { id: string; uri: string; type: 'photo' | 'video'; refused: boolean }[]
+  >([]);
+  // Augmente quand les médias en file changent → la liste du serveur est relue
+  const [mediaVersion, setMediaVersion] = useState(0);
   const [notes, setNotes] = useState('');
   const [latitude, setLatitude] = useState<number | null>(null);
   const [longitude, setLongitude] = useState<number | null>(null);
@@ -222,23 +227,43 @@ export default function CatchDetailScreen() {
       }
     })();
     return () => { cancelled = true; };
-  }, [id, user?.id, isPending, isConnected]);
+  }, [id, user?.id, isPending, isConnected, mediaVersion]);
 
-  // 3) Médias locaux d'une prise en attente
+  // 3) Fichiers locaux de la file d'attente, tant qu'ils ne sont pas envoyés —
+  //    que la prise soit encore en attente ou déjà synchronisée. Les prises
+  //    partent AVANT leurs photos : ne regarder la file que pour une prise en
+  //    attente faisait disparaître la photo dès la confirmation de la prise,
+  //    et une photo refusée par le serveur n'était jamais affichée.
+  //    L'écran suit la file : quand un envoi aboutit, ou quand l'élément
+  //    disparaît, la liste du serveur est relue (effet 2).
   useEffect(() => {
-    if (!id || !isPending) { setPendingMedia([]); return; }
+    if (!id) { setPendingMedia([]); return; }
     let cancelled = false;
-    getQueueItem(id).then((item) => {
-      if (cancelled || !item) return;
-      const local: { uri: string; type: 'photo' | 'video' }[] = [];
-      for (const m of item.media) {
-        const uri = resolveMediaUri(m.uri);
-        if (uri) local.push({ uri, type: m.type });
-      }
-      setPendingMedia(local);
-    });
-    return () => { cancelled = true; };
-  }, [id, isPending]);
+    let known: string | null | undefined; // undefined = file pas encore lue
+    const read = () => {
+      getQueueItem(id).then((item) => {
+        if (cancelled) return;
+        const signature = item
+          ? item.media.map((m) => `${m.id}:${m.uploaded ? 1 : 0}:${m.blocked ? 1 : 0}`).join('|')
+          : null;
+        if (signature === known) return;
+        const firstRead = known === undefined;
+        known = signature;
+        const local: { id: string; uri: string; type: 'photo' | 'video'; refused: boolean }[] = [];
+        for (const m of item?.media ?? []) {
+          if (m.uploaded) continue; // envoyé : c'est la version du serveur qui s'affiche
+          const uri = resolveMediaUri(m.uri);
+          if (uri) local.push({ id: m.id, uri, type: m.type, refused: m.blocked === true });
+        }
+        setPendingMedia(local);
+        if (!firstRead) setMediaVersion((v) => v + 1);
+      });
+    };
+    read();
+    // Tout événement de la file est traité de la même façon : relire l'élément
+    const unsubscribe = subscribeQueue(() => read());
+    return () => { cancelled = true; unsubscribe(); };
+  }, [id]);
 
   // 4) Introuvable partout (ni localement, ni sur le serveur) → retour
   useEffect(() => {
@@ -595,10 +620,15 @@ export default function CatchDetailScreen() {
     }
   }
 
+  // Un fichier de la file déjà présent dans la liste du serveur (même
+  // identifiant) n'est pas affiché une seconde fois.
+  const localMedia = pendingMedia.filter((p) => !mediaItems.some((m) => m.id === p.id));
+
   // Première photo de la prise, pour la carte visuelle de partage
   const sharePhotoUri = (() => {
     const photo = mediaItems.find((m) => m.media_type === 'photo');
-    if (!photo) return null;
+    // Pas encore de photo sur le serveur : celle qui attend sur l'appareil
+    if (!photo) return localMedia.find((m) => m.type === 'photo')?.uri ?? null;
     if (photo.uploaded) {
       return supabase.storage.from('catch-media').getPublicUrl(photo.storage_path).data.publicUrl;
     }
@@ -948,16 +978,21 @@ export default function CatchDetailScreen() {
           )}
 
           {/* Thumbnails des médias */}
-          {(mediaItems.length > 0 || newMedia.length > 0 || pendingMedia.length > 0 || editing) && (
+          {(mediaItems.length > 0 || newMedia.length > 0 || localMedia.length > 0 || editing) && (
             <View style={styles.mediaThumbnailRow}>
-              {pendingMedia.map((item, idx) => (
-                <View key={`pending-${idx}`} style={styles.mediaThumbnail}>
+              {localMedia.map((item) => (
+                <View key={`pending-${item.id}`} style={styles.mediaThumbnail}>
                   <Image source={{ uri: item.uri }} style={styles.mediaThumbnailImg} />
                   {item.type === 'video' && (
                     <View style={styles.videoOverlay}>
                       <Text style={styles.videoIcon}>▶</Text>
                     </View>
                   )}
+                  <View style={[styles.mediaStateBadge, item.refused && styles.mediaStateBadgeRefused]}>
+                    <Text style={styles.mediaStateText} numberOfLines={1}>
+                      {t(item.refused ? 'detail.mediaRefused' : 'detail.mediaWaiting')}
+                    </Text>
+                  </View>
                 </View>
               ))}
               {mediaItems.map((item) => {
@@ -1912,6 +1947,23 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 10,
     fontWeight: '700',
+  },
+  mediaStateBadge: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingVertical: 2,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    alignItems: 'center',
+  },
+  mediaStateBadgeRefused: {
+    backgroundColor: 'rgba(170, 30, 30, 0.85)',
+  },
+  mediaStateText: {
+    color: '#fff',
+    fontSize: 10,
+    fontWeight: '600',
   },
   mediaAddBtn: {
     width: 72,
