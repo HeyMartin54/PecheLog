@@ -18,7 +18,7 @@ import LurePicker from '@/components/LurePicker';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { loadCatchesCache } from '@/lib/catchCache';
-import { getPositionSafe } from '@/lib/locationSafe';
+import { getPositionSafe, watchFirstPosition } from '@/lib/locationSafe';
 import { formatLureSpecs } from '@/lib/lureSpecs';
 import { useLureBox } from '@/lib/hooks/useLureBox';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
@@ -45,6 +45,13 @@ import {
 import { supabase } from '@/lib/supabase';
 
 type QuickCatchState = 'idle' | 'loading' | 'success';
+
+// Prise rapide, après une recherche GPS sans résultat : durée maximale de
+// l'écoute prolongée (l'onglet reste monté : le GPS ne doit pas rester allumé
+// indéfiniment), et âge au-delà duquel la position reçue n'est plus « ici »
+// (même limite que la première étape de getPositionSafe).
+const GPS_WARMUP_MAX_MS = 3 * 60 * 1000;
+const WARM_POSITION_MAX_AGE_MS = 30 * 1000;
 
 /** Nom du lac le plus proche (best-effort, null si indisponible ou hors-ligne). */
 async function fetchGpsLakeNameQuick(): Promise<string | null> {
@@ -151,6 +158,27 @@ export default function TripScreen() {
   // qu'au rendu suivant, trop tard pour arrêter le second appui.
   const quickCatchBusy = useRef(false);
   const startTripBusy = useRef(false);
+  // Prise rapide sans position (GPS froid, pas de réseau) : le GPS reste à
+  // l'écoute après l'échec, pour que l'appui SUIVANT réussisse. La position
+  // reçue n'enregistre rien toute seule — une prise ne naît que d'un appui.
+  const stopGpsWarmup = useRef<(() => void) | null>(null);
+  const warmPosition = useRef<Location.LocationObject | null>(null);
+
+  const startGpsWarmup = () => {
+    stopGpsWarmup.current?.();
+    stopGpsWarmup.current = watchFirstPosition(
+      (loc) => { warmPosition.current = loc; },
+      { maxWaitMs: GPS_WARMUP_MAX_MS },
+    );
+  };
+
+  // On quitte l'onglet (ou l'écran est démonté) : le GPS est relâché.
+  useFocusEffect(
+    useCallback(() => () => {
+      stopGpsWarmup.current?.();
+      stopGpsWarmup.current = null;
+    }, []),
+  );
 
   useFocusEffect(
     useCallback(() => {
@@ -307,12 +335,21 @@ export default function TripScreen() {
         return;
       }
 
-      const loc = await getPositionSafe();
+      // Position reçue à l'instant par l'écoute prolongée (recherche précédente
+      // sans résultat) : inutile de chercher de nouveau.
+      const warm = warmPosition.current;
+      const loc =
+        warm && Date.now() - warm.timestamp <= WARM_POSITION_MAX_AGE_MS ? warm : await getPositionSafe();
       if (!loc) {
+        // On n'abandonne pas le GPS : il continue de chercher, et le message
+        // invite à réessayer (rien n'est enregistré sans un nouvel appui).
+        startGpsWarmup();
         Alert.alert(t('log.locationTitle'), t('trip.gpsNotFound'));
         setQuickState('idle');
         return;
       }
+      stopGpsWarmup.current?.();
+      stopGpsWarmup.current = null;
 
       const last = await loadLastCatchSettings();
       const species = quickSpecies ?? last?.species ?? null;

@@ -79,3 +79,21 @@ export async function pickAndroidDateTime(
   result.setHours(time.getHours(), time.getMinutes(), 0, 0);
   return result;
 }
+
+/**
+ * Ferme le dialogue de date ou d'heure s'il est ouvert. À appeler quand l'écran
+ * qui l'a ouvert disparaît : le composant <DateTimePicker> le faisait tout seul
+ * en se démontant ; sans cela, le dialogue restait affiché par-dessus l'écran
+ * précédent. Sans effet (et sans erreur) s'il n'y en a pas.
+ */
+export function dismissAndroidPickers(): void {
+  for (const mode of ['date', 'time'] as const) {
+    try {
+      const closing = DateTimePickerAndroid.dismiss(mode) as Promise<boolean> | undefined;
+      // dismiss() rend une promesse : un refus ne doit pas remonter
+      closing?.catch?.(() => undefined);
+    } catch {
+      /* aucun dialogue, ou module natif indisponible */
+    }
+  }
+}

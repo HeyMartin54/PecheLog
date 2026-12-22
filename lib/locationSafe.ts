@@ -43,3 +43,70 @@ export async function getPositionSafe(timeoutMs = 12000): Promise<Location.Locat
     return null;
   }
 }
+
+// ─── Écoute prolongée : la position qui arrive APRÈS la recherche ─────────────
+// getPositionSafe() abandonne au bout d'environ 17 s. Avec un GPS froid et sans
+// réseau (premier lancer de la journée sur un lac isolé), la première position
+// demande souvent 30 s ou plus : elle arrivait juste après l'abandon, et
+// personne ne l'écoutait plus.
+
+/** Même limite que l'étape 4 de getPositionSafe : au-delà, ce n'est plus « ici ». */
+const MAX_WATCHED_POSITION_AGE_MS = 10 * 60 * 1000;
+
+/**
+ * Écoute le GPS jusqu'à la PREMIÈRE position, la remet à `onPosition`, puis
+ * s'arrête. Retourne la fonction d'arrêt (sans effet si l'écoute est finie).
+ *
+ * À n'appeler qu'avec la permission de localisation accordée : sans elle,
+ * l'écoute ne démarre pas et `onPosition` n'est jamais appelée.
+ *
+ * `maxWaitMs` : arrêt de lui-même après ce délai (un écran qui reste monté,
+ * comme un onglet, ne doit pas laisser le GPS allumé indéfiniment).
+ */
+export function watchFirstPosition(
+  onPosition: (loc: Location.LocationObject) => void,
+  options: { maxWaitMs?: number } = {},
+): () => void {
+  let stopped = false;
+  let subscription: Location.LocationSubscription | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const stop = () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    try { subscription?.remove(); } catch { /* déjà retirée */ }
+    subscription = null;
+  };
+
+  if (options.maxWaitMs != null) timer = setTimeout(stop, options.maxWaitMs);
+
+  Location.watchPositionAsync(
+    {
+      accuracy: Location.Accuracy.High,
+      // Android : ne pas rouvrir le dialogue système « améliorer la précision »
+      // (la recherche d'ouverture l'a déjà proposé ; il surgirait une 2e fois).
+      mayShowUserSettingsDialog: false,
+    },
+    (loc) => {
+      if (stopped) return;
+      // iOS remet parfois d'abord une position gardée en mémoire (de la veille,
+      // à la maison) : ce n'est pas l'endroit de la prise.
+      if (Date.now() - loc.timestamp > MAX_WATCHED_POSITION_AGE_MS) return;
+      stop();
+      onPosition(loc);
+    },
+  )
+    .then((sub) => {
+      // L'abonnement n'existe qu'une fois la promesse tenue : un arrêt demandé
+      // entre-temps (écran fermé, position déjà reçue) doit quand même le retirer.
+      if (stopped) sub.remove();
+      else subscription = sub;
+    })
+    .catch((e) => {
+      // Permission retirée, localisation coupée : comme avant, pas de position.
+      console.warn('[Location] Écoute GPS impossible', e);
+    });
+
+  return stop;
+}

@@ -14,6 +14,7 @@ type OpenArgs = {
 
 const mockOpened: OpenArgs[] = [];
 let mockOpenThrows = false;
+const mockDismiss = jest.fn(async (_mode: string) => true);
 
 jest.mock('@react-native-community/datetimepicker', () => ({
   __esModule: true,
@@ -22,17 +23,19 @@ jest.mock('@react-native-community/datetimepicker', () => ({
       if (mockOpenThrows) throw new Error('aucune activité');
       mockOpened.push(args);
     },
-    dismiss: jest.fn(async () => true),
+    dismiss: (mode: string) => mockDismiss(mode),
   },
 }));
 
-import { pickAndroid, pickAndroidDateTime } from '@/lib/androidDateTimePicker';
+import { dismissAndroidPickers, pickAndroid, pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 beforeEach(() => {
   mockOpened.length = 0;
   mockOpenThrows = false;
+  mockDismiss.mockReset();
+  mockDismiss.mockImplementation(async () => true);
 });
 
 describe('pickAndroid', () => {
@@ -129,5 +132,19 @@ describe('pickAndroidDateTime', () => {
     mockOpened[1].onChange({ type: 'set' }, new Date(2026, 0, 1, 23, 59));
     await promise;
     expect(start.getTime()).toBe(before);
+  });
+});
+
+describe('dismissAndroidPickers', () => {
+  test('ferme le calendrier ET l\'horloge', () => {
+    dismissAndroidPickers();
+    expect(mockDismiss.mock.calls.map((c) => c[0])).toEqual(['date', 'time']);
+  });
+
+  test('ne lève jamais : module natif absent, refus, ou aucun dialogue ouvert', async () => {
+    mockDismiss.mockImplementationOnce(() => { throw new Error('module natif indisponible'); });
+    mockDismiss.mockImplementationOnce(() => Promise.reject(new Error('aucune activité')));
+    expect(() => dismissAndroidPickers()).not.toThrow();
+    await new Promise((r) => setTimeout(r, 0)); // le refus de la promesse ne remonte pas non plus
   });
 });

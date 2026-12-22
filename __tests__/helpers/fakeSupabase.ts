@@ -7,7 +7,11 @@
 //  • pannes injectables pour une table / opération donnée ;
 //  • colonnes connues (facultatif) : une clé inconnue dans les données envoyées
 //    est refusée (PGRST204, HTTP 400), comme le fait PostgREST ;
+//  • lignes propres à chaque compte (facultatif, `ownerColumn`) : la politique
+//    RLS « USING (auth.uid() = user_id) WITH CHECK (idem) » de DATABASE.md ;
 //  • latence optionnelle, pour tester ce qui arrive PENDANT une requête ;
+//  • réponse retenue (facultatif, `onResponse`) : la requête est exécutée, sa
+//    réponse arrive plus tard (signal faible : elle peut être dépassée) ;
 //  • fonctions distantes (`rpc`) : déclarées dans `server.rpc`. Une fonction non
 //    déclarée « n'existe pas » (PGRST202), comme sur un projet où le script du
 //    catalogue de leurres n'a pas été exécuté.
@@ -31,12 +35,32 @@ export const server = {
   failures: [] as { table: string; op: Op; result: Result }[],
   /** Colonnes de chaque table (si renseigné : toute autre clé est refusée) */
   columns: {} as Record<string, string[]>,
+  /**
+   * Colonne qui porte le propriétaire des lignes d'une table, ex.
+   * `{ trips: 'user_id' }` (si renseigné pour la table) :
+   *  • un select ne retourne que les lignes de l'utilisateur de la session ;
+   *  • un upsert qui tombe sur une ligne d'un autre compte, ou qui écrit une
+   *    ligne au nom d'un autre, est refusé EN ENTIER (42501, HTTP 403) : c'est
+   *    ce que fait PostgreSQL pour INSERT … ON CONFLICT DO UPDATE ;
+   *  • un update / delete qui touche une ligne d'un autre compte est refusé de
+   *    même. (PostgreSQL, lui, ignorerait ces lignes sans rien dire : ici le
+   *    refus rend visible une requête qui vise les données d'un autre.)
+   */
+  ownerColumn: {} as Record<string, string>,
   /** Journal de toutes les requêtes reçues */
   log: [] as { table: string; op: Op; payload?: unknown }[],
   /** Appelé au début de chaque requête (pour agir « pendant » un envoi) */
   onRequest: null as null | ((table: string, op: Op) => void | Promise<void>),
   /** Fonctions distantes : nom → ce qu'elle répond (journal et pannes : table `rpc:<nom>`, op `select`) */
   rpc: {} as Record<string, (args: Row) => Result | Promise<Result>>,
+  /** Demandes d'adresses signées reçues par le Storage */
+  signedUrlRequests: [] as { bucket: string; paths: string[] }[],
+  /**
+   * Appelé quand la réponse est PRÊTE, avant qu'elle soit remise (si renseigné
+   * au moment où la requête part) : le serveur a déjà exécuté la requête ;
+   * retourner une promesse retient la réponse, qui garde l'état de ce moment-là.
+   */
+  onResponse: null as null | ((table: string, op: Op) => void | Promise<void>),
 
   reset() {
     this.tables = {};
@@ -45,9 +69,12 @@ export const server = {
     this.latencyMs = 0;
     this.failures = [];
     this.columns = {};
+    this.ownerColumn = {};
     this.log = [];
     this.onRequest = null;
     this.rpc = {};
+    this.signedUrlRequests = [];
+    this.onResponse = null;
   },
   rows(table: string): Row[] {
     return (this.tables[table] ??= []);
@@ -87,6 +114,12 @@ class Builder implements PromiseLike<Result> {
   update(payload: unknown) { this.op = 'update'; this.payload = payload; return this; }
   delete() { this.op = 'delete'; return this; }
   eq(column: string, value: unknown) { this.filters.push((r) => r[column] === value); return this; }
+  gt(column: string, value: unknown) {
+    // Deux dates se comparent comme des instants, quel que soit leur format d'écriture
+    const rank = (v: unknown) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? Date.parse(v) : (v as number));
+    this.filters.push((r) => r[column] != null && rank(r[column]) > rank(value));
+    return this;
+  }
   in(column: string, values: unknown[]) { this.filters.push((r) => values.includes(r[column])); return this; }
   is(column: string, value: unknown) { this.filters.push((r) => (r[column] ?? null) === value); return this; }
   not(column: string, _op: string, value: unknown) { this.filters.push((r) => (r[column] ?? null) !== value); return this; }
@@ -129,8 +162,32 @@ class Builder implements PromiseLike<Result> {
     }
 
     const rows = server.rows(this.table);
-    const matches = (r: Row) => this.filters.every((f) => f(r));
+    const ownerColumn = server.ownerColumn[this.table];
+    const foreign = (r: Row) => ownerColumn != null && r[ownerColumn] !== server.sessionUserId;
+    // Un select ne « voit » que les lignes de l'utilisateur (politique USING)
+    const matches = (r: Row) =>
+      this.filters.every((f) => f(r)) && !(this.op === 'select' && foreign(r));
     let affected: Row[] = [];
+
+    if (ownerColumn != null && this.op !== 'select') {
+      const incoming = (Array.isArray(this.payload) ? this.payload : [this.payload]) as Row[];
+      const conflict =
+        this.op === 'upsert' && incoming.some((raw) => rows.some((r) => r.id === raw.id && foreign(r)));
+      const refused =
+        this.op === 'insert' || this.op === 'upsert'
+          ? conflict || incoming.some((raw) => foreign(raw ?? {}))
+          : rows.some((r) => matches(r) && foreign(r));
+      if (refused) {
+        return {
+          data: null,
+          error: {
+            message: `new row violates row-level security policy${conflict ? ' (USING expression)' : ''} for table "${this.table}"`,
+            code: '42501',
+          },
+          status: 403,
+        };
+      }
+    }
 
     if (this.op === 'insert' || this.op === 'upsert') {
       const incoming = (Array.isArray(this.payload) ? this.payload : [this.payload]) as Row[];
@@ -192,8 +249,20 @@ class Builder implements PromiseLike<Result> {
     onfulfilled?: ((value: Result) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): PromiseLike<TResult1 | TResult2> {
-    return this.execute().then(onfulfilled, onrejected);
+    // Sans `onResponse`, la réponse est remise exactement comme avant
+    const result = server.onResponse
+      ? this.execute().then(async (r) => {
+          await server.onResponse?.(this.table, this.op);
+          return r;
+        })
+      : this.execute();
+    return result.then(onfulfilled, onrejected);
   }
+}
+
+/** Adresse signée que le faux Storage donne pour un fichier (les tests s'y réfèrent). */
+export function signedUrlFor(bucket: string, path: string): string {
+  return `https://fake.supabase.co/storage/v1/object/sign/${bucket}/${path}?token=test`;
 }
 
 async function callRpc(name: string, args: Row): Promise<Result> {
@@ -227,6 +296,22 @@ export const supabase = {
       getPublicUrl: (path: string) => ({
         data: { publicUrl: `https://fake.supabase.co/storage/v1/object/public/${bucket}/${path}` },
       }),
+      // Adresses signées (bucket privé). Comme le vrai Storage : une seule réponse pour
+      // tous les fichiers, et aucune adresse pour un fichier hors du dossier de
+      // l'utilisateur connecté (règle « Users can read own media » de catch-media).
+      createSignedUrls: async (paths: string[], _expiresIn: number) => {
+        server.signedUrlRequests.push({ bucket, paths: [...paths] });
+        if (!server.online) return { data: null, error: { message: 'TypeError: Network request failed' } };
+        if (!server.sessionUserId) return { data: null, error: { message: `Error: ${SESSION_MISSING_MESSAGE}` } };
+        return {
+          data: paths.map((path) =>
+            path.startsWith(`${server.sessionUserId}/`)
+              ? { path, signedUrl: signedUrlFor(bucket, path), error: null }
+              : { path, signedUrl: null, error: 'Object not found' },
+          ),
+          error: null,
+        };
+      },
     }),
   },
   auth: {

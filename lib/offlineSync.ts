@@ -1,7 +1,11 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
 import { applyServerCatch, getCatchById, removeLocalCatch } from '@/lib/catchStore';
+import {
+  DELETED_PENDING_TTL_MS,
+  forgetDeletedPending,
+  noteDeletedPending,
+  readDeletedPending,
+} from '@/lib/deletedPending';
 import { isNetworkError, mayReachNetwork } from '@/lib/net';
 import {
   deleteLocalMedia,
@@ -10,12 +14,14 @@ import {
   getQueueItem,
   queueItemToCatch,
   removeQueueItem,
+  requestQueueSync,
   resolveMediaUri,
   summarizeQueue,
   updateQueueItem,
   type QueueItem,
   type QueuedMedia,
 } from '@/lib/offlineQueue';
+import { createStoredList } from '@/lib/storedList';
 import { SESSION_MISSING_MESSAGE, supabase } from '@/lib/supabase';
 import { UploadError, uploadMediaFile } from '@/lib/uploadMedia';
 import { fetchWeatherAtTime } from '@/lib/weatherHistory';
@@ -67,6 +73,13 @@ export type SyncResult = {
   remaining: number;
   /** Éléments refusés par le serveur (intervention requise). */
   blocked: number;
+  // Travail SECONDAIRE restant pour cet utilisateur, hors file des prises :
+  // `remaining` et `blocked` ne le comptent pas (Réglages et le bandeau
+  // d'accueil les lisent) ; le moteur s'en sert pour programmer un réessai.
+  /** Prises dont la météo reste à compléter. */
+  weatherLeft: number;
+  /** Suppressions de prises en attente qui restent à répercuter sur le serveur. */
+  deletionsLeft: number;
   /** Dernier message d'erreur rencontré, s'il y en a un. */
   error: string | null;
 };
@@ -79,11 +92,13 @@ const INSERT_TIMEOUT_MS = 20_000;
 const MAX_MEDIA_REFUSALS = 5;
 /** Prises dont la météo reste à compléter (survit à un passage interrompu). */
 const WEATHER_BACKLOG_KEY = '@pechelog_weather_backlog_v1';
-const MAX_WEATHER_TRIES = 8;
+/**
+ * Une demande de météo est abandonnée 30 jours après avoir été notée. (Avant :
+ * après 8 essais — or une panne réseau comptait pour un essai, et quelques
+ * passages avec un mauvais signal suffisaient à la faire disparaître.)
+ */
+const WEATHER_TASK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const WEATHER_BATCH = 25;
-/** Prises en attente supprimées par l'utilisateur alors qu'un envoi avait pu partir. */
-const DELETED_PENDING_KEY = '@pechelog_deleted_pending_v1';
-const DELETED_PENDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 type StepOutcome = 'ok' | 'network' | 'blocked';
 
@@ -106,35 +121,6 @@ function describe(error: unknown): string {
   if (!e) return 'Erreur inconnue';
   const text = e.message ?? String(error);
   return e.code ? `${text} (${e.code})` : text;
-}
-
-// ─── Petites listes persistées (lecture-écriture sérialisée) ─────────────────
-
-function createStoredList<T>(key: string) {
-  let chain: Promise<unknown> = Promise.resolve();
-
-  const read = async (): Promise<T[]> => {
-    try {
-      const raw = await AsyncStorage.getItem(key);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? (parsed as T[]) : [];
-    } catch {
-      return [];
-    }
-  };
-
-  /** Relit puis réécrit sous verrou. Ne lève jamais (meilleur effort). */
-  const update = (fn: (list: T[]) => T[]): Promise<void> => {
-    const run = chain.then(async () => {
-      const next = fn(await read());
-      if (next.length === 0) await AsyncStorage.removeItem(key);
-      else await AsyncStorage.setItem(key, JSON.stringify(next));
-    });
-    chain = run.catch(() => undefined);
-    return run.catch((e) => { console.warn(`[Sync] Écriture de ${key} impossible`, e); });
-  };
-
-  return { read, update };
 }
 
 /** Requête bornée : annulée au bout de INSERT_TIMEOUT_MS. */
@@ -168,7 +154,12 @@ type WeatherTask = {
   latitude: number;
   longitude: number;
   caught_at: string;
-  tries: number;
+  /**
+   * Moment où la demande a été notée (pour son expiration). Absent des demandes
+   * écrites par une version antérieure, qui portaient un compteur d'essais :
+   * elles sont datées par le premier passage qui les voit.
+   */
+  notedAt?: number;
 };
 
 const weatherBacklog = createStoredList<WeatherTask>(WEATHER_BACKLOG_KEY);
@@ -200,13 +191,13 @@ async function noteWeatherNeeded(row: CachedCatch, userId: string): Promise<void
     latitude: row.latitude as number,
     longitude: row.longitude as number,
     caught_at: row.caught_at,
-    tries: 0,
+    notedAt: Date.now(),
   };
   // Une demande plus récente REMPLACE l'ancienne : si l'heure ou le lieu de la
   // prise ont changé entre-temps, c'est la météo du nouveau moment qu'il faut.
   await weatherBacklog.update((list) => {
     const previous = list.find((t) => t.id === task.id);
-    if (previous && sameWeatherRequest(previous, task)) return list; // on garde son compteur d'essais
+    if (previous && sameWeatherRequest(previous, task)) return list; // déjà notée : elle garde sa date
     return [...list.filter((t) => t.id !== task.id), task];
   });
 }
@@ -220,8 +211,17 @@ export async function requestWeatherBackfill(row: CachedCatch, userId: string): 
   await noteWeatherNeeded(row, userId);
 }
 
+/** La suppression de cette prise attend-elle encore d'être rejouée sur le serveur ? */
+async function isDeletionPending(id: string): Promise<boolean> {
+  return (await readDeletedPending()).some((d) => d.id === id);
+}
+
 /** 'done' : plus rien à faire pour cette prise. 'retry' : à retenter plus tard. */
 async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
+  // Prise supprimée par l'utilisateur (suppression pas encore rejouée sur le
+  // serveur) : plus de météo à chercher.
+  if (await isDeletionPending(task.id)) return 'done';
+
   // La prise a pu recevoir une météo entre-temps (édition manuelle)
   const cached = getCatchById(task.id);
   if (cached && !needsWeather(cached)) return 'done';
@@ -234,6 +234,10 @@ async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
   // ne jamais écrire la météo d'un moment ou d'un lieu qui ne sont plus les siens.
   const current = getCatchById(task.id);
   if (current && (!needsWeather(current) || !sameWeatherRequest(current, task))) return 'done';
+  // … ou SUPPRIMÉE pendant la recherche : sa ligne existe encore sur le serveur
+  // (la suppression y sera rejouée), et écrire sa météo la ramènerait dans les
+  // listes comme une prise ordinaire.
+  if (await isDeletionPending(task.id)) return 'done';
 
   try {
     const { data, error, status } = await bounded((signal) =>
@@ -246,7 +250,8 @@ async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
         .single(),
     );
     if (!error && data) {
-      applyServerCatch(data as unknown as CachedCatch, task.userId);
+      // (supprimée pendant l'écriture : même règle, elle ne doit pas revenir)
+      if (!(await isDeletionPending(task.id))) applyServerCatch(data as unknown as CachedCatch, task.userId);
       return 'done';
     }
     // Prise supprimée entre-temps, refus du serveur… : inutile d'insister.
@@ -258,17 +263,29 @@ async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
 
 /** Complète la météo des prises saisies sans réseau (meilleur effort, borné). */
 async function processWeatherBacklog(userId: string): Promise<void> {
+  const now = Date.now();
+  // Dater les demandes d'une version antérieure ; retirer celles qui ont expiré.
+  await weatherBacklog.update((list) => {
+    const dated = list.map((t) => (typeof t.notedAt === 'number' ? t : { ...t, notedAt: now }));
+    const next = dated.filter((t) => now - (t.notedAt ?? now) <= WEATHER_TASK_TTL_MS);
+    return next.length === list.length && next.every((t, i) => t === list[i]) ? list : next;
+  });
+
   const tasks = (await weatherBacklog.read()).filter((t) => t.userId === userId).slice(0, WEATHER_BATCH);
   for (const task of tasks) {
-    const outcome = await enrichWeather(task);
+    // Étape secondaire : une erreur inattendue ici vaut une panne passagère, et
+    // ne doit jamais faire perdre le résultat des prises du passage.
+    const outcome = await enrichWeather(task).catch((): 'retry' => 'retry');
     if (outcome === 'retry') {
-      // Service injoignable : on s'arrête pour ce passage, on y reviendra.
-      await weatherBacklog.update((list) =>
-        list.flatMap((t) => {
-          if (!sameWeatherRequest(t, task)) return [t];
-          return t.tries + 1 >= MAX_WEATHER_TRIES ? [] : [{ ...t, tries: t.tries + 1 }];
-        }),
-      );
+      // Panne passagère (service injoignable, délai dépassé, serveur surchargé) :
+      // elle ne dit rien de la demande, qui n'est donc JAMAIS retirée pour cela.
+      // On s'arrête pour ce passage, et la demande passe en FIN de liste : si
+      // elle échoue encore, les autres ne restent pas bloquées derrière elle.
+      await weatherBacklog.update((list) => {
+        const index = list.findIndex((t) => sameWeatherRequest(t, task));
+        if (index === -1 || index === list.length - 1) return list;
+        return [...list.slice(0, index), ...list.slice(index + 1), list[index]];
+      });
       return;
     }
     // Seule la demande traitée est retirée : une demande plus récente pour la
@@ -278,37 +295,33 @@ async function processWeatherBacklog(userId: string): Promise<void> {
 }
 
 // ─── Prises en attente supprimées par l'utilisateur ──────────────────────────
-
-type DeletedPending = { id: string; userId: string; at: number };
-
-const deletedPending = createStoredList<DeletedPending>(DELETED_PENDING_KEY);
+// (La liste des suppressions à rejouer vit dans lib/deletedPending.ts.)
 
 /**
  * Supprime une prise EN ATTENTE à la demande de l'utilisateur.
  *
- * Si un envoi a déjà été tenté (ou est en cours), la ligne existe peut-être
- * sur le serveur sans que l'app le sache : on note son identifiant pour la
- * supprimer aussi là-bas au prochain passage. Sans cela, la prise supprimée
- * réapparaissait plus tard comme une prise synchronisée.
+ * La ligne existe peut-être sur le serveur sans que l'app le sache : envoi en
+ * cours, réponse perdue, ou app tuée pendant le tout premier envoi (la file ne
+ * garde alors AUCUNE trace d'un essai). Son identifiant est donc TOUJOURS noté
+ * pour être supprimé aussi là-bas — une suppression rejouable sans risque : si
+ * la ligne n'a jamais existé, elle ne coûte qu'une requête sans effet. Sans
+ * cela, la prise supprimée réapparaissait plus tard comme une prise synchronisée.
  */
 export async function discardPendingCatch(id: string, userId: string): Promise<void> {
-  const item = await getQueueItem(id);
-  const maybeSent =
-    running != null ||
-    (item != null && (item.catchSynced || item.attempts > 0 || item.lastAttemptAt != null));
-  if (maybeSent) {
-    await deletedPending.update((list) =>
-      list.some((d) => d.id === id) ? list : [...list, { id, userId, at: Date.now() }],
-    );
-  }
+  await noteDeletedPending(id, userId);
   await removeQueueItem(id, { deleteMedia: true });
   removeLocalCatch(id);
+  // Sa météo n'est plus à compléter (facultatif : un échec ici ne change rien)
+  await weatherBacklog.update((list) => (list.some((t) => t.id === id) ? list.filter((t) => t.id !== id) : list));
+  // Rien n'a été AJOUTÉ à la file : sans cette demande, aucun passage ne serait
+  // lancé pour répercuter la suppression.
+  requestQueueSync();
 }
 
 /** Supprime sur le serveur les prises que l'utilisateur a supprimées en attente. */
 async function processDeletedPending(userId: string): Promise<void> {
   const now = Date.now();
-  const mine = (await deletedPending.read()).filter((d) => d.userId === userId);
+  const mine = (await readDeletedPending()).filter((d) => d.userId === userId);
   for (const entry of mine) {
     if (now - entry.at <= DELETED_PENDING_TTL_MS) {
       let transient = false;
@@ -323,7 +336,7 @@ async function processDeletedPending(userId: string): Promise<void> {
       if (transient) return; // réseau indisponible : au prochain passage
     }
     removeLocalCatch(entry.id);
-    await deletedPending.update((list) => list.filter((d) => d.id !== entry.id));
+    await forgetDeletedPending(entry.id);
   }
 }
 
@@ -506,6 +519,8 @@ async function settleMediaItem(itemId: string, error: unknown): Promise<void> {
     await removeQueueItem(itemId);
     return;
   }
+  // Rien à changer (élément seulement revu, état déjà juste) : pas d'écriture.
+  if (!error && item.blocked === left.every((m) => m.blocked)) return;
   await updateQueueItem(itemId, (current) => {
     const remaining = current.media.filter((m) => !m.uploaded);
     return {
@@ -522,14 +537,26 @@ async function settleMediaItem(itemId: string, error: unknown): Promise<void> {
 
 let running: Promise<SyncResult> | null = null;
 
+/** Ce qu'il reste à faire pour cet utilisateur en dehors de la file des prises. */
+async function countSecondaryWork(userId: string): Promise<Pick<SyncResult, 'weatherLeft' | 'deletionsLeft'>> {
+  const [weather, deleted] = await Promise.all([weatherBacklog.read(), readDeletedPending()]);
+  return {
+    weatherLeft: weather.filter((t) => t.userId === userId).length,
+    deletionsLeft: deleted.filter((d) => d.userId === userId).length,
+  };
+}
+
 async function runSync(userId: string, includeBlocked: boolean): Promise<SyncResult> {
-  const result: SyncResult = { status: 'empty', synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, error: null };
+  const result: SyncResult = {
+    status: 'empty', synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, weatherLeft: 0, deletionsLeft: 0, error: null,
+  };
 
   const finish = async (status: SyncStatus): Promise<SyncResult> => {
     const summary = summarizeQueue(await getQueue(), userId);
     result.status = status;
     result.remaining = summary.total;
     result.blocked = summary.blocked;
+    Object.assign(result, await countSecondaryWork(userId));
     if (!result.error) result.error = summary.lastError;
     console.log(
       `[Sync] ${status} — ${result.synced} prise(s) envoyée(s), ${result.mediaUploaded} média(s), ${result.remaining} restant(s)`,
@@ -544,12 +571,21 @@ async function runSync(userId: string, includeBlocked: boolean): Promise<SyncRes
   if (!hadQueue) {
     // File vide : il peut rester des tâches secondaires d'un passage précédent
     // (météo à compléter, suppression à répercuter). Sinon, aucune requête.
-    const [weather, deleted] = await Promise.all([weatherBacklog.read(), deletedPending.read()]);
-    if (!weather.some((t) => t.userId === userId) && !deleted.some((d) => d.userId === userId)) return result;
-    if (!(await mayReachNetwork())) return result;
-    await processDeletedPending(userId);
-    await processWeatherBacklog(userId);
-    return result;
+    const before = await countSecondaryWork(userId);
+    if (before.weatherLeft + before.deletionsLeft === 0) return result;
+    if (await mayReachNetwork()) {
+      await processDeletedPending(userId);
+      await processWeatherBacklog(userId);
+    }
+    return Object.assign(result, await countSecondaryWork(userId));
+  }
+
+  // Éléments déjà complets (prise envoyée, plus aucun fichier à envoyer — l'app
+  // a été fermée juste avant leur retrait) : les retirer ne demande AUCUN réseau.
+  // Fait d'abord, pour qu'ils ne restent pas comptés « à envoyer » quand le
+  // passage s'arrête plus bas (pas de réseau, ou réseau qui ne répond pas).
+  for (const complete of queue.filter((i) => i.catchSynced && i.media.every((m) => m.uploaded))) {
+    await removeQueueItem(complete.id);
   }
 
   // Aucun réseau → inutile d'essayer (les éléments restent intacts dans la file)
@@ -608,20 +644,27 @@ async function runSync(userId: string, includeBlocked: boolean): Promise<SyncRes
   // Ordre : l'élément essayé le moins récemment d'abord. Un fichier qui ne passe
   // pas (vidéo trop lourde pour le signal du moment) se retrouve ainsi en fin de
   // liste au passage suivant, au lieu de retenir tous les autres derrière lui.
-  const withMedia = (await getQueue())
-    .filter((i) => mine(i) && i.catchSynced && i.media.some((m) => isSendable(m, includeBlocked)))
+  //
+  // TOUS les éléments dont la prise est sur le serveur sont revus à chaque
+  // passage, même sans fichier à envoyer : l'app a pu être tuée entre l'envoi
+  // (ou le refus) du dernier fichier et la mise à jour de l'élément. Sans cette
+  // revue, il restait dans la file pour toujours, compté comme « à envoyer ».
+  const syncedItems = (await getQueue())
+    .filter((i) => mine(i) && i.catchSynced)
     .sort((a, b) => (a.lastAttemptAt ?? 0) - (b.lastAttemptAt ?? 0) || a.createdAt - b.createdAt);
 
   let mediaInterrupted = false;
-  for (const queued of withMedia) {
+  for (const queued of syncedItems) {
+    // Réseau qui ne suit pas : inutile d'essayer d'autres fichiers pendant ce passage.
+    if (mediaInterrupted || !queued.media.some((m) => isSendable(m, includeBlocked))) {
+      await settleMediaItem(queued.id, null);
+      continue;
+    }
     const media = await pushMedia(queued.id, userId, includeBlocked);
     result.mediaUploaded += media.uploaded;
     await settleMediaItem(queued.id, media.error);
     if (media.error) result.error = describe(media.error);
-    if (media.outcome === 'network') {
-      mediaInterrupted = true; // le réseau ne suit pas : inutile d'essayer les suivants
-      break;
-    }
+    if (media.outcome === 'network') mediaInterrupted = true;
   }
 
   // ── 3. Météo rétroactive (facultatif ; les prises sont déjà en sécurité) ──
@@ -656,6 +699,7 @@ export function trySyncOfflineCatches(
         mediaUploaded: 0,
         remaining: summary.total,
         blocked: summary.blocked,
+        ...(await countSecondaryWork(userId)),
         error: describe(e),
       };
     })

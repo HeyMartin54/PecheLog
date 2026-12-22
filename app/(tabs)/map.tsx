@@ -1,9 +1,11 @@
-import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  PixelRatio,
+  Platform,
   Pressable,
   ScrollView,
   Share,
@@ -22,9 +24,18 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
-import { useMarkerIcons, CLUSTER_ANCHOR, type MarkerSpec } from '@/components/MarkerIconFactory';
+import {
+  useMarkerIcons,
+  androidMarkerBox,
+  fallbackPinLayout,
+  CLUSTER_ANCHOR,
+  PIN_ANCHOR,
+  type MarkerSpec,
+  markerSettings,
+} from '@/components/MarkerIconFactory';
 import { useCatches } from '@/lib/hooks/useCatches';
 import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
+import { pickAndroid } from '@/lib/androidDateTimePicker';
 import { getPositionSafe } from '@/lib/locationSafe';
 import {
   clusterCatches,
@@ -96,6 +107,16 @@ const EMPTY_FILTERS: FilterState = { species: [], lures: [], dateFrom: null, dat
 
 const WEATHER_OPTIONS = ['☀️ Ensoleillé', '⛅ Nuageux', '🌧️ Pluie', '💨 Vent', '❄️ Froid'];
 
+/** Hauteur (en degrés) de la vue « autour de moi » du bouton « Ma position ». */
+const LOCATE_ME_DELTA = 0.02;
+
+// Groupe touché de nouveau (voir openCluster) : en deçà de ce délai, c'est un
+// double appui pendant que la caméra se déplace (400 ms) ; et deux hauteurs de
+// vue qui diffèrent de moins de 5 % sont le même zoom (la hauteur en degrés
+// varie un peu quand la carte glisse).
+const SAME_GROUP_RETAP_MS = 1000;
+const SAME_ZOOM_TOLERANCE = 0.05;
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 
@@ -136,6 +157,82 @@ function TrackedMarker({ children, ...props }: ComponentProps<typeof Marker>) {
       {children}
     </Marker>
   );
+}
+
+// ─── Vues custom des marqueurs ────────────────────────────────────────────────
+// Android dessine toute vue custom d'un marqueur dans un bitmap de 100 x 100
+// pixels (voir MarkerIconFactory). L'épingle d'une prise seule est donc dessinée
+// dans un carré de 100 pixels exactement (PinView) : plus rien n'est coupé, et
+// sa pointe tombe sur la position. Elle peut aussi être dessinée par une IMAGE,
+// comme les groupes : voir `markerSettings.androidPinsAsImages`.
+
+/**
+ * Android : tant que l'image d'un marqueur n'est pas décodée (la première fois
+ * pour chaque image), la carte dessine son épingle par défaut — ROUGE. Avec
+ * `pinColor`, cette épingle éphémère prend la teinte de l'espèce. Sans effet
+ * une fois l'image affichée. iOS : rien n'est ajouté (aucun changement).
+ */
+const androidHue = (color: string) => (Platform.OS === 'android' ? { pinColor: color } : null);
+
+const PIN_SIZE = 26;
+const PIN_DOT_SIZE = 8;
+const CIRCLE_CENTER_SIZE = 28;
+
+/**
+ * Épingle en vue custom : marqueur d'une prise seule sur iOS ; sur Android,
+ * épingle de secours tant que l'image n'est pas prête (ou si sa capture échoue).
+ */
+function PinView({ color }: { color: string }) {
+  if (Platform.OS !== 'android') {
+    return (
+      <View style={styles.pinContainer}>
+        <View style={[styles.pinShape, { backgroundColor: color }]}>
+          <View style={styles.pinDot} />
+        </View>
+      </View>
+    );
+  }
+  // Android : carré de 100 pixels, épingle entière dedans, pointe en bas au centre
+  const box = androidMarkerBox(PixelRatio.get());
+  const { size, left, top } = fallbackPinLayout(box, PIN_SIZE);
+  const dot = (size * PIN_DOT_SIZE) / PIN_SIZE;
+  return (
+    <View style={{ width: box, height: box }}>
+      <View
+        style={[
+          styles.pinShape,
+          {
+            position: 'absolute', left, top, width: size, height: size,
+            borderTopLeftRadius: size / 2, borderTopRightRadius: size / 2, borderBottomRightRadius: size / 2,
+            backgroundColor: color,
+          },
+        ]}
+      >
+        <View style={[styles.pinDot, { width: dot, height: dot, borderRadius: dot / 2 }]} />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * Poignée du dessin de zone (ancre 0.5, 0.5). Android : centrée dans le carré
+ * de 100 pixels — sinon l'ancre tombait à côté du coin qu'elle déplace.
+ */
+function HandleBox({ children }: { children: ReactNode }) {
+  if (Platform.OS !== 'android') return <>{children}</>;
+  const box = androidMarkerBox(PixelRatio.get());
+  return (
+    <View style={{ width: box, height: box, alignItems: 'center', justifyContent: 'center' }}>
+      {children}
+    </View>
+  );
+}
+
+/** Android, écran très dense : une poignée ronde plus grande que la boîte est ramenée à sa taille. */
+function fitHandle(size: number) {
+  if (Platform.OS !== 'android') return null;
+  const box = androidMarkerBox(PixelRatio.get());
+  return size <= box ? null : { width: box, height: box, borderRadius: box / 2 };
 }
 
 // ─── Composant principal ──────────────────────────────────────────────────────
@@ -273,15 +370,33 @@ export default function MapScreen() {
         Alert.alert(t('map.locationUnavailableTitle'), t('map.locationUnavailableBody'));
         return;
       }
-      // On garde le zoom courant s'il est déjà plus serré qu'une vue « autour de moi »
+      // On garde le zoom courant s'il est déjà plus serré qu'une vue « autour de moi ».
+      // La hauteur et la largeur de la vue (en degrés) ne sont PAS égales : sur un
+      // téléphone vertical, demander une largeur égale à la hauteur obligeait la
+      // carte à reculer d'un tiers à chaque appui. Vue déjà serrée : mêmes
+      // dimensions que la vue rapportée par la carte, seul le centre change.
+      // Sinon : hauteur par défaut, largeur dans la proportion de la vue.
       const current = lastRegionRef.current;
-      const delta = current ? Math.min(current.latitudeDelta, 0.02) : 0.02;
+      const usable =
+        current != null &&
+        Number.isFinite(current.latitudeDelta) && current.latitudeDelta > 0 &&
+        Number.isFinite(current.longitudeDelta) && current.longitudeDelta > 0;
+      let latitudeDelta = LOCATE_ME_DELTA;
+      let longitudeDelta = LOCATE_ME_DELTA;
+      if (current && usable) {
+        if (current.latitudeDelta <= LOCATE_ME_DELTA) {
+          latitudeDelta = current.latitudeDelta;
+          longitudeDelta = current.longitudeDelta;
+        } else {
+          longitudeDelta = (LOCATE_ME_DELTA * current.longitudeDelta) / current.latitudeDelta;
+        }
+      }
       moveCamera(
         {
           latitude: position.coords.latitude,
           longitude: position.coords.longitude,
-          latitudeDelta: delta,
-          longitudeDelta: delta,
+          latitudeDelta,
+          longitudeDelta,
         },
         600,
       );
@@ -621,6 +736,11 @@ export default function MapScreen() {
     );
   }, [clusters, viewRegion, targetRegion]);
 
+  // Dernière vue demandée pour ouvrir un groupe, et hauteur de la vue au moment
+  // de l'appui. Oubliée dès que la carte rapporte une vue de taille différente
+  // (la demande a eu un effet, ou le pêcheur a zoomé lui-même).
+  const lastOpenRequestRef = useRef<{ key: string; latDelta: number; at: number } | null>(null);
+
   /** Appui sur un groupe : l'ouvrir. */
   const openCluster = useCallback((cluster: Cluster) => {
     setOpenPanel(null);
@@ -632,7 +752,31 @@ export default function MapScreen() {
     }
     setSelection(null);
     const region = clusterOpenRegion(cluster.catches);
-    if (region) moveCamera(region, 400);
+    if (region) {
+      // Durcissement : la même vue a déjà été demandée pour ce groupe et la carte
+      // n'a pas changé de zoom depuis (zoom maximal atteint, par exemple en vue
+      // satellite loin des villes). La redemander ne changerait rien, à chaque
+      // appui : on fait défiler les prises du groupe dans la fiche.
+      const key = `${region.latitude}:${region.longitude}:${region.latitudeDelta}:${region.longitudeDelta}`;
+      const previous = lastOpenRequestRef.current;
+      if (previous?.key !== key) {
+        lastOpenRequestRef.current = {
+          key,
+          latDelta: lastRegionRef.current?.latitudeDelta ?? Infinity,
+          at: Date.now(),
+        };
+      } else if (Date.now() - previous.at >= SAME_GROUP_RETAP_MS) {
+        setSelection({ ids: sortByRecent(cluster.catches).map((c) => c.id), index: 0 });
+        return;
+      } else {
+        // Appui répété avant ce délai : la caméra est encore en route, on
+        // redemande — et le délai repart de CET appui. Sinon une série d'appuis
+        // rapprochés finissait par afficher la fiche alors que le groupe était
+        // en train de s'ouvrir.
+        previous.at = Date.now();
+      }
+      moveCamera(region, 400);
+    }
   }, [mapDeltas.lat, moveCamera]);
 
   // ─── Icônes de marqueurs (PNG générés hors-écran) ──────────────────────────
@@ -666,12 +810,14 @@ export default function MapScreen() {
     [getColor],
   );
 
+  const pinsAsImages = markerSettings.androidPinsAsImages && Platform.OS === 'android';
+
   const markerSpecs = useMemo<MarkerSpec[]>(() => {
     const seen = new Set<string>();
     const list: MarkerSpec[] = [];
     for (const c of renderedClusters) {
-      // Seuls les clusters utilisent une image ; les prises uniques restent en épingle custom.
-      if (c.catches.length <= 1) continue;
+      // iOS : seuls les groupes utilisent une image ; les prises seules restent en épingle custom.
+      if (c.catches.length <= 1 && !pinsAsImages) continue;
       const spec = clusterSpec(c);
       if (!seen.has(spec.sig)) {
         seen.add(spec.sig);
@@ -679,9 +825,28 @@ export default function MapScreen() {
       }
     }
     return list;
-  }, [renderedClusters, clusterSpec]);
+  }, [renderedClusters, clusterSpec, pinsAsImages]);
 
   const { icons: markerIcons, renderer: markerIconRenderer } = useMarkerIcons(markerSpecs);
+
+  // ─── Filtre de dates : ouverture du sélecteur ──────────────────────────────
+  // Android : le composant <DateTimePicker> rouvre son dialogue à chaque rendu
+  // de l'écran (prise reçue, synchronisation, icône capturée…) et le dialogue
+  // déjà affiché revient alors à sa date de départ : le jour que le pêcheur
+  // vient de toucher est effacé. Le dialogue est donc ouvert UNE fois, par un
+  // appel. iOS garde le composant (sélecteur intégré à l'écran).
+  const openDatePicker = (which: 'from' | 'to') => {
+    if (Platform.OS !== 'android') {
+      setShowDatePicker(which);
+      return;
+    }
+    const current = which === 'from' ? filters.dateFrom : filters.dateTo;
+    pickAndroid('date', current ?? new Date()).then((picked) => {
+      if (!picked) return; // Annuler : rien ne change
+      if (which === 'from') setFilters((f) => ({ ...f, dateFrom: startOfLocalDay(picked) }));
+      else setFilters((f) => ({ ...f, dateTo: startOfLocalDay(picked) }));
+    });
+  };
 
   // ─── Panneau de filtre ─────────────────────────────────────────────────────
 
@@ -893,7 +1058,7 @@ export default function MapScreen() {
           <View style={styles.dateRow}>
             <TouchableOpacity
               style={[styles.dateBtn, filters.dateFrom && styles.dateBtnActive]}
-              onPress={() => setShowDatePicker('from')}
+              onPress={() => openDatePicker('from')}
               activeOpacity={0.8}
             >
               <Text style={styles.dateBtnLabel}>{t('map.from')}</Text>
@@ -904,7 +1069,7 @@ export default function MapScreen() {
             <Text style={styles.dateSep}>→</Text>
             <TouchableOpacity
               style={[styles.dateBtn, filters.dateTo && styles.dateBtnActive]}
-              onPress={() => setShowDatePicker('to')}
+              onPress={() => openDatePicker('to')}
               activeOpacity={0.8}
             >
               <Text style={styles.dateBtnLabel}>{t('map.to')}</Text>
@@ -922,7 +1087,7 @@ export default function MapScreen() {
               </TouchableOpacity>
             )}
           </View>
-          {showDatePicker && (
+          {showDatePicker && Platform.OS !== 'android' && (
             <DateTimePicker
               value={showDatePicker === 'from' ? (filters.dateFrom ?? new Date()) : (filters.dateTo ?? new Date())}
               mode="date"
@@ -998,6 +1163,12 @@ export default function MapScreen() {
         }}
         onRegionChangeComplete={(r) => {
           lastRegionRef.current = r;
+          // Le zoom a changé depuis le dernier groupe touché : le toucher de
+          // nouveau redemandera sa vue (au lieu de faire défiler ses prises).
+          const opened = lastOpenRequestRef.current;
+          if (opened && !(Math.abs(r.latitudeDelta / opened.latDelta - 1) <= SAME_ZOOM_TOLERANCE)) {
+            lastOpenRequestRef.current = null;
+          }
           setViewRegion(r);
           setTargetRegion(null);
           const lat = quantizeDelta(r.latitudeDelta);
@@ -1036,7 +1207,9 @@ export default function MapScreen() {
               setDraftPoints((prev) => prev.map((pt, i) => (i === idx ? { latitude, longitude } : pt)));
             }}
           >
-            <View style={styles.draftVertex} />
+            <HandleBox>
+              <View style={styles.draftVertex} />
+            </HandleBox>
           </TrackedMarker>
         ))}
         {/* Mode cercle : centre déplaçable par glisser */}
@@ -1053,18 +1226,45 @@ export default function MapScreen() {
           >
             {/* Vues simples uniquement (pas de glyphe de police) : la capture bitmap
                 Android rogne les vues custom complexes — cf. mémoire projet marqueurs */}
-            <View style={styles.circleCenterMarker}>
-              <View style={styles.circleCenterDot} />
-            </View>
+            <HandleBox>
+              <View style={[styles.circleCenterMarker, fitHandle(CIRCLE_CENTER_SIZE)]}>
+                <View style={styles.circleCenterDot} />
+              </View>
+            </HandleBox>
           </TrackedMarker>
         )}
         {renderedClusters.map((cluster) => {
           const isCluster = cluster.catches.length > 1;
 
-          // ── Prise unique : épingle custom d'origine (fiable, fonctionnait bien) ──
+          // ── Prise unique ──
           if (!isCluster) {
             const singleCatch = cluster.catches[0];
             const pinColor = getColor(singleCatch.species);
+            const selectCatch = (e: { stopPropagation: () => void }) => {
+              e.stopPropagation();
+              setSelectedCatch(singleCatch);
+              setOpenPanel(null);
+            };
+            // Android : image PNG (générée hors-écran), comme les groupes. La clé
+            // diffère de celle de l'épingle de secours : le marqueur natif est
+            // recréé (une vue custom et une image ne se mélangent pas).
+            const pinSig = clusterSpec(cluster).sig;
+            const pinUri = pinsAsImages ? markerIcons[pinSig] : undefined;
+            if (pinUri) {
+              return (
+                <Marker
+                  key={`${cluster.id}:img:${pinSig}`}
+                  coordinate={{ latitude: cluster.latitude, longitude: cluster.longitude }}
+                  anchor={PIN_ANCHOR}
+                  tracksViewChanges={false}
+                  onPress={selectCatch}
+                  image={{ uri: pinUri }}
+                  {...androidHue(pinColor)}
+                />
+              );
+            }
+            // iOS, ou Android tant que l'image n'est pas prête (ou si sa capture
+            // échoue durablement) : épingle en vue custom.
             return (
               <TrackedMarker
                 // La couleur fait partie de la clé : si une couleur personnalisée
@@ -1073,13 +1273,9 @@ export default function MapScreen() {
                 key={`${cluster.id}:${pinColor}`}
                 coordinate={{ latitude: cluster.latitude, longitude: cluster.longitude }}
                 anchor={{ x: 0.5, y: 1 }}
-                onPress={(e) => { e.stopPropagation(); setSelectedCatch(singleCatch); setOpenPanel(null); }}
+                onPress={selectCatch}
               >
-                <View style={styles.pinContainer}>
-                  <View style={[styles.pinShape, { backgroundColor: pinColor }]}>
-                    <View style={styles.pinDot} />
-                  </View>
-                </View>
+                <PinView color={pinColor} />
               </TrackedMarker>
             );
           }
@@ -1103,11 +1299,7 @@ export default function MapScreen() {
                 anchor={{ x: 0.5, y: 1 }}
                 onPress={zoomToCluster}
               >
-                <View style={styles.pinContainer}>
-                  <View style={[styles.pinShape, { backgroundColor: clusterColor }]}>
-                    <View style={styles.pinDot} />
-                  </View>
-                </View>
+                <PinView color={clusterColor} />
               </TrackedMarker>
             );
           }
@@ -1122,6 +1314,7 @@ export default function MapScreen() {
               tracksViewChanges={false}
               onPress={zoomToCluster}
               image={{ uri }}
+              {...androidHue(clusterColor)}
             />
           );
         })}

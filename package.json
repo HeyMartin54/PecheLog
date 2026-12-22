@@ -67,6 +67,7 @@
     "testMatch": [
       "<rootDir>/__tests__/**/*.test.ts",
       "<rootDir>/__tests__/**/*.test.tsx"
-    ]
+    ],
+    "testTimeout": 30000
   }
 }

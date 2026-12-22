@@ -10,8 +10,10 @@ jest.mock('@/lib/uploadMedia', () => ({
   uploadMediaFile: jest.fn(),
 }));
 
+import * as catchStore from '@/lib/catchStore';
 import { getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
 import { enqueueCatch, getQueue } from '@/lib/offlineQueue';
+import { discardPendingCatch } from '@/lib/offlineSync';
 import {
   getSyncEngineState,
   setSyncIdentity,
@@ -19,6 +21,14 @@ import {
   stopSyncEngine,
   syncNow,
 } from '@/lib/syncEngine';
+import * as tripStorage from '@/lib/tripStorage';
+import {
+  endActiveTrip,
+  resetTripStorageForTests,
+  saveActiveTrip,
+  setTripStorageUser,
+  type Trip,
+} from '@/lib/tripStorage';
 import type { CatchPayload } from '@/lib/types';
 
 const net = NetInfo as unknown as { __setState: (s: object) => void; __reset: () => void };
@@ -41,14 +51,22 @@ const advance = (ms: number) => jest.advanceTimersByTimeAsync(ms);
 
 let appStateHandler: ((status: string) => void) | null = null;
 
+/** L'app passe au premier plan ou le quitte, comme le rapporte React Native. */
+function setAppState(status: 'active' | 'background'): void {
+  (AppState as { currentState: string }).currentState = status;
+  appStateHandler?.(status);
+}
+
 beforeEach(async () => {
   jest.useFakeTimers();
   await AsyncStorage.clear();
   server.reset();
   net.__reset();
   resetCatchStoreForTests();
+  resetTripStorageForTests();
   await setCatchStoreUser(USER);
   appStateHandler = null;
+  (AppState as { currentState: string }).currentState = 'active';
   jest.spyOn(AppState, 'addEventListener').mockImplementation(((_type: string, handler: (s: string) => void) => {
     appStateHandler = handler;
     return { remove: jest.fn() };
@@ -207,6 +225,416 @@ describe('moteur de synchronisation : déclencheurs', () => {
 
     expect(catches()).toHaveLength(2);
     expect(await getQueue()).toEqual([]);
+  });
+});
+
+describe('moteur de synchronisation : suppression d\'une prise en attente', () => {
+  it('RÉGRESSION : la suppression est répercutée sur le serveur sans attendre un autre déclencheur', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    // Prise en attente dont l'envoi a abouti sans que l'app le sache
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    const item = await enqueueCatch({ payload: payload() });
+    await advance(1000);
+    catches().push({ ...item.payload });
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    server.online = false; // le réseau revient, mais rien ne passe encore
+    await advance(1000);
+    server.online = true;
+    const passesBefore = server.count('catches', 'insert');
+
+    await discardPendingCatch(item.id, USER); // depuis l'écran de détail : aucun appel au moteur
+    await advance(1000);
+
+    expect(server.count('catches', 'delete')).toBe(1);
+    expect(catches()).toHaveLength(0);
+    expect(server.count('catches', 'insert')).toBe(passesBefore); // rien n'a été renvoyé
+  });
+});
+
+describe('moteur de synchronisation : travail secondaire (météo, suppressions)', () => {
+  const noWeather = { temperature_c: null, wind_speed_kmh: null, wind_direction_deg: null, weather_conditions: null };
+  const openMeteo = {
+    hourly: {
+      time: ['2026-06-01T11:00', '2026-06-01T12:00', '2026-06-01T13:00'],
+      temperature_2m: [15, 17.5, 19],
+      windspeed_10m: [5, 12, 9],
+      winddirection_10m: [90, 180, 200],
+      weathercode: [0, 3, 61],
+    },
+  };
+  const realFetch = global.fetch;
+  afterEach(() => { global.fetch = realFetch; });
+
+  it('RÉGRESSION : la météo qui n\'a pas pu être complétée est redemandée toute seule, file vide', async () => {
+    // Avant : la prise partie, plus rien dans la file → aucun réessai programmé.
+    // La météo n'était retentée qu'au prochain événement (réseau, premier plan…).
+    global.fetch = jest.fn(() => Promise.reject(new Error('Network request failed'))) as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(catches()).toHaveLength(1);
+    expect(await getQueue()).toEqual([]);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, weatherLeft: 1 });
+
+    global.fetch = jest.fn(async () => ({ ok: true, json: async () => openMeteo })) as unknown as typeof fetch;
+    await advance(16_000); // 1er réessai automatique à 15 s
+
+    expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+    expect(getSyncEngineState().lastResult).toMatchObject({ weatherLeft: 0 });
+  });
+
+  it('RÉGRESSION : une suppression qui n\'a pas pu être répercutée est rejouée toute seule', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    const item = await enqueueCatch({ payload: payload() });
+    await advance(1000);
+    catches().push({ ...item.payload }); // la ligne est en fait sur le serveur
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    server.online = false;
+    await advance(1000);
+
+    await discardPendingCatch(item.id, USER);
+    await advance(1000); // la suppression distante échoue (réseau)
+    expect(catches()).toHaveLength(1);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, deletionsLeft: 1 });
+
+    server.online = true; // le signal revient, sans que l'OS ne prévienne
+    await advance(16_000);
+
+    expect(catches()).toHaveLength(0);
+    expect(getSyncEngineState().lastResult).toMatchObject({ deletionsLeft: 0 });
+  });
+
+  it('un réessai qui n\'a rien envoyé ne retélécharge pas la liste des prises', async () => {
+    // Service météo en panne : six réessais en un quart d'heure pour une seule
+    // demande en retard. Chacun relisait toute la liste des prises sur le serveur.
+    global.fetch = jest.fn(() => Promise.reject(new Error('Network request failed'))) as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, weatherLeft: 1 });
+    const readsBefore = server.count('catches', 'select');
+
+    await advance(20 * 60_000); // toute la séquence de réessais
+
+    expect((global.fetch as jest.Mock).mock.calls.length).toBeGreaterThan(3); // les réessais ont bien eu lieu
+    expect(server.count('catches', 'select')).toBe(readsBefore);
+  });
+
+  it('un réessai qui ENVOIE une prise relit la liste, comme avant', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    server.online = false;
+    await enqueueCatch({ payload: payload() });
+    await advance(2000);
+    expect(catches()).toHaveLength(0);
+    const readsBefore = server.count('catches', 'select');
+
+    server.online = true;
+    await advance(40_000); // réessai à 15 s (et lecture espacée de 20 s au plus)
+
+    expect(catches()).toHaveLength(1);
+    expect(server.count('catches', 'select')).toBeGreaterThan(readsBefore);
+  });
+
+  it('pour du travail secondaire seul, les réessais s\'arrêtent après la séquence complète (dernier palier deux fois)', async () => {
+    const fetchMock = jest.fn(() => Promise.reject(new Error('Network request failed')));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 15 s + 30 s + 1 min + 2 min + 5 min = 8 min 45 s : cinq réessais…
+    await advance(9 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    // … + 5 min : le dernier palier une seconde fois
+    await advance(5 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+
+    // … puis plus rien : on ne sonde pas indéfiniment un service qui ne répond pas
+    await advance(2 * 60 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+
+    // Un déclencheur extérieur (retour au premier plan) repart du premier palier
+    appStateHandler?.('active');
+    await advance(1000);
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+    await advance(16_000);
+    expect(fetchMock).toHaveBeenCalledTimes(9);
+  });
+
+  it('des réessais déjà épuisés pour une prise ne sont pas prolongés pour du travail secondaire', async () => {
+    // Une prise refusée par le serveur n'est plus « envoyable » : s'il ne reste
+    // alors que de la météo, la séquence ne repart pas de zéro toute seule.
+    const fetchMock = jest.fn(() => Promise.reject(new Error('Network request failed')));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    server.online = false;
+    await enqueueCatch({ payload: payload({ notes: 'ne passe pas' }) });
+    await advance(30 * 60_000); // la séquence est à son dernier palier depuis longtemps
+    const before = fetchMock.mock.calls.length;
+
+    // La prise est maintenant refusée (plus rien d'envoyable) ; la météo reste due
+    server.online = true;
+    server.failures.push({
+      table: 'catches',
+      op: 'insert',
+      result: { data: null, error: { message: 'new row violates row-level security policy', code: '42501' }, status: 403 },
+    });
+    await advance(5 * 60_000 + 1000);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 1, blocked: 1, weatherLeft: 1 });
+    const after = fetchMock.mock.calls.length;
+    expect(after).toBeGreaterThan(before);
+
+    await advance(60 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(after);
+  });
+
+  it('tant qu\'une prise reste à envoyer, les réessais ne s\'arrêtent jamais', async () => {
+    server.online = false;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload() });
+    await advance(3 * 60 * 60_000); // trois heures sans réponse du serveur
+    const attempts = server.count('catches', 'insert');
+
+    server.online = true;
+    await advance(5 * 60_000 + 1000); // au plus tard au prochain palier (5 min)
+
+    expect(attempts).toBeGreaterThan(30);
+    expect(catches()).toHaveLength(1);
+  });
+});
+
+describe('moteur de synchronisation : voyages', () => {
+  const trips = () => server.rows('trips');
+  const trip = (id: string): Trip => ({
+    id,
+    startedAt: '2026-06-01T08:00:00.000Z',
+    lakes: [{ name: 'Lac Test', targetSpecies: [] }],
+    companions: [],
+    luresSelected: [],
+  });
+  const goOffline = () => net.__setState({ isConnected: false, isInternetReachable: false });
+  const goOnline = () => net.__setState({ isConnected: true, isInternetReachable: true });
+
+  it('RÉGRESSION : un voyage terminé hors-ligne part avec le réessai automatique, comme la prise', async () => {
+    // Avant : les passages « réessai » et « prise ajoutée » sautaient les voyages.
+    // La prise partait 15 s plus tard ; le voyage restait « en cours » sur le
+    // serveur jusqu'au prochain événement (réseau, premier plan, onglet Voyage).
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await saveActiveTrip(trip('t1'));
+    await advance(1000);
+    expect(trips()).toHaveLength(1);
+
+    goOffline();
+    await endActiveTrip();
+    await enqueueCatch({ payload: payload({ trip_id: 't1' }) });
+    await advance(1000);
+    server.online = false; // le réseau revient, mais rien ne passe encore
+    goOnline();
+    await advance(1000);
+    expect(catches()).toHaveLength(0);
+    expect(trips()[0].ended_at).toBeNull();
+
+    server.online = true; // le signal revient, sans que l'OS ne prévienne
+    await advance(16_000); // 1er réessai automatique à 15 s
+
+    expect(catches()).toHaveLength(1);
+    expect(trips()[0].ended_at).not.toBeNull();
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, tripsPending: false });
+  });
+
+  it('RÉGRESSION : un voyage démarré hors-ligne est réessayé tout seul, même avec une file vide', async () => {
+    // Avant : aucun réessai n'était programmé (seule la file des prises comptait).
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    goOffline();
+    await saveActiveTrip(trip('t1'));
+    await advance(1000);
+    server.online = false;
+    goOnline();
+    await advance(1000);
+    expect(trips()).toHaveLength(0);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, tripsPending: true });
+
+    server.online = true;
+    await advance(16_000);
+
+    expect(trips()).toHaveLength(1);
+    expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: false });
+  });
+
+  it('RÉGRESSION : un voyage démarré avec « du réseau mais rien qui passe » est renvoyé tout seul', async () => {
+    // Signal faible : le téléphone se dit connecté, l'envoi fait par le stockage
+    // des voyages au moment du changement échoue. Avant, rien n'était demandé au
+    // moteur : le voyage attendait une nouvelle prise ou un changement de réseau.
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    server.online = false; // connecté, mais le serveur ne répond pas
+
+    await saveActiveTrip(trip('t1'));
+    await advance(2000);
+    expect(trips()).toHaveLength(0);
+    expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: true });
+
+    server.online = true; // le signal revient, sans aucun événement de l'OS
+    await advance(16_000); // 1er réessai automatique à 15 s
+
+    expect(trips()).toHaveLength(1);
+    expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: false });
+  });
+
+  it('un voyage terminé hors-ligne ne lance aucune requête (le retour du réseau s\'en chargera)', async () => {
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await saveActiveTrip(trip('t1'));
+    await advance(1000);
+    goOffline();
+    await advance(1000);
+    const requestsBefore = server.log.length;
+
+    await endActiveTrip();
+    await advance(60_000);
+
+    expect(server.log.length).toBe(requestsBefore);
+  });
+
+  it('les prises partent AVANT les voyages ; la liste des prises est relue en dernier', async () => {
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    goOffline();
+    await saveActiveTrip(trip('t1'));
+    await enqueueCatch({ payload: payload({ trip_id: 't1' }) });
+    await advance(30_000); // au-delà du délai anti-rafale de la relecture des prises
+    server.log.length = 0;
+
+    goOnline();
+    await advance(1000);
+
+    expect(server.log.map((l) => `${l.table}.${l.op}`)).toEqual(['catches.insert', 'trips.upsert', 'catches.select']);
+  });
+
+  it('une erreur pendant l\'envoi des voyages ne fait pas perdre le résultat des prises', async () => {
+    await enqueueCatch({ payload: payload() });
+    setSyncIdentity(USER, USER);
+    jest.spyOn(tripStorage, 'syncLocalTripsToSupabase').mockRejectedValueOnce(new Error('stockage illisible'));
+
+    const pending = syncNow();
+    await advance(100);
+    const result = await pending;
+
+    expect(catches()).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, tripsPending: true });
+  });
+
+  it('une erreur pendant la relecture des prises ne fait pas perdre le résultat de l\'envoi', async () => {
+    await enqueueCatch({ payload: payload() });
+    setSyncIdentity(USER, USER);
+    jest.spyOn(catchStore, 'refreshCatches').mockRejectedValueOnce(new Error('cache illisible'));
+
+    const pending = syncNow();
+    await advance(100);
+    const result = await pending;
+
+    expect(catches()).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, error: null });
+  });
+});
+
+describe('moteur de synchronisation : app en arrière-plan', () => {
+  // Sur Android, les minuteurs JavaScript ne se déclenchent pas tant que l'app
+  // est en arrière-plan (JavaTimerManager les suspend avec l'activité). Jest ne
+  // peut pas reproduire cela : ces tests vérifient le côté JavaScript, c'est-à-
+  // dire qu'AUCUN minuteur n'est nécessaire pour lancer le passage (le temps
+  // simulé n'avance pas).
+  const withoutTimers = () => advance(0);
+
+  it('RÉGRESSION : un retour du réseau reçu en arrière-plan lance le passage sans attendre de minuteur', async () => {
+    // Avant : l'événement armait le minuteur de regroupement (400 ms), suspendu
+    // en arrière-plan → rien ne partait avant le retour au premier plan.
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload() });
+    await advance(1000);
+    setAppState('background'); // téléphone verrouillé, ou autre app devant
+    await withoutTimers();
+    expect(catches()).toHaveLength(0);
+
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    await withoutTimers();
+
+    expect(catches()).toHaveLength(1);
+    expect(await getQueue()).toEqual([]);
+  });
+
+  it('RÉGRESSION : une prise enregistrée juste avant de verrouiller le téléphone part quand même', async () => {
+    // La demande attendait son minuteur de regroupement quand l'app a quitté le
+    // premier plan : elle est lancée à ce moment-là.
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    await enqueueCatch({ payload: payload() });
+    expect(catches()).toHaveLength(0);
+
+    setAppState('background');
+    await withoutTimers();
+
+    expect(catches()).toHaveLength(1);
+  });
+
+  it('en arrière-plan, un passage en échec ne tourne pas en boucle : le réessai attend son minuteur', async () => {
+    server.online = false;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    setAppState('background');
+    await enqueueCatch({ payload: payload() });
+    for (let i = 0; i < 5; i++) await withoutTimers();
+    expect(server.count('catches', 'insert')).toBe(1);
+
+    // Retour au premier plan : le passage est demandé comme avant
+    server.online = true;
+    setAppState('active');
+    await advance(1000);
+    expect(catches()).toHaveLength(1);
+  });
+
+  it('au premier plan, les demandes rapprochées restent regroupées', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    await enqueueCatch({ payload: payload({ notes: 'A' }) });
+    await advance(300);
+    expect(server.count('catches', 'insert')).toBe(0);
+    await enqueueCatch({ payload: payload({ notes: 'B' }) });
+    await advance(300); // le délai est reparti de zéro avec la seconde demande
+    expect(server.count('catches', 'insert')).toBe(0);
+
+    await advance(200);
+    expect(catches()).toHaveLength(2);
   });
 });
 

@@ -26,11 +26,18 @@ jest.mock('@/lib/uploadMedia', () => {
 });
 
 import type { CachedCatch } from '@/lib/catchCache';
-import { applyServerCatch, getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
-import { enqueueCatch, getQueue, getQueueSummary, updateQueueItem } from '@/lib/offlineQueue';
+import {
+  applyServerCatch,
+  getCatchStoreSnapshot,
+  refreshCatches,
+  resetCatchStoreForTests,
+  setCatchStoreUser,
+} from '@/lib/catchStore';
+import { enqueueCatch, getQueue, getQueueSummary, subscribeQueue, updateQueueItem } from '@/lib/offlineQueue';
 import { discardPendingCatch, requestWeatherBackfill, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
 import { UploadError } from '@/lib/uploadMedia';
+import * as weatherHistory from '@/lib/weatherHistory';
 
 const net = NetInfo as unknown as { __setState: (s: object) => void; __reset: () => void };
 const fs = FileSystem as unknown as { __addFile: (u: string) => void; __hasFile: (u: string) => boolean; __reset: () => void };
@@ -312,6 +319,44 @@ describe('synchronisation : suppression d\'une prise en attente', () => {
     expect(await getQueue()).toEqual([]);
   });
 
+  it('RÉGRESSION : une prise supprimée PENDANT la recherche de sa météo ne revient pas dans les listes', async () => {
+    // La prise vient d'être confirmée par le serveur. Pendant la recherche de sa
+    // météo (même passage), l'utilisateur la supprime depuis un écran qui la
+    // montrait encore. Avant, la météo écrite ensuite sur le serveur ramenait la
+    // prise dans le magasin, comme une prise ordinaire, jusqu'au passage suivant.
+    const item = await enqueueCatch({
+      payload: payload({ temperature_c: null, wind_speed_kmh: null, wind_direction_deg: null, weather_conditions: null }),
+    });
+    global.fetch = jest.fn(async () => {
+      await discardPendingCatch(item.id, USER); // « Supprimer », pendant la recherche
+      return {
+        ok: true,
+        json: async () => ({
+          hourly: {
+            time: ['2026-06-01T11:00', '2026-06-01T12:00', '2026-06-01T13:00'],
+            temperature_2m: [15, 17.5, 19],
+            windspeed_10m: [5, 12, 9],
+            winddirection_10m: [90, 180, 200],
+            weathercode: [0, 3, 61],
+          },
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    const result = await trySyncOfflineCatches(USER);
+    await sleep(0);
+
+    expect(result.synced).toBe(1); // elle était bien partie…
+    expect(getCatchStoreSnapshot().catches).toEqual([]); // … mais elle ne revient pas
+    expect(server.count('catches', 'update')).toBe(0); // et sa météo n'est pas écrite
+    expect(result.deletionsLeft).toBe(1);
+
+    // La suppression est répercutée au passage suivant, et plus rien ne reste dû
+    const next = await trySyncOfflineCatches(USER);
+    expect(catches()).toHaveLength(0);
+    expect(next).toMatchObject({ deletionsLeft: 0, weatherLeft: 0 });
+  });
+
   it('une réponse perdue puis une suppression : la ligne est retirée du serveur au passage suivant', async () => {
     const item = await enqueueCatch({ payload: payload() });
     server.online = false;
@@ -330,14 +375,96 @@ describe('synchronisation : suppression d\'une prise en attente', () => {
     expect(server.count('catches', 'delete')).toBe(1);
   });
 
-  it('supprimer une prise jamais envoyée ne déclenche aucune requête', async () => {
+  it('RÉGRESSION : app tuée pendant le PREMIER envoi (aucun essai noté) : la suppression est quand même répercutée', async () => {
+    // L'envoi était parti quand l'app a été tuée : la ligne est sur le serveur,
+    // mais la file ne garde aucune trace d'un essai. Avant, rien n'était noté :
+    // la prise supprimée revenait pour de bon au rafraîchissement suivant.
+    const item = await enqueueCatch({ payload: payload() });
+    catches().push({ ...item.payload });
+    net.__setState({ isConnected: false, isInternetReachable: false }); // relance sans réseau
+    await discardPendingCatch(item.id, USER);
+    expect(await getQueue()).toEqual([]);
+
+    const offline = await trySyncOfflineCatches(USER);
+    expect(offline.deletionsLeft).toBe(1);
+    expect(server.log).toEqual([]);
+
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    const online = await trySyncOfflineCatches(USER);
+
+    expect(catches()).toHaveLength(0);
+    expect(online.deletionsLeft).toBe(0);
+  });
+
+  it('supprimer une prise jamais envoyée coûte UNE suppression sans effet, puis plus rien', async () => {
     const item = await enqueueCatch({ payload: payload() });
     await discardPendingCatch(item.id, USER);
 
     const result = await trySyncOfflineCatches(USER);
 
-    expect(result.status).toBe('empty');
+    expect(result).toMatchObject({ status: 'empty', remaining: 0, deletionsLeft: 0 });
+    expect(server.log.map((l) => `${l.table}.${l.op}`)).toEqual(['catches.delete']);
+
+    await trySyncOfflineCatches(USER);
+    expect(server.log).toHaveLength(1);
+  });
+
+  it('RÉGRESSION : une suppression qui échoue sur le réseau reste due et est rejouée', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    catches().push({ ...item.payload });
+    await discardPendingCatch(item.id, USER);
+    server.failures.push({
+      table: 'catches',
+      op: 'delete',
+      result: { data: null, error: { message: 'TypeError: Network request failed', code: '' }, status: 0 },
+    });
+
+    const failed = await trySyncOfflineCatches(USER);
+    expect(failed.deletionsLeft).toBe(1); // le moteur programmera un nouveau passage
+    expect(catches()).toHaveLength(1);
+
+    const retried = await trySyncOfflineCatches(USER);
+    expect(retried.deletionsLeft).toBe(0);
+    expect(catches()).toHaveLength(0);
+  });
+
+  it('RÉGRESSION : la prise supprimée ne réapparaît pas si le magasin se rafraîchit avant la suppression distante', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    server.online = false;
+    await trySyncOfflineCatches(USER); // l'envoi « échoue »…
+    server.online = true;
+    catches().push({ ...item.payload }); // … mais le serveur l'avait reçu
+    await discardPendingCatch(item.id, USER);
+
+    // Retour sur la liste : l'écran demande un rafraîchissement avant tout passage
+    await refreshCatches({ force: true });
+
+    expect(getCatchStoreSnapshot().catches).toEqual([]);
+  });
+
+  it('supprimer une prise en attente demande un passage de synchronisation (événement de la file)', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    const events: string[] = [];
+    const unsubscribe = subscribeQueue((event) => { events.push(event); });
+
+    await discardPendingCatch(item.id, USER);
+    unsubscribe();
+
+    expect(events).toContain('sync');
+  });
+
+  it('une suppression notée depuis plus de 30 jours est oubliée sans requête', async () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    await AsyncStorage.setItem(
+      '@pechelog_deleted_pending_v1',
+      JSON.stringify([{ id: 'vieille', userId: USER, at: Date.now() - 31 * DAY_MS }]),
+    );
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result.deletionsLeft).toBe(0);
     expect(server.log).toEqual([]);
+    expect(await AsyncStorage.getItem('@pechelog_deleted_pending_v1')).toBeNull();
   });
 });
 
@@ -563,6 +690,115 @@ describe('synchronisation : photos et vidéos', () => {
     expect(second).toMatchObject({ status: 'done', mediaUploaded: 1, remaining: 0 });
   });
 
+  it('RÉGRESSION : un élément dont la prise ET tous les médias sont déjà partis est retiré de la file', async () => {
+    // App tuée juste après l'envoi de la dernière photo, avant le retrait de
+    // l'élément : il restait dans la file pour toujours (réessais sans fin).
+    const item = await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    catches().push({ ...item.payload });
+    await updateQueueItem(item.id, (current) => ({
+      ...current,
+      catchSynced: true,
+      media: current.media.map((m) => ({ ...m, uploaded: true })),
+    }));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', remaining: 0, blocked: 0 });
+    expect(await getQueue()).toEqual([]);
+    expect(mockUpload).not.toHaveBeenCalled();
+    expect(server.count('catches', 'insert')).toBe(0);
+  });
+
+  it('RÉGRESSION : un élément synchronisé sans aucun média (fichier disparu) est retiré lui aussi', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    catches().push({ ...item.payload });
+    await updateQueueItem(item.id, { catchSynced: true });
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', remaining: 0 });
+    expect(await getQueue()).toEqual([]);
+  });
+
+  it('RÉGRESSION : un élément dont il ne reste que des fichiers refusés est signalé « bloqué », sans nouvel essai automatique', async () => {
+    // App tuée entre « fichier refusé » et la mise à jour de l'élément : il
+    // comptait comme envoyable (réessais sans fin) sans que rien ne soit tenté.
+    fs.__addFile(PHOTO_1);
+    const item = await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    catches().push({ ...item.payload });
+    await updateQueueItem(item.id, (current) => ({
+      ...current,
+      catchSynced: true,
+      blocked: false,
+      media: current.media.map((m) => ({ ...m, blocked: true, lastError: 'Payload too large' })),
+    }));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', remaining: 1, blocked: 1 });
+    expect(mockUpload).not.toHaveBeenCalled(); // refusé : seulement sur demande
+    const [left] = await getQueue();
+    expect(left.blocked).toBe(true);
+    expect(fs.__hasFile(PHOTO_1)).toBe(true); // le fichier reste sur l'appareil
+  });
+
+  it('un passage interrompu par le réseau règle quand même les éléments déjà complets', async () => {
+    fs.__addFile(PHOTO_1);
+    const done = await enqueueCatch({ payload: payload({ notes: 'complet' }), media: [{ uri: PHOTO_2, type: 'photo' }] });
+    catches().push({ ...done.payload });
+    await updateQueueItem(done.id, (current) => ({
+      ...current,
+      catchSynced: true,
+      lastAttemptAt: Date.now(), // essayé récemment → après l'autre dans l'ordre d'envoi
+      media: current.media.map((m) => ({ ...m, uploaded: true })),
+    }));
+    const stuck = await enqueueCatch({ payload: payload({ notes: 'photo en panne' }), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    mockUpload.mockRejectedValue(new UploadError('Timeout envoi média', 0, true));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'interrupted', remaining: 1 });
+    expect((await getQueue()).map((i) => i.id)).toEqual([stuck.id]);
+  });
+
+  describe('un élément déjà complet est retiré sans attendre le réseau', () => {
+    // Retirer un élément dont tout est parti ne demande aucune requête. Avant,
+    // ce retrait venait après l'envoi des prises : si le passage s'arrêtait plus
+    // tôt, l'élément restait compté « à envoyer » (Réglages, alerte de déconnexion).
+    async function completeItemAndWaitingCatch() {
+      const complete = await enqueueCatch({ payload: payload({ notes: 'complet' }), media: [{ uri: PHOTO_2, type: 'photo' }] });
+      catches().push({ ...complete.payload });
+      await updateQueueItem(complete.id, (current) => ({
+        ...current,
+        catchSynced: true,
+        media: current.media.map((m) => ({ ...m, uploaded: true })),
+      }));
+      const waiting = await enqueueCatch({ payload: payload({ notes: 'à envoyer' }) });
+      return waiting;
+    }
+
+    it('le serveur ne répond pas : le passage s\'arrête à la première prise, l\'élément complet est déjà retiré', async () => {
+      const waiting = await completeItemAndWaitingCatch();
+      server.online = false;
+
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(result).toMatchObject({ status: 'interrupted', remaining: 1 });
+      expect((await getQueue()).map((i) => i.id)).toEqual([waiting.id]);
+    });
+
+    it('aucun réseau : retiré aussi, sans la moindre requête', async () => {
+      const waiting = await completeItemAndWaitingCatch();
+      net.__setState({ isConnected: false, isInternetReachable: false });
+
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(result).toMatchObject({ status: 'offline', remaining: 1 });
+      expect((await getQueue()).map((i) => i.id)).toEqual([waiting.id]);
+      expect(server.log).toEqual([]);
+    });
+  });
+
   it('un média dont la ligne catch_media existe déjà est reconnu comme envoyé', async () => {
     fs.__addFile(PHOTO_1);
     const item = await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
@@ -701,6 +937,150 @@ describe('synchronisation : météo rétroactive', () => {
 
     expect(result.status).toBe('interrupted');
     expect(catches()[0]).toMatchObject({ temperature_c: 17.5, wind_speed_kmh: 12 });
+  });
+
+  describe('pannes du service météo', () => {
+    const BACKLOG_KEY = '@pechelog_weather_backlog_v1';
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const backlog = async (): Promise<{ id: string; notedAt?: number }[]> =>
+      JSON.parse((await AsyncStorage.getItem(BACKLOG_KEY)) ?? '[]');
+    const weatherOk = () => jest.fn(async () => ({ ok: true, json: async () => openMeteo }));
+
+    it('RÉGRESSION : la demande n\'est jamais abandonnée pour des pannes, même nombreuses', async () => {
+      // Au lac : « connecté » mais rien ne passe. Chaque passage échouait et, au
+      // 8e, la demande était supprimée : la prise restait sans météo pour toujours.
+      await enqueueCatch({ payload: payload(noWeather) });
+      const failures = [
+        () => Promise.reject(new Error('Network request failed')),
+        () => Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), // délai dépassé
+        async () => ({ ok: false, status: 503, json: async () => ({}) }),
+        async () => ({ ok: false, status: 429, json: async () => ({}) }),
+        async () => ({ ok: false, status: 408, json: async () => ({}) }),
+      ];
+      for (let pass = 0; pass < 12; pass++) {
+        global.fetch = jest.fn(failures[pass % failures.length]) as unknown as typeof fetch;
+        const result = await trySyncOfflineCatches(USER);
+        expect(result.weatherLeft).toBe(1);
+      }
+      expect(await backlog()).toHaveLength(1);
+
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+      expect(result.weatherLeft).toBe(0);
+      expect(await backlog()).toEqual([]);
+    });
+
+    it('RÉGRESSION : une écriture de la météo qui échoue sur le réseau ne fait pas non plus abandonner', async () => {
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      await enqueueCatch({ payload: payload(noWeather) });
+      for (let pass = 0; pass < 10; pass++) {
+        server.failures.push({
+          table: 'catches',
+          op: 'update',
+          result: { data: null, error: { message: 'TypeError: Network request failed', code: '' }, status: 0 },
+        });
+        await trySyncOfflineCatches(USER);
+      }
+      expect(catches()[0].temperature_c).toBeNull();
+      expect(await backlog()).toHaveLength(1);
+
+      await trySyncOfflineCatches(USER);
+
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5 });
+    });
+
+    it('une demande qui échoue passe en fin de liste : elle ne retient pas les autres', async () => {
+      const failing = await enqueueCatch({ payload: payload({ ...noWeather, latitude: 48.25, notes: 'A' }) });
+      const fine = await enqueueCatch({ payload: payload({ ...noWeather, latitude: 46.75, notes: 'B' }) });
+      const fetchMock = jest.fn(async (url: string) => {
+        if (url.includes('latitude=48.25')) throw new Error('Network request failed');
+        return { ok: true, json: async () => openMeteo };
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      // 1er passage : A échoue → on s'arrête là pour la météo
+      const first = await trySyncOfflineCatches(USER);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(first.weatherLeft).toBe(2);
+      expect((await backlog()).map((t) => t.id)).toEqual([fine.id, failing.id]);
+
+      // 2e passage : B passe en premier
+      const second = await trySyncOfflineCatches(USER);
+      expect(catches().find((r) => r.id === fine.id)).toMatchObject({ temperature_c: 17.5 });
+      expect(catches().find((r) => r.id === failing.id)).toMatchObject({ temperature_c: null });
+      expect(second.weatherLeft).toBe(1);
+      expect((await backlog()).map((t) => t.id)).toEqual([failing.id]);
+    });
+
+    it('une erreur inattendue pendant la recherche ne fait perdre ni le résultat des prises, ni la demande', async () => {
+      // Étape secondaire : son échec, quel qu'il soit, vaut une panne passagère.
+      jest.spyOn(weatherHistory, 'fetchWeatherAtTime').mockRejectedValueOnce(new Error('réponse inattendue'));
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      await enqueueCatch({ payload: payload(noWeather) });
+
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, weatherLeft: 1 });
+      expect(await backlog()).toHaveLength(1);
+
+      await trySyncOfflineCatches(USER);
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5 });
+    });
+
+    it('une demande est abandonnée 30 jours après avoir été notée, pas avant', async () => {
+      const start = Date.parse('2026-06-02T12:00:00.000Z');
+      const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+      global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+      await enqueueCatch({ payload: payload(noWeather) });
+      await trySyncOfflineCatches(USER);
+      expect((await backlog())[0].notedAt).toBe(start);
+
+      // 29 jours plus tard : toujours tentée
+      now.mockReturnValue(start + 29 * DAY_MS);
+      const stillTried = jest.fn(() => Promise.reject(new Error('timeout')));
+      global.fetch = stillTried as unknown as typeof fetch;
+      await trySyncOfflineCatches(USER);
+      expect(stillTried).toHaveBeenCalledTimes(1);
+      expect(await backlog()).toHaveLength(1);
+
+      // 31 jours : abandonnée sans requête
+      now.mockReturnValue(start + 31 * DAY_MS);
+      const tooLate = weatherOk();
+      global.fetch = tooLate as unknown as typeof fetch;
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(tooLate).not.toHaveBeenCalled();
+      expect(result.weatherLeft).toBe(0);
+      expect(await backlog()).toEqual([]);
+      expect(catches()[0].temperature_c).toBeNull();
+    });
+
+    it('MISE À JOUR : une demande écrite par la version précédente (compteur d\'essais, pas de date) est reprise et datée', async () => {
+      const start = Date.parse('2026-06-02T12:00:00.000Z');
+      const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+      const row = { ...payload(noWeather), id: '11111111-1111-4111-8111-111111111111' };
+      delete (row as { local_id?: unknown }).local_id;
+      catches().push(row);
+      await AsyncStorage.setItem(BACKLOG_KEY, JSON.stringify([
+        { id: row.id, userId: USER, latitude: row.latitude, longitude: row.longitude, caught_at: row.caught_at, tries: 7 },
+      ]));
+
+      // 8e échec : l'ancienne version supprimait la demande ici
+      global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+      const failed = await trySyncOfflineCatches(USER);
+      expect(failed.weatherLeft).toBe(1);
+      expect((await backlog())[0]).toMatchObject({ id: row.id, notedAt: start });
+
+      // Les 30 jours comptent à partir de ce premier passage
+      now.mockReturnValue(start + 20 * DAY_MS);
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      await trySyncOfflineCatches(USER);
+
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+      expect(await backlog()).toEqual([]);
+    });
   });
 
   it('ne met pas de météo sur un « Site prometteur »', async () => {

@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { mayReachNetwork, withTimeout } from '@/lib/net';
-import { getSessionUserId, supabase } from '@/lib/supabase';
+import { isNetworkError, mayReachNetwork, withTimeout } from '@/lib/net';
+import { requestQueueSync } from '@/lib/offlineQueue';
+import { getSessionUserId, SESSION_MISSING_MESSAGE, supabase } from '@/lib/supabase';
 
 // ─── Voyages : local d'abord, serveur en arrière-plan ────────────────────────
 //
@@ -117,6 +118,7 @@ export function resetTripStorageForTests(): void {
   owner = null;
   ownerReady = Promise.resolve();
   pushing = null;
+  reconciling = null;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -175,7 +177,18 @@ const readDeletes = (userId: string | null) => readJson<string[]>(scopedKey(TRIP
 
 /** Pousse les changements locaux sans faire attendre l'interface. */
 function pushInBackground(): void {
-  syncLocalTripsToSupabase().catch((e) => console.warn('[TripStorage] push arrière-plan:', e));
+  syncLocalTripsToSupabase()
+    .then((upToDate) => {
+      // L'envoi n'a pas abouti (du réseau, mais rien ne passe ; session à
+      // rafraîchir…) : demander un passage au moteur de synchronisation, qui
+      // réessaiera selon sa séquence. Sans cela, un voyage démarré ou terminé
+      // avec un signal faible attendait un événement extérieur (nouvelle prise,
+      // changement de réseau, retour au premier plan).
+      // (Par l'événement de la file : ce module n'importe pas le moteur, qui
+      // l'importe déjà.)
+      if (!upToDate) requestQueueSync();
+    })
+    .catch((e) => console.warn('[TripStorage] push arrière-plan:', e));
 }
 
 // ─── Lecture locale (instantanée, aucun réseau) ──────────────────────────────
@@ -190,7 +203,21 @@ export async function loadTripHistory(): Promise<Trip[]> {
 
 // ─── Écritures (locales, puis poussées en arrière-plan) ──────────────────────
 
+/**
+ * Compte les changements locaux des voyages. La réconciliation le relève avant
+ * d'interroger le serveur : s'il a bougé quand les réponses arrivent, elles
+ * datent d'AVANT un changement local et ne doivent pas l'écraser. L'indicateur
+ * « à pousser » ne suffit pas : il est déjà revenu à '0' si le changement a été
+ * envoyé pendant que ces réponses tardaient (signal faible).
+ *
+ * Compté au DÉBUT d'un changement (il est en route) et de nouveau une fois
+ * écrit : un changement commencé juste avant le relevé, sur un stockage lent,
+ * n'est pas encore marqué « à pousser » et passerait sinon inaperçu.
+ */
+let localChanges = 0;
+
 export async function saveActiveTrip(trip: Trip): Promise<void> {
+  localChanges++;
   const userId = await currentOwner();
   // Un seul voyage actif à la fois : en démarrer un AUTRE termine le précédent,
   // qui rejoint l'historique. (« Relancer ce voyage » est proposé même pendant
@@ -205,10 +232,12 @@ export async function saveActiveTrip(trip: Trip): Promise<void> {
   }
   await AsyncStorage.setItem(scopedKey(ACTIVE_TRIP_KEY, userId), JSON.stringify(trip));
   await markDirty(userId);
+  localChanges++;
   pushInBackground();
 }
 
 export async function endActiveTrip(): Promise<void> {
+  localChanges++;
   const userId = await currentOwner();
   const trip = await readActive(userId);
   if (!trip) return;
@@ -219,10 +248,12 @@ export async function endActiveTrip(): Promise<void> {
   await AsyncStorage.setItem(scopedKey(TRIP_HISTORY_KEY, userId), JSON.stringify(sortHistory(history)));
   await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, userId));
   await markDirty(userId);
+  localChanges++;
   pushInBackground();
 }
 
 export async function deleteTripFromHistory(tripId: string): Promise<void> {
+  localChanges++;
   const userId = await currentOwner();
   const history = await readHistory(userId);
   await AsyncStorage.setItem(
@@ -236,6 +267,7 @@ export async function deleteTripFromHistory(tripId: string): Promise<void> {
   if (!deletes.includes(tripId)) deletes.push(tripId);
   await AsyncStorage.setItem(scopedKey(TRIP_DELETES_KEY, userId), JSON.stringify(deletes));
   await markDirty(userId);
+  localChanges++;
   pushInBackground();
 }
 
@@ -244,6 +276,120 @@ export async function deleteTripFromHistory(tripId: string): Promise<void> {
 type PushOutcome = 'clean' | 'dirty' | 'failed';
 
 let pushing: Promise<boolean> | null = null;
+
+type TripsState = { active: Trip | null; history: Trip[] };
+let reconciling: Promise<TripsState | null> | null = null;
+
+type PgError = { message?: string; code?: string } | null;
+
+/**
+ * Échec passager (réseau, délai, session à rafraîchir, serveur surchargé), par
+ * opposition à un REFUS du serveur : seul un refus dit quelque chose des
+ * données envoyées. (Même classement que pour les prises, lib/offlineSync.ts.)
+ */
+function isTransientFailure(error: PgError, status: number): boolean {
+  if ((error?.message ?? '').includes(SESSION_MISSING_MESSAGE)) return true;
+  if (status === 0 || status === 401 || status === 408 || status === 429 || status >= 500) return true;
+  if (error?.code === 'PGRST301' || error?.code === 'PGRST302' || error?.code === 'PGRST303') return true; // JWT
+  return isNetworkError(error);
+}
+
+/** Refus de la politique « chacun ses voyages » (RLS de la table trips). */
+const RLS_REFUSAL_CODE = '42501';
+/** Clé primaire déjà utilisée : la ligne existe (même si elle nous est invisible). */
+const DUPLICATE_KEY_CODE = '23505';
+
+/** Retire de l'appareil (voyage actif ou historique) un voyage qui n'est pas à ce compte. */
+async function forgetTrip(tripId: string, userId: string | null): Promise<void> {
+  localChanges++;
+  // Relecture juste avant d'écrire : un changement local récent est conservé
+  if ((await readActive(userId))?.id === tripId) {
+    await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, userId));
+  }
+  const history = await readHistory(userId);
+  if (history.some((t) => t.id === tripId)) {
+    await AsyncStorage.setItem(
+      scopedKey(TRIP_HISTORY_KEY, userId),
+      JSON.stringify(history.filter((t) => t.id !== tripId)),
+    );
+  }
+}
+
+/**
+ * L'envoi groupé a été refusé par le serveur : une seule ligne refusée fait
+ * échouer toute la requête, et plus AUCUN changement de voyage ne partait.
+ * On envoie donc les voyages un par un.
+ *
+ * Cas connu : un appareil utilisé avec deux comptes par une ancienne version.
+ * Les voyages y étaient communs ; ils ont tous été attribués au premier compte
+ * connu, y compris ceux que l'autre compte avait déjà envoyés sous son nom. Le
+ * serveur refuse d'y toucher (42501) : un tel voyage n'est pas à ce compte, il
+ * quitte SON rangement local. Il reste intact sur le serveur, où son
+ * propriétaire le retrouve en se connectant.
+ *
+ * Retourne les identifiants retirés, ou null si l'envoi n'a pas abouti.
+ */
+async function pushOneByOne(
+  rows: ReturnType<typeof tripToRow>[],
+  userId: string,
+  forUser: string | null,
+): Promise<string[] | null> {
+  const removed: string[] = [];
+  let refused = false;
+  for (const row of rows) {
+    const { error, status } = await withTimeout(
+      supabase.from('trips').upsert([row]),
+      REQUEST_TIMEOUT_MS,
+      'trips upsert',
+    );
+    if (!error) continue;
+    // Panne réseau ou de session : on ne sait rien de ce voyage, on réessaiera.
+    if (isTransientFailure(error, status)) return null;
+
+    if (error.code === RLS_REFUSAL_CODE) {
+      // Avant de retirer quoi que ce soit, deux vérifications. La session est
+      // toujours celle de ce compte (sinon le refus vient du changement de
+      // compte : TOUTES les lignes seraient refusées)…
+      if ((await getSessionUserId(REQUEST_TIMEOUT_MS)) !== userId) return null;
+      // … et ce voyage nous est invisible : il existe, sous un autre compte.
+      const check = await withTimeout(
+        supabase.from('trips').select('id').eq('id', row.id).maybeSingle(),
+        REQUEST_TIMEOUT_MS,
+        'trips check',
+      );
+      if (check.error && isTransientFailure(check.error, check.status)) return null;
+      if (!check.error && !check.data) {
+        // « Invisible » ne prouve pas « à un autre compte » : un voyage à MOI
+        // qui n'est pas encore sur le serveur est tout aussi invisible, et un
+        // refus 42501 peut avoir une autre cause (droit d'écriture manquant).
+        // La preuve, c'est l'insertion simple :
+        //  - acceptée : le voyage était le mien, il est maintenant envoyé ;
+        //  - « identifiant déjà pris » (23505) : la ligne existe et n'est pas à
+        //    moi → c'est bien le voyage d'un autre compte, il quitte l'appareil ;
+        //  - tout autre refus : le voyage RESTE sur l'appareil.
+        const proof = await withTimeout(
+          supabase.from('trips').insert([row]),
+          REQUEST_TIMEOUT_MS,
+          'trips insert',
+        );
+        if (!proof.error) continue;
+        if (isTransientFailure(proof.error, proof.status)) return null;
+        if (proof.error.code === DUPLICATE_KEY_CODE) {
+          console.warn('[TripStorage] voyage d\'un autre compte, retiré de cet appareil:', row.id);
+          await forgetTrip(row.id, forUser);
+          removed.push(row.id);
+          continue;
+        }
+      }
+    }
+
+    // Refusé pour une autre raison : le voyage reste où il est, les suivants
+    // partent quand même, et l'envoi sera retenté.
+    console.warn('[TripStorage] voyage refusé par le serveur:', row.id, error.message);
+    refused = true;
+  }
+  return refused ? null : removed;
+}
 
 async function doPush(): Promise<PushOutcome> {
   // Tout le passage travaille pour UN compte : celui connu au départ.
@@ -263,7 +409,7 @@ async function doPush(): Promise<PushOutcome> {
     readHistory(forUser),
     readDeletes(forUser),
   ]);
-  const snapshot = JSON.stringify([active, history, deletes]);
+  let snapshot = JSON.stringify([active, history, deletes]);
 
   // 1) Suppressions en attente
   if (deletes.length > 0) {
@@ -299,10 +445,22 @@ async function doPush(): Promise<PushOutcome> {
   // 3) Envoi (upsert : pousse aussi les ended_at posés hors-ligne)
   const rows = [...(active && pushActive ? [active] : []), ...history].map((t) => tripToRow(t, userId));
   if (rows.length > 0) {
-    const { error } = await withTimeout(supabase.from('trips').upsert(rows), REQUEST_TIMEOUT_MS, 'trips upsert');
+    const { error, status } = await withTimeout(
+      supabase.from('trips').upsert(rows),
+      REQUEST_TIMEOUT_MS,
+      'trips upsert',
+    );
     if (error) {
       console.warn('[TripStorage] envoi des voyages:', error.message);
-      return 'failed';
+      if (isTransientFailure(error, status)) return 'failed';
+      const removed = await pushOneByOne(rows, userId, forUser);
+      if (!removed) return 'failed';
+      // L'état local attendu ne contient plus les voyages retirés
+      snapshot = JSON.stringify([
+        active && removed.includes(active.id) ? null : active,
+        history.filter((t) => !removed.includes(t.id)),
+        deletes,
+      ]);
     }
   }
 
@@ -353,8 +511,23 @@ export function syncLocalTripsToSupabase(): Promise<boolean> {
  * état local, ou null si le serveur n'a pas pu être joint (l'état local reste
  * alors inchangé et valide).
  */
-export async function refreshTripsFromServer(): Promise<{ active: Trip | null; history: Trip[] } | null> {
+export function refreshTripsFromServer(): Promise<TripsState | null> {
+  // Une seule réconciliation à la fois : un second appel pendant qu'une est en
+  // cours reçoit SON résultat. L'onglet Voyage en lance deux à quelques
+  // millisecondes d'écart à son ouverture ; la seconde pouvait lire l'appareil
+  // au milieu des écritures de la première et rendre un état mélangé (ancien
+  // voyage actif, nouvel historique), que l'écran affichait.
+  if (reconciling) return reconciling;
+  const promise = reconcileWithServer().finally(() => {
+    if (reconciling === promise) reconciling = null;
+  });
+  reconciling = promise;
+  return promise;
+}
+
+async function reconcileWithServer(): Promise<TripsState | null> {
   try {
+    const changesBefore = localChanges;
     if (!(await mayReachNetwork())) return null;
 
     // Pousser AVANT de lire : sinon l'état serveur périmé écraserait un voyage
@@ -368,16 +541,16 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
     // Même règle que pour l'envoi : la session doit être celle du compte affiché
     if (forUser && userId !== forUser) return null;
 
-    const [activeRes, historyRes] = await Promise.all([
+    // TOUS les voyages « en cours », pas seulement le plus récent : une ancienne
+    // version pouvait en laisser plusieurs (voir plus bas).
+    const [openRes, historyRes] = await Promise.all([
       withTimeout(
         supabase
           .from('trips')
           .select('*')
           .eq('user_id', userId)
           .is('ended_at', null)
-          .order('started_at', { ascending: false })
-          .limit(1)
-          .maybeSingle(),
+          .order('started_at', { ascending: false }),
         REQUEST_TIMEOUT_MS,
         'trips active',
       ),
@@ -393,28 +566,81 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
         'trips history',
       ),
     ]);
-    if (activeRes.error || historyRes.error) {
-      console.warn('[TripStorage] lecture distante:', activeRes.error?.message ?? historyRes.error?.message);
+    if (openRes.error || historyRes.error) {
+      console.warn('[TripStorage] lecture distante:', openRes.error?.message ?? historyRes.error?.message);
       return null;
+    }
+
+    // Les voyages se suivent : un voyage « en cours » alors qu'un autre a démarré
+    // APRÈS lui a été oublié (une ancienne version démarrait un voyage sans
+    // terminer le précédent, qui restait « en cours » sur le serveur et revenait
+    // comme voyage actif dès qu'on terminait le suivant). Seul le plus récent de
+    // TOUS les voyages peut donc être en cours. Le voyage tout juste démarré sur
+    // cet appareil est toujours celui-là : il a été poussé avant cette lecture.
+    const startMs = (t: Trip) => Date.parse(t.startedAt);
+    const ended = ((historyRes.data ?? []) as Record<string, unknown>[]).map(rowToTrip);
+    const open = ((openRes.data ?? []) as Record<string, unknown>[])
+      .map(rowToTrip)
+      .sort((a, b) => startMs(b) - startMs(a));
+    // L'historique est lu du plus récent au plus ancien : sa limite ne peut pas
+    // cacher le voyage terminé le plus récent.
+    const newestIsOpen = open.length > 0 && !ended.some((t) => startMs(t) > startMs(open[0]));
+    const active = newestIsOpen ? open[0] : null;
+
+    // Un voyage oublié est terminé au démarrage du voyage qui l'a suivi. Celui-ci
+    // peut être plus ancien que l'historique lu ci-dessus : on le demande.
+    const forgotten: Trip[] = [];
+    for (const trip of open) {
+      if (trip === active) continue;
+      const next = await withTimeout(
+        supabase
+          .from('trips')
+          .select('started_at')
+          .eq('user_id', userId)
+          .gt('started_at', trip.startedAt)
+          .order('started_at', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+        REQUEST_TIMEOUT_MS,
+        'trips next',
+      );
+      if (next.error) {
+        console.warn('[TripStorage] lecture distante:', next.error.message);
+        return null;
+      }
+      const nextStart = (next.data as { started_at?: string } | null)?.started_at;
+      forgotten.push({ ...trip, endedAt: nextStart ?? trip.startedAt });
     }
 
     // Le compte a changé pendant la lecture : ce résultat n'est plus le sien.
     if ((await currentOwner()) !== forUser) return null;
 
     // Un changement local est survenu pendant la lecture → il prime ; la
-    // prochaine réconciliation le prendra en compte.
-    if ((await AsyncStorage.getItem(scopedKey(TRIPS_DIRTY_KEY, forUser))) !== '0') {
+    // prochaine réconciliation le prendra en compte. Le compteur est comparé en
+    // dernier, juste avant d'écrire : il voit aussi le changement déjà envoyé.
+    if (
+      (await AsyncStorage.getItem(scopedKey(TRIPS_DIRTY_KEY, forUser))) !== '0' ||
+      localChanges !== changesBefore
+    ) {
       return { active: await readActive(forUser), history: await readHistory(forUser) };
     }
 
-    const history = sortHistory(
-      ((historyRes.data ?? []) as Record<string, unknown>[]).map(rowToTrip),
-    );
-    const active = activeRes.data ? rowToTrip(activeRes.data as Record<string, unknown>) : null;
+    if (forgotten.length > 0) localChanges++;
+    const history = sortHistory([...ended, ...forgotten]);
+    // Un voyage oublié trop ancien pour l'historique y reste le temps d'être
+    // envoyé (l'envoi pousse l'historique local) : sinon il resterait « en
+    // cours » sur le serveur et serait corrigé à chaque réconciliation.
+    history.push(...forgotten.filter((t) => !history.includes(t)));
 
     await AsyncStorage.setItem(scopedKey(TRIP_HISTORY_KEY, forUser), JSON.stringify(history));
     if (active) await AsyncStorage.setItem(scopedKey(ACTIVE_TRIP_KEY, forUser), JSON.stringify(active));
     else await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, forUser));
+
+    // La fin des voyages oubliés est un changement local comme un autre : à pousser.
+    if (forgotten.length > 0) {
+      await markDirty(forUser);
+      pushInBackground();
+    }
 
     return { active, history };
   } catch (e) {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -17,6 +17,21 @@ import { captureRef } from 'react-native-view-shot';
 // bicolore PROPORTIONNEL (clusters). Les couleurs custom des espèces sont préservées
 // (pinColor natif les approximerait à une teinte standard sur Android).
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Android, prise seule : vue custom (défaut) ou IMAGE ?
+ *
+ * Par défaut l'épingle d'une prise reste une vue custom, dessinée dans un carré
+ * de 100 pixels (voir `androidMarkerBox`) : même aspect qu'avant, plus rien de
+ * coupé, taille d'origine jusqu'à une densité d'écran d'environ 3,2 (un peu plus
+ * petite au-delà).
+ *
+ * `androidPinsAsImages: true` la fait dessiner par une image PNG, comme les
+ * groupes : taille exacte sur tous les écrans, mais la carte montre un instant
+ * son épingle par défaut la première fois qu'une couleur apparaît, le temps de
+ * décoder l'image. À n'activer qu'après essai sur un téléphone.
+ */
+export const markerSettings = { androidPinsAsImages: false };
 
 export type MarkerSpec =
   | { kind: 'pin'; sig: string; color: string }
@@ -42,6 +57,42 @@ const PIN_PAD_BOTTOM = 2;
 /** Ancre du marqueur image selon le type (cohérente avec la géométrie ci-dessus). */
 export const PIN_ANCHOR = { x: 0.5, y: (PIN_CANVAS - PIN_PAD_BOTTOM) / PIN_CANVAS }; // ≈ {0.5,0.96}
 export const CLUSTER_ANCHOR = { x: 0.5, y: 0.5 };
+
+// ─── Vue custom d'un marqueur sur Android : boîte de 100 pixels ──────────────
+//
+// Avec la nouvelle architecture, react-native-maps dessine la vue custom d'un
+// marqueur dans un bitmap de 100 x 100 PIXELS, quelle que soit la taille de la
+// vue (MapMarker.createDrawable : la taille réelle n'est transmise que par un
+// « shadow node » que Fabric n'appelle jamais). Une vue plus grande est coupée,
+// et l'ancre s'applique au bitmap, pas à la vue : le marqueur est décalé.
+//
+// Toute vue custom encore utilisée sur Android (épingle de secours, poignées du
+// dessin de zone) a donc pour racine un carré d'exactement 100 pixels, et se
+// dessine en entier dedans : rien n'est coupé et l'ancre tombe juste.
+
+const ANDROID_VIEW_MARKER_PX = 100;
+
+/** Côté, en unités de mise en page, du carré de 100 pixels réels. */
+export function androidMarkerBox(pixelRatio: number): number {
+  return ANDROID_VIEW_MARKER_PX / (Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1);
+}
+
+/**
+ * Épingle de secours (carré tourné de 45°, pointe en bas, tête ronde) placée
+ * dans la boîte : pointe au milieu du bord inférieur (ancre 0.5, 1), rien ne
+ * dépasse. Elle garde sa taille d'origine tant qu'elle tient ; sur un écran
+ * très dense, elle rétrécit.
+ */
+export function fallbackPinLayout(
+  box: number,
+  maxSize: number,
+): { size: number; left: number; top: number } {
+  // Hauteur dessinée : demi-côté (tête) + demi-diagonale (pointe). Une unité de
+  // marge en haut pour l'arrondi au pixel.
+  const drawnHeight = 0.5 + Math.SQRT1_2;
+  const size = Math.max(0, Math.min(maxSize, (box - 1) / drawnHeight));
+  return { size, left: (box - size) / 2, top: box - size * drawnHeight };
+}
 
 function Design({ spec }: { spec: MarkerSpec }) {
   if (spec.kind === 'pin') {
@@ -106,14 +157,17 @@ function Capture({
       if (cancelledRef.current) return;
       try {
         // data-uri : géré nativement par react-native-maps (uri.startsWith("data:")).
-        // width/height explicites → bitmap de taille définie.
-        const uri = await captureRef(ref, {
-          format: 'png',
-          quality: 1,
-          result: 'data-uri',
-          width: size,
-          height: size,
-        });
+        // iOS : width/height sont en points (le système applique l'échelle de l'écran).
+        // Android : ce sont des pixels de SORTIE (ViewShot.java réduit la capture à
+        // cette taille) et Google Maps dessine le bitmap d'un marqueur pixel pour
+        // pixel : 52 px donnaient une pastille d'un tiers de la taille voulue. Sans
+        // width/height, l'image a exactement la taille en pixels de la vue.
+        const uri = await captureRef(
+          ref,
+          Platform.OS === 'android'
+            ? { format: 'png', quality: 1, result: 'data-uri' }
+            : { format: 'png', quality: 1, result: 'data-uri', width: size, height: size },
+        );
         if (cancelledRef.current) return;
         if (isValidPng(uri)) {
           onCaptured(spec.sig, uri);

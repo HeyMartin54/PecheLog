@@ -22,7 +22,11 @@ import { syncLocalTripsToSupabase } from '@/lib/tripStorage';
 //   • quand une prise est ajoutée à la file ;
 //   • quand la session utilisateur devient disponible ;
 //   • et, tant qu'il reste quelque chose à envoyer, à intervalles croissants
-//     (15 s → 30 s → 1 min → 2 min → 5 min).
+//     (15 s → 30 s → 1 min → 2 min → 5 min) ;
+//   • de même quand il ne reste que du travail SECONDAIRE (météo à compléter,
+//     suppression à répercuter, voyage à pousser), mais pour une séquence
+//     seulement : on ne sonde pas indéfiniment pour quelque chose qui peut ne
+//     jamais aboutir.
 //
 // La présence d'un réseau suffit pour tenter : chaque requête a son timeout.
 
@@ -30,7 +34,19 @@ export type SyncReason = 'start' | 'network' | 'foreground' | 'queue' | 'session
 
 export type EngineStatus = SyncResult['status'] | 'no-session';
 
-export type EngineResult = Omit<SyncResult, 'status'> & { status: EngineStatus };
+export type EngineResult = Omit<SyncResult, 'status'> & {
+  status: EngineStatus;
+  /**
+   * Des voyages modifiés sur l'appareil n'ont pas pu être poussés pendant ce
+   * passage (travail secondaire, comme `weatherLeft` et `deletionsLeft`).
+   */
+  tripsPending: boolean;
+  /**
+   * Des leurres créés sans réseau n'ont pas pu être envoyés pendant ce passage
+   * (même travail secondaire que les voyages).
+   */
+  luresPending: boolean;
+};
 
 export type SyncEngineState = {
   running: boolean;
@@ -39,6 +55,13 @@ export type SyncEngineState = {
 };
 
 const RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000];
+/**
+ * Réessais accordés quand il ne reste QUE du travail secondaire : la séquence
+ * entière, son dernier palier deux fois. Ensuite on attend un déclencheur
+ * extérieur (réseau, premier plan, nouvelle prise, session, demande manuelle),
+ * qui repart du premier palier.
+ */
+const MAX_SECONDARY_RETRIES = RETRY_DELAYS_MS.length + 1;
 const DEBOUNCE_MS = 400;
 
 let sessionUserId: string | null = null;
@@ -50,6 +73,8 @@ let unsubscribers: (() => void)[] = [];
 let runPromise: Promise<EngineResult> | null = null;
 let rerunReason: SyncReason | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Motif de la demande qui attend son minuteur de regroupement. */
+let debounceReason: SyncReason = 'start';
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryIndex = 0;
 
@@ -79,6 +104,11 @@ function clearRetry(): void {
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
 }
 
+/** Reste-t-il du travail hors file des prises après ce passage ? */
+function hasSecondaryWork(result: EngineResult): boolean {
+  return result.weatherLeft + result.deletionsLeft > 0 || result.tripsPending || result.luresPending;
+}
+
 function scheduleRetry(): void {
   clearRetry();
   const delay = RETRY_DELAYS_MS[Math.min(retryIndex, RETRY_DELAYS_MS.length - 1)];
@@ -90,7 +120,9 @@ function scheduleRetry(): void {
 }
 
 function emptyResult(status: EngineStatus): EngineResult {
-  return { status, synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, error: null };
+  return {
+    status, synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, weatherLeft: 0, deletionsLeft: 0, tripsPending: false, luresPending: false, error: null,
+  };
 }
 
 async function runOnce(reason: SyncReason): Promise<EngineResult> {
@@ -111,23 +143,54 @@ async function runOnce(reason: SyncReason): Promise<EngineResult> {
     return { ...emptyResult('no-session'), remaining: summary.total, blocked: summary.blocked };
   }
 
-  // Voyages et leurres créés hors-ligne : inutile à chaque prise ajoutée, utile à
-  // chaque « reprise ». Le magasin des leurres (useLureBox) est prévenu par
-  // lureStorage quand des leurres en attente viennent d'être envoyés.
-  if (reason !== 'queue' && reason !== 'retry') {
-    await syncLocalTripsToSupabase();
-    await syncPendingLures(userId).catch(() => false);
+  // Les PRISES d'abord : c'est la priorité d'un passage. (Une prise n'a pas
+  // besoin que son voyage soit déjà sur le serveur : catches.trip_id n'a pas de
+  // clé étrangère.)
+  const result = await trySyncOfflineCatches(userId, { includeBlocked: reason === 'manual' });
+
+  // Le reste est SECONDAIRE : une erreur ici ne doit jamais faire perdre le
+  // résultat des prises ci-dessus.
+
+  // Voyages modifiés sur l'appareil, à CHAQUE passage (retour immédiat s'il n'y
+  // a rien à pousser). Avant, les passages « prise ajoutée » et « réessai » les
+  // sautaient, et un envoi en échec ne programmait rien : un voyage démarré ou
+  // terminé hors-ligne attendait un événement extérieur.
+  let tripsPending = true;
+  try {
+    tripsPending = !(await syncLocalTripsToSupabase());
+  } catch (e) {
+    console.warn('[SyncEngine] Envoi des voyages en erreur', e);
   }
 
-  const result = await trySyncOfflineCatches(userId, { includeBlocked: reason === 'manual' });
+  // Leurres créés sans réseau (gardés sur l'appareil) : même régime que les
+  // voyages — à chaque passage, retour immédiat s'il n'y en a aucun, et réessai
+  // tant qu'il en reste. Le magasin des leurres (useLureBox) est prévenu par
+  // lureStorage quand des leurres viennent d'être envoyés.
+  let luresPending = true;
+  try {
+    luresPending = !(await syncPendingLures(userId));
+  } catch (e) {
+    console.warn('[SyncEngine] Envoi des leurres en erreur', e);
+  }
 
   // Récupérer ce qui a changé côté serveur (autre appareil, édition web…).
   // Les prises envoyées à l'instant sont DÉJÀ dans le cache local : inutile de
   // tout retélécharger après chaque prise. Le magasin limite la fréquence, sauf
   // demande explicite de l'utilisateur.
-  await refreshCatches({ force: reason === 'manual' });
+  // Un RÉESSAI qui n'a rien envoyé ne relit pas la liste : ces passages servent
+  // au travail en retard (jusqu'à six de suite pour une météo ou un voyage), sur
+  // une connexion qui, justement, ne passe pas bien. La liste sera relue au
+  // prochain passage utile ou à l'ouverture d'un écran.
+  const fruitlessRetry = reason === 'retry' && result.synced === 0 && result.mediaUploaded === 0;
+  if (!fruitlessRetry) {
+    try {
+      await refreshCatches({ force: reason === 'manual' });
+    } catch (e) {
+      console.warn('[SyncEngine] Rafraîchissement des prises en erreur', e);
+    }
+  }
 
-  return result;
+  return { ...result, tripsPending, luresPending };
 }
 
 function run(reason: SyncReason): Promise<EngineResult> {
@@ -167,6 +230,10 @@ function run(reason: SyncReason): Promise<EngineResult> {
       } else if (started && result.remaining - result.blocked > 0) {
         // Il reste des éléments envoyables : nouvel essai automatique.
         scheduleRetry();
+      } else if (started && hasSecondaryWork(result) && retryIndex < MAX_SECONDARY_RETRIES) {
+        // Plus rien d'envoyable dans la file, mais du travail secondaire reste dû.
+        // Avant, rien ne le relançait : il attendait un événement extérieur.
+        scheduleRetry();
       }
       return result;
     });
@@ -179,6 +246,19 @@ export function requestSync(reason: SyncReason): void {
   if (!started) return;
   if (reason !== 'retry') retryIndex = 0;
   if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = null;
+  // App en arrière-plan : lancer le passage tout de suite. Sur Android, les
+  // minuteurs JavaScript ne se déclenchent pas tant que l'activité est en pause
+  // (JavaTimerManager de React Native) : un retour du réseau reçu téléphone
+  // verrouillé armait le minuteur ci-dessous, et rien ne partait avant le
+  // retour au premier plan. Ce qui reste vrai : un processus qu'Android a gelé
+  // ou tué ne peut pas synchroniser (ni les réessais, qui dépendent d'un
+  // minuteur) ; c'est le prochain retour au premier plan qui s'en charge.
+  if (AppState.currentState !== 'active') {
+    run(reason).catch(() => undefined);
+    return;
+  }
+  debounceReason = reason;
   debounceTimer = setTimeout(() => {
     debounceTimer = null;
     run(reason).catch(() => undefined);
@@ -229,12 +309,21 @@ export function startSyncEngine(): () => void {
 
   const appStateSub = AppState.addEventListener('change', (status: AppStateStatus) => {
     if (status === 'active') requestSync('foreground');
+    else if (debounceTimer) {
+      // L'app quitte le premier plan alors qu'une demande attend son minuteur de
+      // regroupement (prise enregistrée juste avant de verrouiller le téléphone) :
+      // ce minuteur ne se déclencherait qu'au retour. La lancer maintenant.
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+      run(debounceReason).catch(() => undefined);
+    }
   });
   unsubscribers.push(() => appStateSub.remove());
 
   unsubscribers.push(
     subscribeQueue((event) => {
-      if (event === 'enqueue') requestSync('queue');
+      // 'sync' : une suppression à répercuter sur le serveur (rien dans la file)
+      if (event === 'enqueue' || event === 'sync') requestSync('queue');
     }),
   );
 

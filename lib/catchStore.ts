@@ -5,6 +5,7 @@ import {
   saveCatchesCache,
   type CachedCatch,
 } from '@/lib/catchCache';
+import { readDeletedPending } from '@/lib/deletedPending';
 import { mayReachNetwork } from '@/lib/net';
 import { getQueue, queueItemToCatch, subscribeQueue } from '@/lib/offlineQueue';
 import { getSessionUserId, supabase } from '@/lib/supabase';
@@ -71,6 +72,12 @@ const MAX_PAGES = 20;
  */
 const recentlySynced = new Map<string, { row: CachedCatch; at: number }>();
 const RECENT_TTL_MS = 3 * 60 * 1000;
+
+/**
+ * Prises retirées localement (supprimées), avec le moment du retrait : une
+ * réponse serveur partie AVANT ne doit pas les faire réapparaître.
+ */
+const recentlyRemoved = new Map<string, number>();
 
 // ─── Fusion et instantané ────────────────────────────────────────────────────
 
@@ -161,6 +168,7 @@ export function setCatchStoreUser(nextUserId: string | null): Promise<void> {
   lastRefreshAttemptAt = 0;
   refreshPromise = null;
   recentlySynced.clear();
+  recentlyRemoved.clear();
   emit();
 
   if (!nextUserId) {
@@ -222,13 +230,28 @@ async function doRefresh(forUser: string): Promise<boolean> {
   // Le délai anti-rafale ne compte qu'à partir d'une vraie requête : une
   // tentative abandonnée faute de réseau ou de session ne doit pas retarder la
   // suivante (ex. session restaurée 2 s après l'ouverture de l'écran).
-  lastRefreshAttemptAt = Date.now();
-  const rows = await fetchAllFromServer(forUser);
+  const requestedAt = Date.now();
+  lastRefreshAttemptAt = requestedAt;
+  const fetched = await fetchAllFromServer(forUser);
   if (userId !== forUser) return false;
-  if (!rows) {
+  if (!fetched) {
     if (source !== 'cache') { source = 'cache'; }
     return false;
   }
+
+  // Le serveur peut encore renvoyer des prises que l'utilisateur a supprimées :
+  //  • prise « en attente » supprimée, dont la suppression n'a pas encore été
+  //    rejouée là-bas (liste lue APRÈS la réponse : c'est l'état le plus récent) ;
+  //  • prise supprimée pendant que cette requête était en vol.
+  // Les afficher les ferait réapparaître comme des prises ordinaires.
+  const deleted = await readDeletedPending();
+  if (userId !== forUser) return false;
+  const hidden = new Set(deleted.filter((d) => d.userId === forUser).map((d) => d.id));
+  recentlyRemoved.forEach((at, id) => {
+    if (at >= requestedAt) hidden.add(id);
+    else recentlyRemoved.delete(id); // retirée avant cette requête : le serveur fait foi
+  });
+  const rows = hidden.size > 0 ? fetched.filter((r) => !hidden.has(r.id)) : fetched;
 
   // Réinjecter les prises synchronisées pendant que la requête était en vol.
   const now = Date.now();
@@ -236,7 +259,7 @@ async function doRefresh(forUser: string): Promise<boolean> {
   const extra: CachedCatch[] = [];
   recentlySynced.forEach((entry, id) => {
     if (now - entry.at > RECENT_TTL_MS) recentlySynced.delete(id);
-    else if (!ids.has(id)) extra.push(entry.row);
+    else if (!ids.has(id) && !hidden.has(id)) extra.push(entry.row);
   });
 
   server = sortByDateDesc(extra.length > 0 ? [...extra, ...rows] : rows);
@@ -306,6 +329,7 @@ export function applyServerCatch(row: CachedCatch, forUser: string | null = user
 export function removeLocalCatch(id: string): void {
   if (!userId) return;
   recentlySynced.delete(id);
+  recentlyRemoved.set(id, Date.now());
   if (!server.some((c) => c.id === id)) return;
   server = server.filter((c) => c.id !== id);
   persist();
@@ -325,5 +349,6 @@ export function resetCatchStoreForTests(): void {
   refreshPromise = null;
   hydratePromise = null;
   recentlySynced.clear();
+  recentlyRemoved.clear();
   snapshot = buildSnapshot();
 }
