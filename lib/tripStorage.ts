@@ -190,7 +190,21 @@ export async function loadTripHistory(): Promise<Trip[]> {
 
 // ─── Écritures (locales, puis poussées en arrière-plan) ──────────────────────
 
+/**
+ * Compte les changements locaux des voyages. La réconciliation le relève avant
+ * d'interroger le serveur : s'il a bougé quand les réponses arrivent, elles
+ * datent d'AVANT un changement local et ne doivent pas l'écraser. L'indicateur
+ * « à pousser » ne suffit pas : il est déjà revenu à '0' si le changement a été
+ * envoyé pendant que ces réponses tardaient (signal faible).
+ *
+ * Compté au DÉBUT d'un changement (il est en route) et de nouveau une fois
+ * écrit : un changement commencé juste avant le relevé, sur un stockage lent,
+ * n'est pas encore marqué « à pousser » et passerait sinon inaperçu.
+ */
+let localChanges = 0;
+
 export async function saveActiveTrip(trip: Trip): Promise<void> {
+  localChanges++;
   const userId = await currentOwner();
   // Un seul voyage actif à la fois : en démarrer un AUTRE termine le précédent,
   // qui rejoint l'historique. (« Relancer ce voyage » est proposé même pendant
@@ -205,10 +219,12 @@ export async function saveActiveTrip(trip: Trip): Promise<void> {
   }
   await AsyncStorage.setItem(scopedKey(ACTIVE_TRIP_KEY, userId), JSON.stringify(trip));
   await markDirty(userId);
+  localChanges++;
   pushInBackground();
 }
 
 export async function endActiveTrip(): Promise<void> {
+  localChanges++;
   const userId = await currentOwner();
   const trip = await readActive(userId);
   if (!trip) return;
@@ -219,10 +235,12 @@ export async function endActiveTrip(): Promise<void> {
   await AsyncStorage.setItem(scopedKey(TRIP_HISTORY_KEY, userId), JSON.stringify(sortHistory(history)));
   await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, userId));
   await markDirty(userId);
+  localChanges++;
   pushInBackground();
 }
 
 export async function deleteTripFromHistory(tripId: string): Promise<void> {
+  localChanges++;
   const userId = await currentOwner();
   const history = await readHistory(userId);
   await AsyncStorage.setItem(
@@ -236,6 +254,7 @@ export async function deleteTripFromHistory(tripId: string): Promise<void> {
   if (!deletes.includes(tripId)) deletes.push(tripId);
   await AsyncStorage.setItem(scopedKey(TRIP_DELETES_KEY, userId), JSON.stringify(deletes));
   await markDirty(userId);
+  localChanges++;
   pushInBackground();
 }
 
@@ -264,6 +283,7 @@ const RLS_REFUSAL_CODE = '42501';
 
 /** Retire de l'appareil (voyage actif ou historique) un voyage qui n'est pas à ce compte. */
 async function forgetTrip(tripId: string, userId: string | null): Promise<void> {
+  localChanges++;
   // Relecture juste avant d'écrire : un changement local récent est conservé
   if ((await readActive(userId))?.id === tripId) {
     await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, userId));
@@ -458,6 +478,7 @@ export function syncLocalTripsToSupabase(): Promise<boolean> {
  */
 export async function refreshTripsFromServer(): Promise<{ active: Trip | null; history: Trip[] } | null> {
   try {
+    const changesBefore = localChanges;
     if (!(await mayReachNetwork())) return null;
 
     // Pousser AVANT de lire : sinon l'état serveur périmé écraserait un voyage
@@ -546,11 +567,16 @@ export async function refreshTripsFromServer(): Promise<{ active: Trip | null; h
     if ((await currentOwner()) !== forUser) return null;
 
     // Un changement local est survenu pendant la lecture → il prime ; la
-    // prochaine réconciliation le prendra en compte.
-    if ((await AsyncStorage.getItem(scopedKey(TRIPS_DIRTY_KEY, forUser))) !== '0') {
+    // prochaine réconciliation le prendra en compte. Le compteur est comparé en
+    // dernier, juste avant d'écrire : il voit aussi le changement déjà envoyé.
+    if (
+      (await AsyncStorage.getItem(scopedKey(TRIPS_DIRTY_KEY, forUser))) !== '0' ||
+      localChanges !== changesBefore
+    ) {
       return { active: await readActive(forUser), history: await readHistory(forUser) };
     }
 
+    if (forgotten.length > 0) localChanges++;
     const history = sortHistory([...ended, ...forgotten]);
     // Un voyage oublié trop ancien pour l'historique y reste le temps d'être
     // envoyé (l'envoi pousse l'historique local) : sinon il resterait « en

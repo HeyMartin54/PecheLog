@@ -660,3 +660,189 @@ describe('voyages : ils se suivent (un seul peut rester « en cours »)', () => 
     server.onRequest = null;
   });
 });
+
+describe('voyages : une lecture du serveur partie AVANT un changement local ne l\'écrase pas', () => {
+  const serverRow = (id: string, startedAt: string, endedAt: string | null = null) => ({
+    id, user_id: USER, started_at: startedAt, ended_at: endedAt,
+    lakes: [], companions: [], lures_selected: [], notes: null,
+  });
+  const dirtyFlag = () => AsyncStorage.getItem('@pechelog_trips_dirty');
+
+  /**
+   * Signal faible : le serveur exécute les lectures de la réconciliation, mais
+   * leurs réponses tardent. `executed` : les `count` premières sont exécutées ;
+   * `release` : leurs réponses arrivent enfin.
+   */
+  function holdTripReads(count = 2) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let reached!: () => void;
+    const executed = new Promise<void>((resolve) => { reached = resolve; });
+    let seen = 0;
+    server.onResponse = (table, op) => {
+      if (table !== 'trips' || op !== 'select') return undefined;
+      if (++seen === count) reached();
+      return gate;
+    };
+    return { executed, release };
+  }
+
+  it('RÉGRESSION : voyage terminé pendant la lecture, la fin déjà envoyée : il ne redevient pas « en cours »', async () => {
+    await saveActiveTrip(trip('t1'));
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    const reads = holdTripReads();
+    const refreshing = refreshTripsFromServer();
+    await reads.executed; // le serveur a répondu « t1 en cours », la réponse est en route
+
+    await endActiveTrip();
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(trips()[0].ended_at).not.toBeNull();
+    // L'indicateur « à pousser » ne garde aucune trace du changement
+    expect(await dirtyFlag()).toBe('0');
+
+    reads.release();
+    const state = await refreshing;
+
+    expect(state?.active).toBeNull();
+    expect(state?.history.map((t) => t.id)).toEqual(['t1']);
+    expect(await loadActiveTrip()).toBeNull();
+    expect((await loadTripHistory()).map((t) => [t.id, t.endedAt != null])).toEqual([['t1', true]]);
+  });
+
+  it('RÉGRESSION : voyage démarré pendant la lecture, déjà envoyé : il ne disparaît pas de l\'appareil', async () => {
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+
+    const reads = holdTripReads();
+    const refreshing = refreshTripsFromServer();
+    await reads.executed; // le serveur a répondu « aucun voyage »
+
+    await saveActiveTrip(trip('t1'));
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(await dirtyFlag()).toBe('0');
+
+    reads.release();
+    const state = await refreshing;
+
+    // Sans voyage actif, les prises suivantes n'auraient été rattachées à rien
+    expect(state?.active?.id).toBe('t1');
+    expect((await loadActiveTrip())?.id).toBe('t1');
+  });
+
+  it('RÉGRESSION : voyage supprimé pendant la lecture, suppression déjà envoyée : il ne revient pas', async () => {
+    trips().push(serverRow('t1', '2026-06-01T08:00:00.000Z', '2026-06-01T18:00:00.000Z'));
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    expect((await refreshTripsFromServer())?.history.map((t) => t.id)).toEqual(['t1']);
+
+    const reads = holdTripReads();
+    const refreshing = refreshTripsFromServer();
+    await reads.executed;
+
+    await deleteTripFromHistory('t1');
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(trips()).toEqual([]);
+
+    reads.release();
+    const state = await refreshing;
+
+    expect(state?.history).toEqual([]);
+    expect(await loadTripHistory()).toEqual([]);
+  });
+
+  it('RÉGRESSION : stockage lent — un changement commencé AVANT la réconciliation et fini pendant est protégé aussi', async () => {
+    await saveActiveTrip(trip('t1'));
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    // L'écriture locale de la fin du voyage (historique) tarde
+    let finishWrite!: () => void;
+    const slow = new Promise<void>((resolve) => { finishWrite = resolve; });
+    const storage = AsyncStorage.setItem as jest.MockedFunction<typeof AsyncStorage.setItem>;
+    const write = storage.getMockImplementation()!;
+    let slowKey = '';
+    storage.mockImplementationOnce(async (key, value) => {
+      slowKey = key;
+      await slow;
+      return write(key, value);
+    });
+
+    const ending = endActiveTrip();
+    const reads = holdTripReads();
+    const refreshing = refreshTripsFromServer();
+    await reads.executed; // rien à pousser encore : le serveur a répondu « t1 en cours »
+    expect(slowKey).toBe('@pechelog_trip_history');
+
+    finishWrite();
+    await ending;
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(trips()[0].ended_at).not.toBeNull();
+    expect(await dirtyFlag()).toBe('0');
+
+    reads.release();
+    const state = await refreshing;
+
+    expect(state?.active).toBeNull();
+    expect(await loadActiveTrip()).toBeNull();
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['t1']);
+  });
+
+  it('RÉGRESSION : deux réconciliations en même temps — la fin d\'un voyage oublié, déjà envoyée par l\'une, n\'est pas refaite par l\'autre', async () => {
+    trips().push(serverRow('trip_A', '2026-05-01T08:00:00.000Z'), serverRow('trip_B', '2026-06-01T08:00:00.000Z'));
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+
+    // La première lit « A et B en cours » ; ses réponses tardent
+    const reads = holdTripReads();
+    const slowRefresh = refreshTripsFromServer();
+    await reads.executed;
+    server.onResponse = null;
+
+    // La seconde range A (terminé au démarrage de B) et l'envoie
+    const quick = await refreshTripsFromServer();
+    expect(quick?.active?.id).toBe('trip_B');
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(trips().find((t) => t.id === 'trip_A')?.ended_at).toBe('2026-06-01T08:00:00.000Z');
+    expect(server.count('trips', 'upsert')).toBe(1);
+
+    reads.release();
+    const state = await slowRefresh;
+    await syncLocalTripsToSupabase();
+
+    expect(state?.active?.id).toBe('trip_B');
+    expect(state?.history).toEqual([expect.objectContaining({ id: 'trip_A', endedAt: '2026-06-01T08:00:00.000Z' })]);
+    expect(server.count('trips', 'upsert')).toBe(1);
+  });
+
+  it('sans changement local pendant la lecture, une réponse tardive est appliquée normalement', async () => {
+    await saveActiveTrip(trip('t1'));
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    const reads = holdTripReads();
+    const refreshing = refreshTripsFromServer();
+    await reads.executed;
+    // Lire l'état local n'est pas un changement
+    await loadActiveTrip();
+    await loadTripHistory();
+    // Pendant ce temps, un autre appareil termine le voyage : la PROCHAINE lecture le verra
+    trips()[0].ended_at = '2026-06-01T18:00:00.000Z';
+
+    reads.release();
+    expect((await refreshing)?.active?.id).toBe('t1');
+    const next = await refreshTripsFromServer();
+    expect(next?.active).toBeNull();
+    expect(next?.history.map((t) => t.id)).toEqual(['t1']);
+    expect(await loadActiveTrip()).toBeNull();
+  });
+
+  it('un changement fait AVANT la réconciliation (et poussé par elle) n\'empêche pas de récupérer l\'état du serveur', async () => {
+    trips().push(serverRow('ailleurs', '2026-05-01T08:00:00.000Z', '2026-05-01T18:00:00.000Z'));
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    goOffline();
+    await saveActiveTrip(trip('t1'));
+    goOnline();
+
+    const state = await refreshTripsFromServer();
+
+    expect(state?.active?.id).toBe('t1');
+    expect(state?.history.map((t) => t.id)).toEqual(['ailleurs']);
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['ailleurs']);
+  });
+});

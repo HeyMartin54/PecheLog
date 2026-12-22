@@ -9,7 +9,9 @@
 //    est refusée (PGRST204, HTTP 400), comme le fait PostgREST ;
 //  • lignes propres à chaque compte (facultatif, `ownerColumn`) : la politique
 //    RLS « USING (auth.uid() = user_id) WITH CHECK (idem) » de DATABASE.md ;
-//  • latence optionnelle, pour tester ce qui arrive PENDANT une requête.
+//  • latence optionnelle, pour tester ce qui arrive PENDANT une requête ;
+//  • réponse retenue (facultatif, `onResponse`) : la requête est exécutée, sa
+//    réponse arrive plus tard (signal faible : elle peut être dépassée).
 
 type Row = Record<string, unknown>;
 type PgError = { message: string; code: string; details?: string | null; hint?: string };
@@ -46,6 +48,12 @@ export const server = {
   log: [] as { table: string; op: Op; payload?: unknown }[],
   /** Appelé au début de chaque requête (pour agir « pendant » un envoi) */
   onRequest: null as null | ((table: string, op: Op) => void | Promise<void>),
+  /**
+   * Appelé quand la réponse est PRÊTE, avant qu'elle soit remise (si renseigné
+   * au moment où la requête part) : le serveur a déjà exécuté la requête ;
+   * retourner une promesse retient la réponse, qui garde l'état de ce moment-là.
+   */
+  onResponse: null as null | ((table: string, op: Op) => void | Promise<void>),
 
   reset() {
     this.tables = {};
@@ -57,6 +65,7 @@ export const server = {
     this.ownerColumn = {};
     this.log = [];
     this.onRequest = null;
+    this.onResponse = null;
   },
   rows(table: string): Row[] {
     return (this.tables[table] ??= []);
@@ -231,7 +240,14 @@ class Builder implements PromiseLike<Result> {
     onfulfilled?: ((value: Result) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): PromiseLike<TResult1 | TResult2> {
-    return this.execute().then(onfulfilled, onrejected);
+    // Sans `onResponse`, la réponse est remise exactement comme avant
+    const result = server.onResponse
+      ? this.execute().then(async (r) => {
+          await server.onResponse?.(this.table, this.op);
+          return r;
+        })
+      : this.execute();
+    return result.then(onfulfilled, onrejected);
   }
 }
 

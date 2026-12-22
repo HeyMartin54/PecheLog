@@ -76,3 +76,25 @@ describe('faux serveur : filtre « plus grand que »', () => {
     expect((data as { id: string }[]).map((r) => r.id)).toEqual(['apres']);
   });
 });
+
+describe('faux serveur : réponse retenue (réglage facultatif)', () => {
+  it('la requête est exécutée tout de suite ; sa réponse, retenue, garde l\'état de ce moment-là', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    server.onResponse = (table, op) => (table === 'trips' && op === 'select' ? gate : undefined);
+
+    let answered = false;
+    const reading = supabase.from('trips').select().then((result) => {
+      answered = true;
+      return result;
+    });
+    // Une écriture (non retenue) passe pendant ce temps
+    expect((await supabase.from('trips').upsert([row('nouveau', ME)])).error).toBeNull();
+    expect(answered).toBe(false);
+
+    release();
+    // La lecture rapporte ce que le serveur avait AVANT l'écriture
+    expect((await reading).data).toEqual([row('a_moi', ME), row('a_l_autre', OTHER)]);
+    expect(server.rows('trips')).toHaveLength(3);
+  });
+});
