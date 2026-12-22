@@ -26,6 +26,7 @@ import LurePicker from '@/components/LurePicker';
 import ShareCatchCard from '@/components/ShareCatchCard';
 import { buildCatchShareMessage, shareCatchText } from '@/lib/shareCatch';
 import { withTimeout } from '@/lib/net';
+import { pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 import { supabase } from '@/lib/supabase';
 import { uploadMediaFile } from '@/lib/uploadMedia';
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
@@ -163,11 +164,14 @@ export default function CatchDetailScreen() {
   const [showLurePicker, setShowLurePicker] = useState(false);
   const [showLureForm, setShowLureForm] = useState(false);
   const [userLures, setUserLures] = useState<UserLure[]>([]);
+  // Position du moment, pour ce qui s'exécute APRÈS une attente (le résultat
+  // d'un dialogue Android arrive bien après le rendu qui l'a ouvert)
+  const coordsRef = useRef<{ latitude: number | null; longitude: number | null }>({ latitude: null, longitude: null });
+  coordsRef.current = { latitude, longitude };
 
   // Date/heure éditable + météo associée
   const [editDateTime, setEditDateTime] = useState<Date>(() => new Date());
   const [showDateTimePicker, setShowDateTimePicker] = useState(false);
-  const [datePickerMode, setDatePickerMode] = useState<'date' | 'time'>('date');
   const [editTempC, setEditTempC] = useState<number | null>(null);
   const [editWindKmh, setEditWindKmh] = useState<number | null>(null);
   const [editWindDeg, setEditWindDeg] = useState<number | null>(null);
@@ -398,38 +402,31 @@ export default function CatchDetailScreen() {
     setEditDateTime(dt);
     setWebDate(dtFmtDate(dt));
     setWebTime(dtFmtTime(dt));
-    if (latitude == null || longitude == null) return;
-    await refreshEditWeather(latitude, longitude, dt);
+    const { latitude: lat, longitude: lon } = coordsRef.current;
+    if (lat == null || lon == null) return;
+    await refreshEditWeather(lat, lon, dt);
   };
 
-  const handlePickerChange = (event: { type?: string } | undefined, selected?: Date) => {
-    if (Platform.OS === 'android') {
-      setShowDateTimePicker(false);
-      // Sur Android, une fermeture sans choix (Annuler, retour) appelle quand
-      // même onChange AVEC la valeur de départ : tester `selected` ne suffit pas.
-      if (event?.type === 'dismissed' || !selected) {
-        if (datePickerMode === 'time') {
-          // La date vient d'être choisie à l'étape précédente : on la garde
-          handleDateTimeCommit(editDateTime);
-          setDatePickerMode('date');
-        }
-        return;
-      }
-      if (datePickerMode === 'date') {
-        const merged = new Date(selected);
-        merged.setHours(editDateTime.getHours(), editDateTime.getMinutes(), 0, 0);
-        setEditDateTime(merged);
-        setDatePickerMode('time');
-        setShowDateTimePicker(true);
-      } else {
-        const merged = new Date(editDateTime);
-        merged.setHours(selected.getHours(), selected.getMinutes(), 0, 0);
-        handleDateTimeCommit(merged);
-        setDatePickerMode('date');
-      }
-    } else {
-      if (selected) handleDateTimeCommit(selected);
-    }
+  // iOS seulement (sélecteur intégré à l'écran)
+  const handlePickerChange = (_event: unknown, selected?: Date) => {
+    if (selected) handleDateTimeCommit(selected);
+  };
+
+  /**
+   * Android : date puis heure dans des dialogues ouverts par un APPEL (voir
+   * lib/androidDateTimePicker.ts). Le composant <DateTimePicker> rouvrait le
+   * dialogue à chaque nouveau rendu de l'écran, ce qui effaçait le choix en
+   * cours, et son résultat arrivait à la fonction d'un rendu périmé.
+   * Annuler au calendrier : rien ne change. Annuler à l'horloge : le jour
+   * choisi est gardé, avec l'heure inchangée.
+   * Aucun état « occupé » ne dépend de cet appel : si un dialogue est déjà
+   * ouvert, Android ne répond jamais au second.
+   */
+  const openAndroidDateTime = async () => {
+    const picked = await pickAndroidDateTime(editDateTime, { maximumDate: new Date() });
+    // Rien de choisi, ou édition terminée pendant que le dialogue était ouvert
+    if (!picked || !editingRef.current) return;
+    handleDateTimeCommit(picked);
   };
 
   const pickMediaFile = async (useCamera: boolean) => {
@@ -873,7 +870,10 @@ export default function CatchDetailScreen() {
                   <>
                     <TouchableOpacity
                       style={styles.dateTimeButton}
-                      onPress={() => { setDatePickerMode('date'); setShowDateTimePicker(true); }}
+                      onPress={() => {
+                        if (Platform.OS === 'android') openAndroidDateTime();
+                        else setShowDateTimePicker(true);
+                      }}
                       activeOpacity={0.8}
                     >
                       <Text style={styles.dateTimeBtnIcon}>📅</Text>
@@ -890,8 +890,8 @@ export default function CatchDetailScreen() {
                     {showDateTimePicker && (
                       <DateTimePicker
                         value={editDateTime}
-                        mode={Platform.OS === 'ios' ? 'datetime' : datePickerMode}
-                        display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                        mode="datetime"
+                        display="spinner"
                         maximumDate={new Date()}
                         onChange={handlePickerChange}
                         locale={locale}

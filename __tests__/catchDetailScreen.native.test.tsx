@@ -128,7 +128,7 @@ jest.mock('@/components/LureFormModal', () => ({ __esModule: true, default: () =
 
 import CatchDetailScreen from '@/app/catch-detail';
 import { saveCatchesCache, type CachedCatch } from '@/lib/catchCache';
-import { resetCatchStoreForTests } from '@/lib/catchStore';
+import { applyServerCatch, resetCatchStoreForTests } from '@/lib/catchStore';
 import { enqueueCatch, getQueue, updateQueueItem } from '@/lib/offlineQueue';
 import { resetSyncForTests, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
@@ -208,6 +208,48 @@ const imageUris = (r: ReactTestRenderer): string[] =>
 const uploadOk = async (_uri: string, userId: string, catchId: string, _type: string, mediaId: string) => ({
   storagePath: `${userId}/${catchId}/${mediaId}.jpg`,
 });
+
+/**
+ * Faux services météo. Open-Meteo (météo d'une heure passée) répond avec une
+ * température égale à l'HEURE UTC de chaque relevé : la météo affichée dit donc
+ * de quel moment elle est. OpenWeatherMap (météo de maintenant) répond 30 °C.
+ */
+const weatherServices = { down: false, requests: [] as string[] };
+function mockWeatherServices() {
+  weatherServices.down = false;
+  weatherServices.requests = [];
+  global.fetch = jest.fn(async (input: string) => {
+    const url = String(input);
+    weatherServices.requests.push(url);
+    if (weatherServices.down) throw new Error('Network request failed');
+    if (url.includes('openweathermap')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ main: { temp: 30 }, wind: { speed: 2, deg: 10 }, weather: [{ main: 'Clear' }], clouds: { all: 0 } }),
+      };
+    }
+    const start = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 20 * 24 * 3_600_000;
+    const stamps: number[] = [];
+    for (let i = 0; i < 22 * 24; i++) stamps.push(start + i * 3_600_000);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        hourly: {
+          time: stamps.map((ts) => new Date(ts).toISOString().slice(0, 13) + ':00'),
+          temperature_2m: stamps.map((ts) => new Date(ts).getUTCHours()),
+          windspeed_10m: stamps.map(() => 22),
+          winddirection_10m: stamps.map(() => 200),
+          weathercode: stamps.map(() => 61),
+        },
+      }),
+    };
+  }) as unknown as typeof fetch;
+}
+
+/** Température que le faux Open-Meteo donne pour ce moment (heure UTC la plus proche). */
+const historicalTemp = (at: Date) => new Date(Math.round(at.getTime() / 3_600_000) * 3_600_000).getUTCHours();
 
 let renderer: ReactTestRenderer | null = null;
 let alertSpy: jest.SpyInstance;
@@ -365,5 +407,166 @@ describe('détail : photos pas encore envoyées', () => {
     await press(r, 'share.button');
 
     expect(mockShareCard.props?.photoUri).toBe(PHOTO);
+  });
+});
+
+// ─── Date et heure en mode édition ───────────────────────────────────────────
+
+describe('détail : date et heure en mode édition', () => {
+  // Une prise d'il y a 5 jours, à hh:10 (loin d'un changement d'heure du relevé météo)
+  const caughtAt = new Date(Date.now() - 5 * 24 * 3_600_000);
+  caughtAt.setMinutes(10, 0, 0);
+  const dayAt = (daysBefore: number) => {
+    const d = new Date(caughtAt);
+    d.setDate(d.getDate() - daysBefore);
+    d.setHours(0, 0, 0, 0);
+    return d;
+  };
+  const savedRow = () => server.rows('catches')[0] as Record<string, unknown>;
+
+  async function openEdit() {
+    await seedSyncedCatch({ caught_at: caughtAt.toISOString() });
+    const r = await renderDetail();
+    await press(r, 'detail.edit');
+    return r;
+  }
+  /** Répond au dernier dialogue Android ouvert (OK avec une valeur, ou Annuler). */
+  async function answer(type: 'set' | 'dismissed', value?: Date) {
+    const dialog = mockAndroidDialogs[mockAndroidDialogs.length - 1];
+    await act(async () => { dialog.onChange({ type }, value ?? dialog.value); });
+    await flush();
+  }
+
+  beforeEach(() => {
+    jest.requireActual('react-native').Platform.OS = 'android';
+    mockWeatherServices();
+  });
+
+  it('RÉGRESSION Android : les dialogues sont ouverts par un appel — un nouveau rendu de l\'écran ne les rouvre pas', async () => {
+    const r = await openEdit();
+
+    await press(r, '🕐');
+
+    // Plus de composant <DateTimePicker> sur Android : un seul dialogue, ouvert une fois
+    expect(mockDatePicker.renders).toBe(0);
+    expect(mockAndroidDialogs).toHaveLength(1);
+    expect(mockAndroidDialogs[0].mode).toBe('date');
+    expect(mockAndroidDialogs[0].value.getTime()).toBe(caughtAt.getTime());
+    expect(mockAndroidDialogs[0].maximumDate).toBeInstanceOf(Date);
+
+    // L'écran se redessine pendant que le calendrier est ouvert (mise à jour du magasin)
+    await act(async () => {
+      applyServerCatch({ ...(savedRow() as unknown as CachedCatch), id: '22222222-2222-4222-8222-222222222222' });
+    });
+    await flush();
+    expect(mockDatePicker.renders).toBe(0);
+    expect(mockAndroidDialogs).toHaveLength(1);
+
+    // Jour choisi → horloge, ouverte sur ce jour avec l'heure de la prise
+    await answer('set', dayAt(2));
+    expect(mockAndroidDialogs).toHaveLength(2);
+    expect(mockAndroidDialogs[1].mode).toBe('time');
+    const expectedDay = dayAt(2);
+    expectedDay.setHours(caughtAt.getHours(), 10, 0, 0);
+    expect(mockAndroidDialogs[1].value.getTime()).toBe(expectedDay.getTime());
+
+    // Heure choisie → la prise prend ce moment, et la météo est celle de ce moment
+    const chosenTime = dayAt(2);
+    chosenTime.setHours(6, 5, 0, 0);
+    await answer('set', chosenTime);
+    await flush(60);
+    await press(r, 'detail.save');
+    await flush();
+
+    expect(savedRow().caught_at).toBe(chosenTime.toISOString());
+    expect(savedRow().temperature_c).toBe(historicalTemp(chosenTime));
+    expect(savedRow().weather_conditions).toBe('Pluie');
+  });
+
+  it('Android : « Annuler » au calendrier ne change rien', async () => {
+    const r = await openEdit();
+    await press(r, '🕐');
+    await answer('dismissed');
+
+    expect(mockAndroidDialogs).toHaveLength(1); // l'horloge ne s'ouvre pas
+    expect(weatherServices.requests).toEqual([]);
+
+    await press(r, 'detail.save');
+    await flush();
+    expect(savedRow().caught_at).toBe(caughtAt.toISOString());
+    expect(savedRow().temperature_c).toBe(18);
+  });
+
+  it('Android : « Annuler » à l\'horloge garde le jour choisi, sans changer l\'heure ; la météo suit', async () => {
+    const r = await openEdit();
+    await press(r, '🕐');
+    await answer('set', dayAt(3));
+    await answer('dismissed');
+    await flush(60);
+
+    const expected = dayAt(3);
+    expected.setHours(caughtAt.getHours(), 10, 0, 0);
+    await press(r, 'detail.save');
+    await flush();
+    expect(savedRow().caught_at).toBe(expected.toISOString());
+    expect(savedRow().temperature_c).toBe(historicalTemp(expected));
+  });
+
+  it('Android : le résultat du dialogue est traité avec l\'état DU MOMENT (position changée entre-temps)', async () => {
+    const r = await openEdit();
+    await press(r, '🕐');
+
+    // Pendant que le calendrier est ouvert, le point de la prise change
+    await act(async () => { mockLocationPicker.props!.onCoordinateChange({ latitude: 48.9, longitude: -70.1 }); });
+    await flush(60);
+    weatherServices.requests = [];
+
+    await answer('set', dayAt(1));
+    const chosenTime = dayAt(1);
+    chosenTime.setHours(7, 40, 0, 0);
+    await answer('set', chosenTime);
+    await flush(60);
+
+    // La météo est demandée pour la position ACTUELLE, pas celle du rendu d'origine
+    expect(weatherServices.requests).toHaveLength(1);
+    expect(weatherServices.requests[0]).toContain('latitude=48.9&longitude=-70.1');
+
+    await press(r, 'detail.save');
+    await flush();
+    expect(savedRow()).toMatchObject({ latitude: 48.9, longitude: -70.1, caught_at: chosenTime.toISOString() });
+  });
+
+  it('Android : deux appuis sur la date ne bloquent rien (aucun état « occupé » ne dépend du second dialogue)', async () => {
+    const r = await openEdit();
+    const dateButton = button(r, '🕐');
+    await act(async () => { dateButton.props.onPress(); dateButton.props.onPress(); });
+    expect(mockAndroidDialogs).toHaveLength(2);
+
+    // Android ne répond jamais au second appel : seul le premier dialogue aboutit
+    await act(async () => { mockAndroidDialogs[0].onChange({ type: 'dismissed' }, mockAndroidDialogs[0].value); });
+    await flush();
+
+    await press(r, '🕐');
+    expect(mockAndroidDialogs).toHaveLength(3);
+    expect(mockAndroidDialogs[2].mode).toBe('date');
+  });
+
+  it('iOS : le sélecteur intégré à l\'écran est conservé', async () => {
+    jest.requireActual('react-native').Platform.OS = 'ios';
+    const r = await openEdit();
+    await press(r, '🕐');
+
+    expect(mockAndroidDialogs).toHaveLength(0);
+    expect(mockDatePicker.props?.mode).toBe('datetime');
+
+    const chosen = dayAt(2);
+    chosen.setHours(9, 20, 0, 0);
+    await act(async () => { mockDatePicker.props!.onChange({ type: 'set' }, chosen); });
+    await flush(60);
+    await press(r, 'detail.save');
+    await flush();
+
+    expect(savedRow().caught_at).toBe(chosen.toISOString());
+    expect(savedRow().temperature_c).toBe(historicalTemp(chosen));
   });
 });
