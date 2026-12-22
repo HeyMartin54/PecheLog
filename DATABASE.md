@@ -74,7 +74,7 @@ Colonnes ajoutées par les migrations (dossier `supabase/`) :
 
 | Colonne | Ajoutée par | Rôle |
 |---------|-------------|------|
-| `photo_url TEXT` | `add_lure_photo_migration.sql` | ma photo du leurre (URL publique du bucket `catch-media`) |
+| `photo_url TEXT` | `add_lure_photo_migration.sql` | ma photo du leurre (URL publique du bucket `lure-media`) |
 | `catalog_lure_id UUID` → `lure_catalog(id)` | `lure_catalog_migration.sql` | fiche du catalogue commun liée (NULL = leurre privé) |
 
 `UNIQUE (user_id, catalog_lure_id)` : une même fiche n'est qu'une fois dans une boîte.
@@ -97,7 +97,7 @@ Colonnes ajoutées par les migrations (dossier `supabase/`) :
 | `target_species TEXT[]` | espèces ciblées (12 max) |
 | `usage_notes` | conseil d'utilisation (600 caractères max) |
 | `specs_source` (`user`/`ai`), `specs_verified` | origine des caractéristiques ; `false` = « IA – à vérifier » (Phase 2) |
-| `photo_path` | chemin dans le bucket `catch-media` (`lures/<userId>/<fichier>`), **jamais une URL** |
+| `photo_path` | chemin dans le bucket public `lure-media` (`lures/<userId>/<fichier>`), **jamais une URL** |
 | `created_by`, `status` (`active`/`merged`/`hidden`), `merged_into`, dates | propriété et modération |
 
 Droits (RLS + privilèges par colonne) :
@@ -546,21 +546,29 @@ ALTER TABLE catches ADD COLUMN IF NOT EXISTS trip_id TEXT;
 
 ## Storage Buckets
 
-```sql
--- Créer le bucket pour les photos/vidéos (dans Supabase Dashboard > Storage)
--- Nom : catch-media
--- Public : true  (voir la note ci-dessous)
--- Taille max : 50MB
--- Types acceptés : image/jpeg, image/png, image/heic, video/mp4, video/quicktime
-```
+Deux buckets, parce que les deux contenus n'ont pas le même public :
 
-> **Bucket public requis.** L'app affiche les photos par **URL publique** (`getPublicUrl`) : photos de prises
-> (`catch-detail.tsx`), photos de leurres (`user_lures.photo_url`) et photo de référence des fiches du catalogue
-> (`lure_catalog.photo_path`, vue par les autres utilisateurs). Avec un bucket privé, aucune de ces photos ne
-> s'affiche. Conséquence à connaître : une photo est lisible par quiconque en possède l'adresse (adresse longue
-> et non devinable, mais pas un contrôle d'accès).
->
-> Dossiers utilisés : `<userId>/…` pour les médias de prises, `lures/<userId>/…` pour les photos de leurres.
+| Bucket | Visibilité | Contenu | Dossier | Créé par |
+|--------|-----------|---------|---------|----------|
+| `catch-media` | **privé** | photos / vidéos des prises | `<userId>/<catchId>/<fichier>` | Dashboard > Storage (Public : false, 50 Mo) |
+| `lure-media` | **public en lecture par adresse** | photos de leurres : ma photo (`user_lures.photo_url`) et la photo de référence d'une fiche (`lure_catalog.photo_path`, vue par tous) | `lures/<userId>/<fichier>` | `supabase/lure_media_bucket.sql` |
+
+Règles sur `storage.objects` (état du projet réel, relevé le 22 décembre 2026) :
+
+- `catch-media` — « Users can upload own media » (INSERT) et « Users can read own media » (SELECT),
+  limitées au dossier `<auth.uid()>/…`.
+- `lure-media` — `lure_media_insert_own` (INSERT) et `lure_media_select_own` (SELECT), limitées au dossier
+  `lures/<auth.uid()>/…` ; images seulement, 10 Mo au maximum. Aucune règle UPDATE / DELETE : un fichier envoyé
+  ne se remplace ni ne se supprime depuis l'app.
+
+> **Public « par adresse »** : une photo de leurre est lisible par quiconque en possède l'adresse (longue et non
+> devinable, mais ce n'est pas un contrôle d'accès). Personne ne peut lister les fichiers d'un autre.
+> C'est voulu pour les leurres (catalogue partagé) et c'est pourquoi les photos de prises n'y sont **pas**.
+
+> ⚠️ **Défaut connu — photos de prises.** `app/catch-detail.tsx` construit l'adresse d'une photo de prise avec
+> `getPublicUrl`, qui ne fonctionne que pour un bucket public. `catch-media` étant privé, une photo de prise
+> envoyée ne peut pas s'afficher (aucune n'est stockée à ce jour). Correctif à faire côté client : adresses
+> signées (`createSignedUrl`). **Ne pas** rendre `catch-media` public sans décision explicite du propriétaire.
 
 ---
 

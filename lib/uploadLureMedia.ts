@@ -1,10 +1,16 @@
 import { withTimeout } from '@/lib/net';
 import { supabase } from '@/lib/supabase';
 
-export const LURE_MEDIA_BUCKET = 'catch-media';
+/**
+ * Bucket PUBLIC des photos de leurres (créé par supabase/lure_media_bucket.sql).
+ * Séparé de `catch-media`, qui reste privé : une photo de leurre est partagée avec
+ * tous les utilisateurs (catalogue commun), une photo de prise ne l'est pas.
+ */
+export const LURE_MEDIA_BUCKET = 'lure-media';
 
 /**
- * Téléverse la photo d'un leurre dans `catch-media/lures/<userId>/`.
+ * Téléverse la photo d'un leurre dans `lure-media/lures/<userId>/` — le seul dossier
+ * où la base accepte un envoi de cet utilisateur (images, 10 Mo max).
  * Lance une erreur si le fichier est illisible, si l'envoi échoue ou s'il dépasse 30 s.
  *
  * Le nom du fichier (horodatage + suffixe aléatoire) ne contient que des

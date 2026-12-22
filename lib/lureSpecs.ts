@@ -60,7 +60,7 @@ export type CatalogLure = {
   specs_source: 'ai' | 'user';
   /** false = proposé par l'IA, pas encore confirmé par une personne. */
   specs_verified: boolean;
-  /** Chemin dans le bucket `catch-media` (jamais une URL externe). */
+  /** Chemin dans le bucket public `lure-media` (jamais une URL externe). */
   photo_path: string | null;
   created_by: string | null;
   status: 'active' | 'merged' | 'hidden';

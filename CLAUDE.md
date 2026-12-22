@@ -396,7 +396,9 @@ Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface, Jig, Leurre s
 - `lure_catalog` : lecture = utilisateurs connectés (fiche masquée : son créateur et l'admin seulement) ;
   **aucun insert direct** (création uniquement par `publish_lure`) ; update = créateur ou admin, colonnes
   métier seulement (jamais `created_by`, `status`, `merged_into`) ; aucun delete.
-- `photo_path` = chemin dans notre bucket (`lures/<userId>/…`), jamais une URL externe.
+- `photo_path` = chemin dans notre bucket **public `lure-media`** (`lures/<userId>/…`), jamais une URL externe.
+  Ce bucket (`supabase/lure_media_bucket.sql`) n'accepte un envoi que dans le dossier de l'utilisateur, images de
+  10 Mo au plus. Il est séparé de `catch-media` (photos de prises), qui reste **privé**.
 - `app_admins` : table sans policy (gérée dans le SQL Editor) + `is_admin()`. Volontairement **pas** une colonne
   de `profiles`, qu'un utilisateur peut modifier lui-même.
 - RPC SECURITY DEFINER : `publish_lure(payload)`, `add_lure_to_box(lure_id)`, `merge_lures(from, into)` (admin).
@@ -418,8 +420,9 @@ Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface, Jig, Leurre s
 - Si le script SQL n'a pas été exécuté, l'app reste utilisable : la boîte se charge avec l'ancienne requête et un
   nouveau leurre est enregistré comme leurre privé (`catalogAvailable === false`).
 
-> ⚠️ **Prérequis** : exécuter `supabase/lure_catalog_migration.sql` dans Supabase > SQL Editor, puis s'ajouter à
-> `app_admins` (commande en fin de script). Le bucket `catch-media` doit être public (photos affichées par URL publique).
+> **Prérequis côté Supabase** : `supabase/lure_catalog_migration.sql` (catalogue), `supabase/lure_media_bucket.sql`
+> (bucket public des photos de leurres) et le compte du propriétaire dans `app_admins`. Leur état sur le projet
+> réel est tenu à jour dans « 🛠 Appliquer un changement sur Supabase ».
 
 ### Phases suivantes ❌ (pas commencées — chacune démarre après essai de la précédente sur appareil)
 - **Phase 2 — Saisie assistée par photo** : Edge Function `lure-vision` (la clé d'API reste côté serveur),
@@ -579,12 +582,36 @@ les scripts — en respectant ces règles, quel que soit l'outil :
 
 | Script | État sur le projet réel |
 |--------|-------------------------|
-| `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ⏳ **pas encore appliqué** (15 décembre 2026) |
+| `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ✅ **appliqué et vérifié** le 22 décembre 2026 ; compte Google du propriétaire ajouté à `app_admins` |
+| `supabase/lure_media_bucket.sql` (bucket public des photos de leurres) | ⏳ **pas encore appliqué** (essai à blanc réussi le 22 décembre 2026) |
+| Zones de partage — `shared_zones`, `zone_shares`, RPC (SQL dans DATABASE.md) | ❌ **absent du projet réel**, et pas encore de script versionné dans `supabase/` : la fonctionnalité « Zones » ne peut pas fonctionner tant que ce n'est pas fait |
 
-Après `lure_catalog_migration.sql` :
-- ajouter l'utilisateur à `app_admins` (lire son `id` dans `auth.users` ; s'il y a plusieurs comptes, demander lequel) ;
-- vérifier que le bucket `catch-media` est public et que l'envoi sous `lures/<userId>/…` est permis par ses policies ;
-- exécuter les requêtes de vérification données à la fin du script.
+### Accès et méthode (en place depuis le 22 décembre 2026)
+
+- L'environnement infonuagique **« PecheLog »** détient un jeton d'accès Supabase : un secret réseau pour
+  `api.supabase.com`, ajouté aux requêtes par le réseau de la session (aucune clé dans le dépôt ni dans une
+  variable). Une session lancée sur un autre environnement n'a pas cet accès.
+- SQL par l'API de gestion : `POST https://api.supabase.com/v1/projects/qgkwbjnqzhcesxtucrvt/database/query`,
+  corps `{"query": "…"}`, exécuté par le rôle `postgres`. Pour lire seulement : la même adresse suivie de
+  `/read-only`. Un script à plusieurs instructions retourne le dernier résultat non vide.
+- L'API répond parfois `502` sans raison. Réessayer une **lecture** ; après une **écriture**, relire d'abord
+  l'état (les scripts sont transactionnels et rejouables) plutôt que de la renvoyer à l'aveugle.
+- Essai à blanc complet : après les instructions du script et avant le `rollback;`, jouer les règles comme un
+  vrai utilisateur — `set local role authenticated;` puis
+  `select set_config('request.jwt.claims', '{"sub":"<id>","role":"authenticated"}', true);` font agir `auth.uid()`.
+  Vérifier ensuite, en lecture seule, qu'il ne reste rien.
+- La base est en **PostgreSQL 17**. Le rôle `postgres` peut créer des policies sur `storage.objects` et un bucket
+  par `insert into storage.buckets`. Supprimer une ligne de `storage.objects` par SQL est bloqué (API de stockage seulement).
+- Désigner un compte sans manipuler de courriel : comparer `md5(lower(email))` lu dans `auth.users` à l'empreinte
+  calculée localement.
+
+### Relevé du projet réel (22 décembre 2026)
+
+- 2 comptes ; l'administrateur du catalogue est le compte Google du propriétaire. Catalogue vide, aucun leurre lié.
+- `catch-media` est **privé** (envoi et lecture limités au dossier `<userId>/…`) et ne contient aucun fichier.
+  ⚠️ **Défaut connu** : `catch-detail.tsx` affiche les photos de prises par `getPublicUrl`, ce qui ne fonctionne
+  qu'avec un bucket public → une photo de prise envoyée ne peut pas s'afficher. Correctif à faire côté client
+  (adresses signées, `createSignedUrl`). **Ne pas** rendre ce bucket public sans demande explicite.
 
 ---
 
@@ -619,7 +646,7 @@ Après `lure_catalog_migration.sql` :
 14. **Partage d'une prise** — carte visuelle + texte, GPS exclu par défaut.
 15. **Catalogue commun de leurres — Phase 1** — fiche partagée (profondeur, vitesse, espèces ciblées),
     boîte à leurres liée au catalogue, détail avec « Mes résultats », recherche dans le catalogue.
-    ⚠️ `supabase/lure_catalog_migration.sql` à exécuter dans Supabase, puis s'ajouter à `app_admins`.
+    Scripts Supabase : voir leur état dans « 🛠 Appliquer un changement sur Supabase ».
 
 ### ❌ Pas encore commencé (et pourquoi)
 16. Leurres — Phase 2 (saisie assistée par photo, IA) et Phase 3 (reconnaissance par photo) — voir « 🪝 Leurres » ;
