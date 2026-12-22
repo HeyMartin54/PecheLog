@@ -233,6 +233,25 @@ et à la carte. Le spot reste secret sauf choix explicite.
 
 ---
 
+## 🖼 Photos et vidéos des prises ✅ AFFICHAGE PAR ADRESSES SIGNÉES (à confirmer sur appareil)
+
+- Les médias d'une prise sont dans le bucket **privé** `catch-media` (`<userId>/<catchId>/<fichier>`) : une photo
+  peut révéler un coin de pêche. Une adresse publique n'y fonctionne **jamais** (« Bucket not found »).
+- **Convention** : ne jamais appeler `getPublicUrl` sur `catch-media`. Pour afficher un média, passer par
+  `useCatchMediaUrls(medias, isConnected)` (`lib/hooks/useCatchMediaUrls.ts`), qui retourne la fonction
+  `(media, 'thumbnail' | 'full') => adresse | null` (null = rien à afficher).
+- `lib/catchMedia.ts` — adresses signées (`createSignedUrls`, 1 h, une seule demande pour tous les fichiers d'une
+  prise), gardées **en mémoire seulement** (jamais journalisées, ni écrites sur disque, ni partagées) et
+  renouvelées avant leur expiration tant que l'écran est ouvert.
+- En ligne : l'adresse signée, à défaut `local_uri`. Hors-ligne : `local_uri` s'il existe, sinon rien — jamais de
+  message d'erreur. La demande part d'elle-même au retour du réseau.
+- Le serveur ne signe que les fichiers du dossier de l'utilisateur connecté : un autre compte (ex. le destinataire
+  d'une zone partagée) ne peut pas voir ces photos.
+- ❌ Aucune vignette n'est générée pour une vidéo (`thumbnail_path` n'est jamais rempli) : elle s'affiche comme une
+  tuile « ▶ » sans image ; le fichier vidéo n'est jamais téléchargé pour une vignette.
+
+---
+
 ## 📡 Connexion sonar Bluetooth ❌ PAS ENCORE IMPLÉMENTÉ
 
 ### Objectif
@@ -486,6 +505,7 @@ PecheLog/
 │   ├── catchCache.ts          # ✅ Cache AsyncStorage des prises
 │   ├── tripStorage.ts         # ✅ Persistance voyages (AsyncStorage + Supabase)
 │   ├── uploadMedia.ts / uploadLureMedia.ts  # ✅ Upload Supabase Storage
+│   ├── catchMedia.ts          # ✅ Médias de prises : adresses signées du bucket privé (NOUVEAU)
 │   ├── hooks/
 │   │   ├── useLocation.ts     # ✅ GPS + reverse geocoding Nominatim
 │   │   ├── useWeather.ts      # ✅ OpenWeatherMap (EXPO_PUBLIC_OPENWEATHER_API_KEY)
@@ -493,6 +513,7 @@ PecheLog/
 │   │   ├── useSpeciesColors.ts# ✅ Couleurs custom espèces
 │   │   ├── useActiveSpecies.ts# ✅ Espèces actives de l'utilisateur
 │   │   ├── useCustomSpecies.ts# ✅ Espèces personnalisées
+│   │   ├── useCatchMediaUrls.ts # ✅ Adresse d'affichage de chaque média d'une prise (NOUVEAU)
 │   │   └── useLureBox.ts      # ✅ Boîte à leurres : source unique pour tous les écrans (NOUVEAU)
 │   │   # ❌ NON CRÉÉ : useSonar.ts (matériel requis)
 ├── contexts/
@@ -614,9 +635,10 @@ les scripts — en respectant ces règles, quel que soit l'outil :
 
 - 2 comptes ; l'administrateur du catalogue est le compte Google du propriétaire. Catalogue vide, aucun leurre lié.
 - `catch-media` est **privé** (envoi et lecture limités au dossier `<userId>/…`) et ne contient aucun fichier.
-  ⚠️ **Défaut connu** : `catch-detail.tsx` affiche les photos de prises par `getPublicUrl`, ce qui ne fonctionne
-  qu'avec un bucket public → une photo de prise envoyée ne peut pas s'afficher. Correctif à faire côté client
-  (adresses signées, `createSignedUrl`). **Ne pas** rendre ce bucket public sans demande explicite.
+  Les photos de prises s'affichent par **adresses signées** (voir « 🖼 Photos et vidéos des prises ») : le défaut
+  « `getPublicUrl` sur un bucket privé » est corrigé depuis le 22 décembre 2026, côté client seulement — rien n'a
+  été changé sur Supabase. ⚠️ **À confirmer sur appareil** : aucun fichier n'étant stocké, un vrai envoi suivi
+  d'un affichage n'a pas pu être essayé. **Ne pas** rendre ce bucket public sans demande explicite.
 
 ---
 

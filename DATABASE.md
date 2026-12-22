@@ -565,10 +565,19 @@ Règles sur `storage.objects` (état du projet réel, relevé le 22 décembre 20
 > devinable, mais ce n'est pas un contrôle d'accès). Personne ne peut lister les fichiers d'un autre.
 > C'est voulu pour les leurres (catalogue partagé) et c'est pourquoi les photos de prises n'y sont **pas**.
 
-> ⚠️ **Défaut connu — photos de prises.** `app/catch-detail.tsx` construit l'adresse d'une photo de prise avec
-> `getPublicUrl`, qui ne fonctionne que pour un bucket public. `catch-media` étant privé, une photo de prise
-> envoyée ne peut pas s'afficher (aucune n'est stockée à ce jour). Correctif à faire côté client : adresses
-> signées (`createSignedUrl`). **Ne pas** rendre `catch-media` public sans décision explicite du propriétaire.
+> **Affichage des photos de prises — adresses signées.** `catch-media` étant privé, une adresse publique
+> (`getPublicUrl`) n'y fonctionne jamais : le serveur répond « Bucket not found ». L'app demande donc des
+> **adresses signées** (`createSignedUrls`, valables 1 h, une seule demande pour tous les fichiers d'une prise)
+> avec la session de l'utilisateur. Le serveur n'en délivre que pour les fichiers que la règle « Users can read
+> own media » lui laisse lire, c'est-à-dire son propre dossier : un autre compte n'obtient rien.
+> Code : `lib/catchMedia.ts` et `lib/hooks/useCatchMediaUrls.ts`, utilisés par `app/catch-detail.tsx`
+> (vignettes et carte de partage). Une adresse signée est lisible par quiconque la détient jusqu'à son
+> expiration : l'app la garde en mémoire seulement, sans la journaliser, l'écrire sur disque ni la partager.
+>
+> Corrigé le 22 décembre 2026, côté client seulement — aucune règle ni aucun réglage Supabase n'a changé
+> (auparavant l'écran utilisait `getPublicUrl` et une photo envoyée ne pouvait pas s'afficher).
+> ⚠️ **À confirmer sur un appareil** : aucun fichier n'étant stocké à ce jour, un vrai envoi suivi d'un
+> affichage n'a pas pu être essayé. **Ne pas** rendre `catch-media` public sans décision explicite du propriétaire.
 
 ---
 
