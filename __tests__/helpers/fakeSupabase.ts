@@ -96,6 +96,12 @@ class Builder implements PromiseLike<Result> {
   update(payload: unknown) { this.op = 'update'; this.payload = payload; return this; }
   delete() { this.op = 'delete'; return this; }
   eq(column: string, value: unknown) { this.filters.push((r) => r[column] === value); return this; }
+  gt(column: string, value: unknown) {
+    // Deux dates se comparent comme des instants, quel que soit leur format d'écriture
+    const rank = (v: unknown) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? Date.parse(v) : (v as number));
+    this.filters.push((r) => r[column] != null && rank(r[column]) > rank(value));
+    return this;
+  }
   in(column: string, values: unknown[]) { this.filters.push((r) => values.includes(r[column])); return this; }
   is(column: string, value: unknown) { this.filters.push((r) => (r[column] ?? null) === value); return this; }
   not(column: string, _op: string, value: unknown) { this.filters.push((r) => (r[column] ?? null) !== value); return this; }

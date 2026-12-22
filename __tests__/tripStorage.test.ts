@@ -516,3 +516,147 @@ describe('voyages : installation utilisée avec deux comptes (un voyage adopté 
     expect(await dirtyFlag()).toBe('1');
   });
 });
+
+describe('voyages : ils se suivent (un seul peut rester « en cours »)', () => {
+  const serverRow = (id: string, startedAt: string, endedAt: string | null = null) => ({
+    id, user_id: USER, started_at: startedAt, ended_at: endedAt,
+    lakes: [], companions: [], lures_selected: [], notes: null,
+  });
+  const onServer = (id: string) => trips().find((t) => t.id === id);
+
+  it('RÉGRESSION : un voyage laissé « en cours » sur le serveur par une ancienne version ne revient pas quand on termine le voyage actuel', async () => {
+    // L'ancienne version : « Relancer ce voyage » pendant le voyage A démarrait B
+    // sans terminer A. Le serveur a les deux « en cours », le téléphone a B.
+    trips().push(serverRow('trip_A', '2026-05-01T08:00:00.000Z'), serverRow('trip_B', '2026-06-01T08:00:00.000Z'));
+    await AsyncStorage.setItem('@pechelog_active_trip', JSON.stringify(trip('trip_B')));
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    await setTripStorageUser(USER);
+
+    // Avant même de terminer B : A est rangé, terminé au démarrage de B
+    const first = await refreshTripsFromServer();
+    expect(first?.active?.id).toBe('trip_B');
+    expect(first?.history).toEqual([expect.objectContaining({ id: 'trip_A', endedAt: '2026-06-01T08:00:00.000Z' })]);
+    // … et ce changement part au serveur comme n'importe quel changement local
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(onServer('trip_A')?.ended_at).toBe('2026-06-01T08:00:00.000Z');
+    expect(onServer('trip_B')?.ended_at).toBeNull();
+
+    await endActiveTrip();
+    const state = await refreshTripsFromServer();
+
+    expect(state?.active).toBeNull();
+    expect(await loadActiveTrip()).toBeNull();
+    expect(state?.history.map((t) => t.id)).toEqual(['trip_B', 'trip_A']);
+  });
+
+  it('le voyage actuel est terminé AVANT toute réconciliation : l\'ancien ne devient pas le voyage en cours', async () => {
+    trips().push(serverRow('trip_A', '2026-05-01T08:00:00.000Z'), serverRow('trip_B', '2026-06-01T08:00:00.000Z'));
+    await AsyncStorage.setItem('@pechelog_active_trip', JSON.stringify(trip('trip_B')));
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    await setTripStorageUser(USER);
+    goOffline();
+    await endActiveTrip();
+    goOnline();
+
+    const state = await refreshTripsFromServer();
+
+    expect(state?.active).toBeNull();
+    expect(await loadActiveTrip()).toBeNull();
+    expect(state?.history.find((t) => t.id === 'trip_A')?.endedAt).toBe('2026-06-01T08:00:00.000Z');
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(onServer('trip_A')?.ended_at).toBe('2026-06-01T08:00:00.000Z');
+  });
+
+  it('un voyage oublié est terminé au démarrage du voyage qui l\'a SUIVI, pas du plus récent', async () => {
+    trips().push(
+      serverRow('trip_A', '2026-03-01T08:00:00.000Z'),
+      serverRow('trip_C', '2026-04-01T08:00:00.000Z', '2026-04-02T08:00:00.000Z'),
+      serverRow('trip_B', '2026-06-01T08:00:00.000Z'),
+    );
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+
+    const state = await refreshTripsFromServer();
+
+    expect(state?.active?.id).toBe('trip_B');
+    expect(state?.history.find((t) => t.id === 'trip_A')?.endedAt).toBe('2026-04-01T08:00:00.000Z');
+  });
+
+  it('le voyage que je viens de démarrer ici (pas encore sur le serveur) n\'est jamais terminé par cette règle', async () => {
+    trips().push(
+      serverRow('trip_oublie', '2026-03-01T08:00:00.000Z'),
+      serverRow('trip_fini', '2026-04-01T08:00:00.000Z', '2026-04-02T08:00:00.000Z'),
+    );
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    goOffline();
+    const startedAt = new Date().toISOString();
+    await saveActiveTrip(trip('trip_nouveau', { startedAt }));
+    goOnline();
+
+    const state = await refreshTripsFromServer();
+
+    expect(state?.active).toMatchObject({ id: 'trip_nouveau', startedAt });
+    expect(state?.active?.endedAt).toBeUndefined();
+    expect((await loadActiveTrip())?.id).toBe('trip_nouveau');
+    expect(state?.history.map((t) => t.id)).toEqual(['trip_fini', 'trip_oublie']);
+    await syncLocalTripsToSupabase();
+    expect(onServer('trip_nouveau')?.ended_at).toBeNull();
+    expect(onServer('trip_oublie')?.ended_at).toBe('2026-04-01T08:00:00.000Z');
+  });
+
+  it('la limite de l\'historique ne cache ni le voyage suivant ni la correction à envoyer', async () => {
+    // Un voyage oublié, puis 25 voyages terminés : l'historique n'en lit que 20
+    trips().push(serverRow('trip_oublie', '2026-01-01T08:00:00.000Z'));
+    for (let day = 1; day <= 25; day++) {
+      const d = String(day).padStart(2, '0');
+      trips().push(serverRow(`trip_${d}`, `2026-02-${d}T08:00:00.000Z`, `2026-02-${d}T18:00:00.000Z`));
+    }
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+
+    const state = await refreshTripsFromServer();
+    expect(state?.active).toBeNull();
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    // Terminé au démarrage du voyage qui l'a suivi (hors des 20 plus récents)
+    expect(onServer('trip_oublie')?.ended_at).toBe('2026-02-01T08:00:00.000Z');
+
+    // Une fois corrigé, c'est fini : plus rien à envoyer aux réconciliations suivantes
+    const upserts = server.count('trips', 'upsert');
+    const again = await refreshTripsFromServer();
+    await syncLocalTripsToSupabase();
+    expect(again?.active).toBeNull();
+    expect(again?.history).toHaveLength(20);
+    expect(server.count('trips', 'upsert')).toBe(upserts);
+  });
+
+  it('un seul voyage en cours, le plus récent de tous : il reste actif et rien n\'est renvoyé', async () => {
+    trips().push(
+      serverRow('trip_fini', '2026-04-01T08:00:00.000Z', '2026-04-02T08:00:00.000Z'),
+      serverRow('trip_en_cours', '2026-06-01T08:00:00.000Z'),
+    );
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+
+    const state = await refreshTripsFromServer();
+    await syncLocalTripsToSupabase();
+
+    expect(state?.active?.id).toBe('trip_en_cours');
+    expect(state?.history.map((t) => t.id)).toEqual(['trip_fini']);
+    expect(server.count('trips', 'upsert')).toBe(0);
+  });
+
+  it('la recherche du voyage suivant échoue (réseau) : rien n\'est changé sur l\'appareil', async () => {
+    trips().push(serverRow('trip_A', '2026-05-01T08:00:00.000Z'), serverRow('trip_B', '2026-06-01T08:00:00.000Z'));
+    await AsyncStorage.setItem('@pechelog_active_trip', JSON.stringify(trip('trip_B')));
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    let selects = 0;
+    server.onRequest = (table, op) => {
+      if (table === 'trips' && op === 'select' && ++selects === 3) server.online = false;
+    };
+
+    expect(await refreshTripsFromServer()).toBeNull();
+
+    expect((await loadActiveTrip())?.id).toBe('trip_B');
+    expect(await loadTripHistory()).toEqual([]);
+    server.online = true;
+    server.onRequest = null;
+  });
+});

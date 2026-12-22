@@ -62,3 +62,17 @@ describe('faux serveur : lignes propres à chaque compte (réglage facultatif)',
     });
   });
 });
+
+describe('faux serveur : filtre « plus grand que »', () => {
+  it('compare deux dates comme des instants, quel que soit leur format', async () => {
+    server.reset();
+    server.rows('trips').push(
+      { id: 'avant', started_at: '2026-06-01T07:59:59.000Z' },
+      { id: 'meme_instant', started_at: '2026-06-01T08:00:00+00:00' },
+      { id: 'apres', started_at: '2026-06-01T04:00:01-04:00' },
+      { id: 'sans_date', started_at: null },
+    );
+    const { data } = await supabase.from('trips').select().gt('started_at', '2026-06-01T08:00:00.000Z');
+    expect((data as { id: string }[]).map((r) => r.id)).toEqual(['apres']);
+  });
+});
