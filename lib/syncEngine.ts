@@ -23,8 +23,9 @@ import { syncLocalTripsToSupabase } from '@/lib/tripStorage';
 //   • et, tant qu'il reste quelque chose à envoyer, à intervalles croissants
 //     (15 s → 30 s → 1 min → 2 min → 5 min) ;
 //   • de même quand il ne reste que du travail SECONDAIRE (météo à compléter,
-//     suppression à répercuter), mais pour une séquence seulement : on ne
-//     sonde pas indéfiniment pour quelque chose qui peut ne jamais aboutir.
+//     suppression à répercuter, voyage à pousser), mais pour une séquence
+//     seulement : on ne sonde pas indéfiniment pour quelque chose qui peut ne
+//     jamais aboutir.
 //
 // La présence d'un réseau suffit pour tenter : chaque requête a son timeout.
 
@@ -32,7 +33,14 @@ export type SyncReason = 'start' | 'network' | 'foreground' | 'queue' | 'session
 
 export type EngineStatus = SyncResult['status'] | 'no-session';
 
-export type EngineResult = Omit<SyncResult, 'status'> & { status: EngineStatus };
+export type EngineResult = Omit<SyncResult, 'status'> & {
+  status: EngineStatus;
+  /**
+   * Des voyages modifiés sur l'appareil n'ont pas pu être poussés pendant ce
+   * passage (travail secondaire, comme `weatherLeft` et `deletionsLeft`).
+   */
+  tripsPending: boolean;
+};
 
 export type SyncEngineState = {
   running: boolean;
@@ -90,7 +98,7 @@ function clearRetry(): void {
 
 /** Reste-t-il du travail hors file des prises après ce passage ? */
 function hasSecondaryWork(result: EngineResult): boolean {
-  return result.weatherLeft + result.deletionsLeft > 0;
+  return result.weatherLeft + result.deletionsLeft > 0 || result.tripsPending;
 }
 
 function scheduleRetry(): void {
@@ -104,7 +112,9 @@ function scheduleRetry(): void {
 }
 
 function emptyResult(status: EngineStatus): EngineResult {
-  return { status, synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, weatherLeft: 0, deletionsLeft: 0, error: null };
+  return {
+    status, synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, weatherLeft: 0, deletionsLeft: 0, tripsPending: false, error: null,
+  };
 }
 
 async function runOnce(reason: SyncReason): Promise<EngineResult> {
@@ -125,20 +135,36 @@ async function runOnce(reason: SyncReason): Promise<EngineResult> {
     return { ...emptyResult('no-session'), remaining: summary.total, blocked: summary.blocked };
   }
 
-  // Voyages : inutile à chaque prise ajoutée, utile à chaque « reprise »
-  if (reason !== 'queue' && reason !== 'retry') {
-    await syncLocalTripsToSupabase();
-  }
-
+  // Les PRISES d'abord : c'est la priorité d'un passage. (Une prise n'a pas
+  // besoin que son voyage soit déjà sur le serveur : catches.trip_id n'a pas de
+  // clé étrangère.)
   const result = await trySyncOfflineCatches(userId, { includeBlocked: reason === 'manual' });
+
+  // Le reste est SECONDAIRE : une erreur ici ne doit jamais faire perdre le
+  // résultat des prises ci-dessus.
+
+  // Voyages modifiés sur l'appareil, à CHAQUE passage (retour immédiat s'il n'y
+  // a rien à pousser). Avant, les passages « prise ajoutée » et « réessai » les
+  // sautaient, et un envoi en échec ne programmait rien : un voyage démarré ou
+  // terminé hors-ligne attendait un événement extérieur.
+  let tripsPending = true;
+  try {
+    tripsPending = !(await syncLocalTripsToSupabase());
+  } catch (e) {
+    console.warn('[SyncEngine] Envoi des voyages en erreur', e);
+  }
 
   // Récupérer ce qui a changé côté serveur (autre appareil, édition web…).
   // Les prises envoyées à l'instant sont DÉJÀ dans le cache local : inutile de
   // tout retélécharger après chaque prise. Le magasin limite la fréquence, sauf
   // demande explicite de l'utilisateur.
-  await refreshCatches({ force: reason === 'manual' });
+  try {
+    await refreshCatches({ force: reason === 'manual' });
+  } catch (e) {
+    console.warn('[SyncEngine] Rafraîchissement des prises en erreur', e);
+  }
 
-  return result;
+  return { ...result, tripsPending };
 }
 
 function run(reason: SyncReason): Promise<EngineResult> {

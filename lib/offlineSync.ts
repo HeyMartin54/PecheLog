@@ -259,7 +259,9 @@ async function processWeatherBacklog(userId: string): Promise<void> {
 
   const tasks = (await weatherBacklog.read()).filter((t) => t.userId === userId).slice(0, WEATHER_BATCH);
   for (const task of tasks) {
-    const outcome = await enrichWeather(task);
+    // Étape secondaire : une erreur inattendue ici vaut une panne passagère, et
+    // ne doit jamais faire perdre le résultat des prises du passage.
+    const outcome = await enrichWeather(task).catch((): 'retry' => 'retry');
     if (outcome === 'retry') {
       // Panne passagère (service injoignable, délai dépassé, serveur surchargé) :
       // elle ne dit rien de la demande, qui n'est donc JAMAIS retirée pour cela.

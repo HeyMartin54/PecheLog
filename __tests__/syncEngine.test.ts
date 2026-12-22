@@ -10,6 +10,7 @@ jest.mock('@/lib/uploadMedia', () => ({
   uploadMediaFile: jest.fn(),
 }));
 
+import * as catchStore from '@/lib/catchStore';
 import { getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
 import { enqueueCatch, getQueue } from '@/lib/offlineQueue';
 import { discardPendingCatch } from '@/lib/offlineSync';
@@ -20,6 +21,14 @@ import {
   stopSyncEngine,
   syncNow,
 } from '@/lib/syncEngine';
+import * as tripStorage from '@/lib/tripStorage';
+import {
+  endActiveTrip,
+  resetTripStorageForTests,
+  saveActiveTrip,
+  setTripStorageUser,
+  type Trip,
+} from '@/lib/tripStorage';
 import type { CatchPayload } from '@/lib/types';
 
 const net = NetInfo as unknown as { __setState: (s: object) => void; __reset: () => void };
@@ -48,6 +57,7 @@ beforeEach(async () => {
   server.reset();
   net.__reset();
   resetCatchStoreForTests();
+  resetTripStorageForTests();
   await setCatchStoreUser(USER);
   appStateHandler = null;
   jest.spyOn(AppState, 'addEventListener').mockImplementation(((_type: string, handler: (s: string) => void) => {
@@ -365,6 +375,113 @@ describe('moteur de synchronisation : travail secondaire (météo, suppressions)
 
     expect(attempts).toBeGreaterThan(30);
     expect(catches()).toHaveLength(1);
+  });
+});
+
+describe('moteur de synchronisation : voyages', () => {
+  const trips = () => server.rows('trips');
+  const trip = (id: string): Trip => ({
+    id,
+    startedAt: '2026-06-01T08:00:00.000Z',
+    lakes: [{ name: 'Lac Test', targetSpecies: [] }],
+    companions: [],
+    luresSelected: [],
+  });
+  const goOffline = () => net.__setState({ isConnected: false, isInternetReachable: false });
+  const goOnline = () => net.__setState({ isConnected: true, isInternetReachable: true });
+
+  it('RÉGRESSION : un voyage terminé hors-ligne part avec le réessai automatique, comme la prise', async () => {
+    // Avant : les passages « réessai » et « prise ajoutée » sautaient les voyages.
+    // La prise partait 15 s plus tard ; le voyage restait « en cours » sur le
+    // serveur jusqu'au prochain événement (réseau, premier plan, onglet Voyage).
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await saveActiveTrip(trip('t1'));
+    await advance(1000);
+    expect(trips()).toHaveLength(1);
+
+    goOffline();
+    await endActiveTrip();
+    await enqueueCatch({ payload: payload({ trip_id: 't1' }) });
+    await advance(1000);
+    server.online = false; // le réseau revient, mais rien ne passe encore
+    goOnline();
+    await advance(1000);
+    expect(catches()).toHaveLength(0);
+    expect(trips()[0].ended_at).toBeNull();
+
+    server.online = true; // le signal revient, sans que l'OS ne prévienne
+    await advance(16_000); // 1er réessai automatique à 15 s
+
+    expect(catches()).toHaveLength(1);
+    expect(trips()[0].ended_at).not.toBeNull();
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, tripsPending: false });
+  });
+
+  it('RÉGRESSION : un voyage démarré hors-ligne est réessayé tout seul, même avec une file vide', async () => {
+    // Avant : aucun réessai n'était programmé (seule la file des prises comptait).
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    goOffline();
+    await saveActiveTrip(trip('t1'));
+    await advance(1000);
+    server.online = false;
+    goOnline();
+    await advance(1000);
+    expect(trips()).toHaveLength(0);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, tripsPending: true });
+
+    server.online = true;
+    await advance(16_000);
+
+    expect(trips()).toHaveLength(1);
+    expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: false });
+  });
+
+  it('les prises partent AVANT les voyages ; la liste des prises est relue en dernier', async () => {
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    goOffline();
+    await saveActiveTrip(trip('t1'));
+    await enqueueCatch({ payload: payload({ trip_id: 't1' }) });
+    await advance(30_000); // au-delà du délai anti-rafale de la relecture des prises
+    server.log.length = 0;
+
+    goOnline();
+    await advance(1000);
+
+    expect(server.log.map((l) => `${l.table}.${l.op}`)).toEqual(['catches.insert', 'trips.upsert', 'catches.select']);
+  });
+
+  it('une erreur pendant l\'envoi des voyages ne fait pas perdre le résultat des prises', async () => {
+    await enqueueCatch({ payload: payload() });
+    setSyncIdentity(USER, USER);
+    jest.spyOn(tripStorage, 'syncLocalTripsToSupabase').mockRejectedValueOnce(new Error('stockage illisible'));
+
+    const pending = syncNow();
+    await advance(100);
+    const result = await pending;
+
+    expect(catches()).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, tripsPending: true });
+  });
+
+  it('une erreur pendant la relecture des prises ne fait pas perdre le résultat de l\'envoi', async () => {
+    await enqueueCatch({ payload: payload() });
+    setSyncIdentity(USER, USER);
+    jest.spyOn(catchStore, 'refreshCatches').mockRejectedValueOnce(new Error('cache illisible'));
+
+    const pending = syncNow();
+    await advance(100);
+    const result = await pending;
+
+    expect(catches()).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, error: null });
   });
 });
 

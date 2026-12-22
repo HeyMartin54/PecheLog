@@ -37,6 +37,7 @@ import { enqueueCatch, getQueue, getQueueSummary, subscribeQueue, updateQueueIte
 import { discardPendingCatch, requestWeatherBackfill, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
 import { UploadError } from '@/lib/uploadMedia';
+import * as weatherHistory from '@/lib/weatherHistory';
 
 const net = NetInfo as unknown as { __setState: (s: object) => void; __reset: () => void };
 const fs = FileSystem as unknown as { __addFile: (u: string) => void; __hasFile: (u: string) => boolean; __reset: () => void };
@@ -935,6 +936,21 @@ describe('synchronisation : météo rétroactive', () => {
       expect(catches().find((r) => r.id === failing.id)).toMatchObject({ temperature_c: null });
       expect(second.weatherLeft).toBe(1);
       expect((await backlog()).map((t) => t.id)).toEqual([failing.id]);
+    });
+
+    it('une erreur inattendue pendant la recherche ne fait perdre ni le résultat des prises, ni la demande', async () => {
+      // Étape secondaire : son échec, quel qu'il soit, vaut une panne passagère.
+      jest.spyOn(weatherHistory, 'fetchWeatherAtTime').mockRejectedValueOnce(new Error('réponse inattendue'));
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      await enqueueCatch({ payload: payload(noWeather) });
+
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0, weatherLeft: 1 });
+      expect(await backlog()).toHaveLength(1);
+
+      await trySyncOfflineCatches(USER);
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5 });
     });
 
     it('une demande est abandonnée 30 jours après avoir été notée, pas avant', async () => {
