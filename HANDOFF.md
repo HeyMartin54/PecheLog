@@ -117,6 +117,55 @@ Nouveaux modules : `lib/weatherHistory.ts`, `lib/catchWeather.ts`, `lib/mapClust
 - Détail d'une prise : une modification qui ne touche aucune ligne (prise supprimée
   ailleurs) est annoncée comme réussie ; l'écran se corrige au rafraîchissement suivant.
 
+## Troisième revue, indépendante (sur le code du second APK)
+
+Faite sur le commit `89fbeca` (celui du second APK, build `662669be`) par cinq relecteurs
+indépendants, un par domaine (mise à jour par-dessus l'app installée, synchronisation,
+carte native, saisie d'une prise, voyages / réglages / leurres), chacun suivi d'un
+vérificateur chargé de RÉFUTER ses constats, tests temporaires à l'appui.
+
+Résultat : 24 constats (21 distincts), **23 confirmés, 1 incertain, aucun réfuté, aucun de
+gravité haute**. Aucun n'empêche les quatre exigences avec l'app au premier plan ;
+plusieurs se verraient sur le terrain (R-C1, R-C2, R-M1, R-S5).
+
+**Aucune de ces corrections n'est dans l'APK `662669be`.** État au moment d'écrire ces
+lignes : corrections EN COURS, en quatre lots, chacun sur une branche locale
+`review-fix/<lot>` (non poussée : elle disparaît avec le conteneur de travail) ; à
+reporter sur la branche de travail une fois vérifiées. « Origine » : R = régression (cela
+marchait dans l'APK d'origine `e6bf32f`), I = correction incomplète de la deuxième revue,
+A = antérieur au chantier de la deuxième revue.
+
+| # | Constat | Gravité | Origine | Lot |
+|---|---|---|---|---|
+| R-S1 | File : un élément « prise envoyée, plus rien à envoyer » (app tuée juste après la dernière photo) n'est jamais retiré → « 1 restant » permanent, réessais sans fin | faible | R | `sync` |
+| R-S2 | Météo à compléter : abandonnée après 8 échecs, y compris de simples coupures réseau | moyenne | I | `sync` |
+| R-S3 | Prise en attente supprimée : aucun passage demandé, suppression serveur non réessayée, envoi « en vol » non noté → la prise peut revenir | faible | I | `sync` |
+| R-S4 | Voyages et leurres modifiés hors-ligne : non renvoyés par les réessais du moteur (seulement au prochain changement de réseau / retour au premier plan) | faible | A | `sync` |
+| R-S5 | Android : aucun passage ne DÉMARRE tant que l'app est en arrière-plan ou l'écran verrouillé (minuteurs JS suspendus) ; il part au retour au premier plan | moyenne | A | `sync` (atténuation) |
+| R-S6 | Météo historique d'une prise vieille de 16 à 17 jours : période demandée trop courte → « pas de donnée » définitif | faible | A | `sync` |
+| R-T1 | Voyages d'une installation utilisée avec deux comptes : une ligne de l'autre compte fait refuser TOUT l'envoi des voyages | faible | I | `trips-lures` |
+| R-T2 | Voyage laissé « en cours » sur le serveur par un ancien build : redevient le voyage actif quand le voyage courant est terminé | faible | A | `trips-lures` |
+| R-T3 | Une lecture du serveur commencée avant un changement local de voyage peut l'écraser | faible | A | `trips-lures` |
+| R-L1 | « Mes leurres » : « Sauvegarder » reste sans effet tant qu'un envoi précédent est en cours | faible | R | `trips-lures` |
+| R-C1 | GPS : la recherche abandonne après ~17 s et une position arrivée ensuite est ignorée (GPS « froid », sans réseau) | moyenne | A | `catch-screens` |
+| R-C2 | Détail d'une prise : ses photos disparaissent dès que la prise est synchronisée, jusqu'à la fin de l'envoi ET la réouverture de l'écran ; une photo refusée n'est jamais montrée | moyenne | A | `catch-screens` |
+| R-C3 | Android : les dialogues de date et d'heure sont remis à leur valeur de départ par tout nouveau rendu de l'écran | faible | A | `catch-screens` |
+| R-C4 | `router.back()` après une attente, sans vérifier que l'écran est toujours au premier plan | faible | A | `catch-screens` |
+| R-C5 | Météo d'un autre moment conservée quand l'heure est ramenée à « maintenant » et que la recherche échoue | faible | I | `catch-screens` |
+| R-C6 | Détail : profondeur saisie avec une virgule tronquée (12,5 → 12) | faible | A | `catch-screens` |
+| R-M1 | Android : pastilles de groupe dessinées à 52 pixels PHYSIQUES (un tiers de la taille voulue) | moyenne | A | `map` |
+| R-M2 | Android (nouvelle architecture) : épingles en vue personnalisée dessinées dans une image de 100 × 100 px → rognées et décalées sur écran dense | faible | A | `map` |
+| R-M3 | (incertain) Groupe impossible à ouvrir si la carte refuse de zoomer autant que demandé | faible | I | `map` |
+| R-M4 | Android : calendrier du filtre de dates réinitialisé par tout nouveau rendu | faible | A | `map` |
+| R-M5 | « Ma position » dézoome un peu plus à chaque appui | faible | R | `map` |
+
+Module commun déjà livré (commit `1c48f79`) : `lib/androidDateTimePicker.ts` — dialogues
+de date et d'heure d'Android ouverts par un appel (R-C3, R-M4).
+
+Décision laissée à l'utilisateur (R-S5) : une vraie synchronisation en arrière-plan
+(téléphone en poche, app fermée) demande une tâche de fond native
+(`expo-background-task`), donc un module natif de plus et des essais sur appareil.
+
 ## État de la vérification
 
 | Vérification | État |
@@ -182,13 +231,21 @@ s'installe **par-dessus** l'app existante, données locales conservées.
 - Compilation du commit `e6bf32f` : build `5d159bed-c1de-460c-9c9e-3da1a89be052`
   (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/5d159bed-c1de-460c-9c9e-3da1a89be052).
   **Cet APK ne contient pas les corrections de la deuxième revue** (voir plus haut).
+- Compilation du commit `89fbeca` (22 décembre, accord de l'utilisateur) : build
+  `662669be-716c-4494-95d1-9e3d0e82cf50`, réussi
+  (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/662669be-716c-4494-95d1-9e3d0e82cf50).
+  Il contient les corrections de la deuxième revue, **pas celles de la troisième**.
+  Le fichier APK expire le 5 janvier 2027.
 - Ne pas lancer une nouvelle compilation sans l'accord de l'utilisateur (son quota EAS).
 
 ## Reste à faire
 
-0. **Recompiler l'APK** (avec l'accord de l'utilisateur) pour y mettre les corrections de
-   la deuxième revue, puis :
-1. **Tester sur un téléphone**, en priorité :
+0. **Terminer la troisième revue** : reporter les quatre lots `review-fix/*` sur la
+   branche de travail, relancer toutes les vérifications, puis **recompiler l'APK** (avec
+   l'accord de l'utilisateur).
+1. **Tester sur un téléphone** (l'APK `662669be` suffit pour les trois premiers points ;
+   sur Android, lever le mode avion depuis le volet des réglages rapides, l'app restant
+   affichée, ou revenir dans l'app : voir R-S5), en priorité :
    - démarrage en mode avion après plus d'une heure d'inactivité ;
    - saisie avec 1 barre de signal, puis retour du réseau ;
    - envoi d'une photo — le nouvel envoi natif (`expo-file-system`) n'a jamais tourné sur un appareil ;
