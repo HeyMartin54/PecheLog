@@ -506,6 +506,8 @@ async function settleMediaItem(itemId: string, error: unknown): Promise<void> {
     await removeQueueItem(itemId);
     return;
   }
+  // Rien à changer (élément seulement revu, état déjà juste) : pas d'écriture.
+  if (!error && item.blocked === left.every((m) => m.blocked)) return;
   await updateQueueItem(itemId, (current) => {
     const remaining = current.media.filter((m) => !m.uploaded);
     return {
@@ -608,20 +610,27 @@ async function runSync(userId: string, includeBlocked: boolean): Promise<SyncRes
   // Ordre : l'élément essayé le moins récemment d'abord. Un fichier qui ne passe
   // pas (vidéo trop lourde pour le signal du moment) se retrouve ainsi en fin de
   // liste au passage suivant, au lieu de retenir tous les autres derrière lui.
-  const withMedia = (await getQueue())
-    .filter((i) => mine(i) && i.catchSynced && i.media.some((m) => isSendable(m, includeBlocked)))
+  //
+  // TOUS les éléments dont la prise est sur le serveur sont revus à chaque
+  // passage, même sans fichier à envoyer : l'app a pu être tuée entre l'envoi
+  // (ou le refus) du dernier fichier et la mise à jour de l'élément. Sans cette
+  // revue, il restait dans la file pour toujours, compté comme « à envoyer ».
+  const syncedItems = (await getQueue())
+    .filter((i) => mine(i) && i.catchSynced)
     .sort((a, b) => (a.lastAttemptAt ?? 0) - (b.lastAttemptAt ?? 0) || a.createdAt - b.createdAt);
 
   let mediaInterrupted = false;
-  for (const queued of withMedia) {
+  for (const queued of syncedItems) {
+    // Réseau qui ne suit pas : inutile d'essayer d'autres fichiers pendant ce passage.
+    if (mediaInterrupted || !queued.media.some((m) => isSendable(m, includeBlocked))) {
+      await settleMediaItem(queued.id, null);
+      continue;
+    }
     const media = await pushMedia(queued.id, userId, includeBlocked);
     result.mediaUploaded += media.uploaded;
     await settleMediaItem(queued.id, media.error);
     if (media.error) result.error = describe(media.error);
-    if (media.outcome === 'network') {
-      mediaInterrupted = true; // le réseau ne suit pas : inutile d'essayer les suivants
-      break;
-    }
+    if (media.outcome === 'network') mediaInterrupted = true;
   }
 
   // ── 3. Météo rétroactive (facultatif ; les prises sont déjà en sécurité) ──

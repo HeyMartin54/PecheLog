@@ -563,6 +563,77 @@ describe('synchronisation : photos et vidéos', () => {
     expect(second).toMatchObject({ status: 'done', mediaUploaded: 1, remaining: 0 });
   });
 
+  it('RÉGRESSION : un élément dont la prise ET tous les médias sont déjà partis est retiré de la file', async () => {
+    // App tuée juste après l'envoi de la dernière photo, avant le retrait de
+    // l'élément : il restait dans la file pour toujours (réessais sans fin).
+    const item = await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    catches().push({ ...item.payload });
+    await updateQueueItem(item.id, (current) => ({
+      ...current,
+      catchSynced: true,
+      media: current.media.map((m) => ({ ...m, uploaded: true })),
+    }));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', remaining: 0, blocked: 0 });
+    expect(await getQueue()).toEqual([]);
+    expect(mockUpload).not.toHaveBeenCalled();
+    expect(server.count('catches', 'insert')).toBe(0);
+  });
+
+  it('RÉGRESSION : un élément synchronisé sans aucun média (fichier disparu) est retiré lui aussi', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    catches().push({ ...item.payload });
+    await updateQueueItem(item.id, { catchSynced: true });
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', remaining: 0 });
+    expect(await getQueue()).toEqual([]);
+  });
+
+  it('RÉGRESSION : un élément dont il ne reste que des fichiers refusés est signalé « bloqué », sans nouvel essai automatique', async () => {
+    // App tuée entre « fichier refusé » et la mise à jour de l'élément : il
+    // comptait comme envoyable (réessais sans fin) sans que rien ne soit tenté.
+    fs.__addFile(PHOTO_1);
+    const item = await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    catches().push({ ...item.payload });
+    await updateQueueItem(item.id, (current) => ({
+      ...current,
+      catchSynced: true,
+      blocked: false,
+      media: current.media.map((m) => ({ ...m, blocked: true, lastError: 'Payload too large' })),
+    }));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', remaining: 1, blocked: 1 });
+    expect(mockUpload).not.toHaveBeenCalled(); // refusé : seulement sur demande
+    const [left] = await getQueue();
+    expect(left.blocked).toBe(true);
+    expect(fs.__hasFile(PHOTO_1)).toBe(true); // le fichier reste sur l'appareil
+  });
+
+  it('un passage interrompu par le réseau règle quand même les éléments déjà complets', async () => {
+    fs.__addFile(PHOTO_1);
+    const done = await enqueueCatch({ payload: payload({ notes: 'complet' }), media: [{ uri: PHOTO_2, type: 'photo' }] });
+    catches().push({ ...done.payload });
+    await updateQueueItem(done.id, (current) => ({
+      ...current,
+      catchSynced: true,
+      lastAttemptAt: Date.now(), // essayé récemment → après l'autre dans l'ordre d'envoi
+      media: current.media.map((m) => ({ ...m, uploaded: true })),
+    }));
+    const stuck = await enqueueCatch({ payload: payload({ notes: 'photo en panne' }), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    mockUpload.mockRejectedValue(new UploadError('Timeout envoi média', 0, true));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'interrupted', remaining: 1 });
+    expect((await getQueue()).map((i) => i.id)).toEqual([stuck.id]);
+  });
+
   it('un média dont la ligne catch_media existe déjà est reconnu comme envoyé', async () => {
     fs.__addFile(PHOTO_1);
     const item = await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
