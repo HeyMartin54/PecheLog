@@ -319,6 +319,44 @@ describe('synchronisation : suppression d\'une prise en attente', () => {
     expect(await getQueue()).toEqual([]);
   });
 
+  it('RÉGRESSION : une prise supprimée PENDANT la recherche de sa météo ne revient pas dans les listes', async () => {
+    // La prise vient d'être confirmée par le serveur. Pendant la recherche de sa
+    // météo (même passage), l'utilisateur la supprime depuis un écran qui la
+    // montrait encore. Avant, la météo écrite ensuite sur le serveur ramenait la
+    // prise dans le magasin, comme une prise ordinaire, jusqu'au passage suivant.
+    const item = await enqueueCatch({
+      payload: payload({ temperature_c: null, wind_speed_kmh: null, wind_direction_deg: null, weather_conditions: null }),
+    });
+    global.fetch = jest.fn(async () => {
+      await discardPendingCatch(item.id, USER); // « Supprimer », pendant la recherche
+      return {
+        ok: true,
+        json: async () => ({
+          hourly: {
+            time: ['2026-06-01T11:00', '2026-06-01T12:00', '2026-06-01T13:00'],
+            temperature_2m: [15, 17.5, 19],
+            windspeed_10m: [5, 12, 9],
+            winddirection_10m: [90, 180, 200],
+            weathercode: [0, 3, 61],
+          },
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    const result = await trySyncOfflineCatches(USER);
+    await sleep(0);
+
+    expect(result.synced).toBe(1); // elle était bien partie…
+    expect(getCatchStoreSnapshot().catches).toEqual([]); // … mais elle ne revient pas
+    expect(server.count('catches', 'update')).toBe(0); // et sa météo n'est pas écrite
+    expect(result.deletionsLeft).toBe(1);
+
+    // La suppression est répercutée au passage suivant, et plus rien ne reste dû
+    const next = await trySyncOfflineCatches(USER);
+    expect(catches()).toHaveLength(0);
+    expect(next).toMatchObject({ deletionsLeft: 0, weatherLeft: 0 });
+  });
+
   it('une réponse perdue puis une suppression : la ligne est retirée du serveur au passage suivant', async () => {
     const item = await enqueueCatch({ payload: payload() });
     server.online = false;
@@ -721,6 +759,44 @@ describe('synchronisation : photos et vidéos', () => {
 
     expect(result).toMatchObject({ status: 'interrupted', remaining: 1 });
     expect((await getQueue()).map((i) => i.id)).toEqual([stuck.id]);
+  });
+
+  describe('un élément déjà complet est retiré sans attendre le réseau', () => {
+    // Retirer un élément dont tout est parti ne demande aucune requête. Avant,
+    // ce retrait venait après l'envoi des prises : si le passage s'arrêtait plus
+    // tôt, l'élément restait compté « à envoyer » (Réglages, alerte de déconnexion).
+    async function completeItemAndWaitingCatch() {
+      const complete = await enqueueCatch({ payload: payload({ notes: 'complet' }), media: [{ uri: PHOTO_2, type: 'photo' }] });
+      catches().push({ ...complete.payload });
+      await updateQueueItem(complete.id, (current) => ({
+        ...current,
+        catchSynced: true,
+        media: current.media.map((m) => ({ ...m, uploaded: true })),
+      }));
+      const waiting = await enqueueCatch({ payload: payload({ notes: 'à envoyer' }) });
+      return waiting;
+    }
+
+    it('le serveur ne répond pas : le passage s\'arrête à la première prise, l\'élément complet est déjà retiré', async () => {
+      const waiting = await completeItemAndWaitingCatch();
+      server.online = false;
+
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(result).toMatchObject({ status: 'interrupted', remaining: 1 });
+      expect((await getQueue()).map((i) => i.id)).toEqual([waiting.id]);
+    });
+
+    it('aucun réseau : retiré aussi, sans la moindre requête', async () => {
+      const waiting = await completeItemAndWaitingCatch();
+      net.__setState({ isConnected: false, isInternetReachable: false });
+
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(result).toMatchObject({ status: 'offline', remaining: 1 });
+      expect((await getQueue()).map((i) => i.id)).toEqual([waiting.id]);
+      expect(server.log).toEqual([]);
+    });
   });
 
   it('un média dont la ligne catch_media existe déjà est reconnu comme envoyé', async () => {

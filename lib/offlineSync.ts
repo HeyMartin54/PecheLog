@@ -211,8 +211,17 @@ export async function requestWeatherBackfill(row: CachedCatch, userId: string): 
   await noteWeatherNeeded(row, userId);
 }
 
+/** La suppression de cette prise attend-elle encore d'être rejouée sur le serveur ? */
+async function isDeletionPending(id: string): Promise<boolean> {
+  return (await readDeletedPending()).some((d) => d.id === id);
+}
+
 /** 'done' : plus rien à faire pour cette prise. 'retry' : à retenter plus tard. */
 async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
+  // Prise supprimée par l'utilisateur (suppression pas encore rejouée sur le
+  // serveur) : plus de météo à chercher.
+  if (await isDeletionPending(task.id)) return 'done';
+
   // La prise a pu recevoir une météo entre-temps (édition manuelle)
   const cached = getCatchById(task.id);
   if (cached && !needsWeather(cached)) return 'done';
@@ -225,6 +234,10 @@ async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
   // ne jamais écrire la météo d'un moment ou d'un lieu qui ne sont plus les siens.
   const current = getCatchById(task.id);
   if (current && (!needsWeather(current) || !sameWeatherRequest(current, task))) return 'done';
+  // … ou SUPPRIMÉE pendant la recherche : sa ligne existe encore sur le serveur
+  // (la suppression y sera rejouée), et écrire sa météo la ramènerait dans les
+  // listes comme une prise ordinaire.
+  if (await isDeletionPending(task.id)) return 'done';
 
   try {
     const { data, error, status } = await bounded((signal) =>
@@ -237,7 +250,8 @@ async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
         .single(),
     );
     if (!error && data) {
-      applyServerCatch(data as unknown as CachedCatch, task.userId);
+      // (supprimée pendant l'écriture : même règle, elle ne doit pas revenir)
+      if (!(await isDeletionPending(task.id))) applyServerCatch(data as unknown as CachedCatch, task.userId);
       return 'done';
     }
     // Prise supprimée entre-temps, refus du serveur… : inutile d'insister.
@@ -297,6 +311,8 @@ export async function discardPendingCatch(id: string, userId: string): Promise<v
   await noteDeletedPending(id, userId);
   await removeQueueItem(id, { deleteMedia: true });
   removeLocalCatch(id);
+  // Sa météo n'est plus à compléter (facultatif : un échec ici ne change rien)
+  await weatherBacklog.update((list) => (list.some((t) => t.id === id) ? list.filter((t) => t.id !== id) : list));
   // Rien n'a été AJOUTÉ à la file : sans cette demande, aucun passage ne serait
   // lancé pour répercuter la suppression.
   requestQueueSync();
@@ -562,6 +578,14 @@ async function runSync(userId: string, includeBlocked: boolean): Promise<SyncRes
       await processWeatherBacklog(userId);
     }
     return Object.assign(result, await countSecondaryWork(userId));
+  }
+
+  // Éléments déjà complets (prise envoyée, plus aucun fichier à envoyer — l'app
+  // a été fermée juste avant leur retrait) : les retirer ne demande AUCUN réseau.
+  // Fait d'abord, pour qu'ils ne restent pas comptés « à envoyer » quand le
+  // passage s'arrête plus bas (pas de réseau, ou réseau qui ne répond pas).
+  for (const complete of queue.filter((i) => i.catchSynced && i.media.every((m) => m.uploaded))) {
+    await removeQueueItem(complete.id);
   }
 
   // Aucun réseau → inutile d'essayer (les éléments restent intacts dans la file)

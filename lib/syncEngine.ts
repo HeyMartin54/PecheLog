@@ -160,10 +160,17 @@ async function runOnce(reason: SyncReason): Promise<EngineResult> {
   // Les prises envoyées à l'instant sont DÉJÀ dans le cache local : inutile de
   // tout retélécharger après chaque prise. Le magasin limite la fréquence, sauf
   // demande explicite de l'utilisateur.
-  try {
-    await refreshCatches({ force: reason === 'manual' });
-  } catch (e) {
-    console.warn('[SyncEngine] Rafraîchissement des prises en erreur', e);
+  // Un RÉESSAI qui n'a rien envoyé ne relit pas la liste : ces passages servent
+  // au travail en retard (jusqu'à six de suite pour une météo ou un voyage), sur
+  // une connexion qui, justement, ne passe pas bien. La liste sera relue au
+  // prochain passage utile ou à l'ouverture d'un écran.
+  const fruitlessRetry = reason === 'retry' && result.synced === 0 && result.mediaUploaded === 0;
+  if (!fruitlessRetry) {
+    try {
+      await refreshCatches({ force: reason === 'manual' });
+    } catch (e) {
+      console.warn('[SyncEngine] Rafraîchissement des prises en erreur', e);
+    }
   }
 
   return { ...result, tripsPending };

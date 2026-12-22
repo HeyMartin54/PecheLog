@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isNetworkError, mayReachNetwork, withTimeout } from '@/lib/net';
+import { requestQueueSync } from '@/lib/offlineQueue';
 import { getSessionUserId, SESSION_MISSING_MESSAGE, supabase } from '@/lib/supabase';
 
 // ─── Voyages : local d'abord, serveur en arrière-plan ────────────────────────
@@ -175,7 +176,18 @@ const readDeletes = (userId: string | null) => readJson<string[]>(scopedKey(TRIP
 
 /** Pousse les changements locaux sans faire attendre l'interface. */
 function pushInBackground(): void {
-  syncLocalTripsToSupabase().catch((e) => console.warn('[TripStorage] push arrière-plan:', e));
+  syncLocalTripsToSupabase()
+    .then((upToDate) => {
+      // L'envoi n'a pas abouti (du réseau, mais rien ne passe ; session à
+      // rafraîchir…) : demander un passage au moteur de synchronisation, qui
+      // réessaiera selon sa séquence. Sans cela, un voyage démarré ou terminé
+      // avec un signal faible attendait un événement extérieur (nouvelle prise,
+      // changement de réseau, retour au premier plan).
+      // (Par l'événement de la file : ce module n'importe pas le moteur, qui
+      // l'importe déjà.)
+      if (!upToDate) requestQueueSync();
+    })
+    .catch((e) => console.warn('[TripStorage] push arrière-plan:', e));
 }
 
 // ─── Lecture locale (instantanée, aucun réseau) ──────────────────────────────

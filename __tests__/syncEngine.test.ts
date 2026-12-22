@@ -310,6 +310,39 @@ describe('moteur de synchronisation : travail secondaire (météo, suppressions)
     expect(getSyncEngineState().lastResult).toMatchObject({ deletionsLeft: 0 });
   });
 
+  it('un réessai qui n\'a rien envoyé ne retélécharge pas la liste des prises', async () => {
+    // Service météo en panne : six réessais en un quart d'heure pour une seule
+    // demande en retard. Chacun relisait toute la liste des prises sur le serveur.
+    global.fetch = jest.fn(() => Promise.reject(new Error('Network request failed'))) as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, weatherLeft: 1 });
+    const readsBefore = server.count('catches', 'select');
+
+    await advance(20 * 60_000); // toute la séquence de réessais
+
+    expect((global.fetch as jest.Mock).mock.calls.length).toBeGreaterThan(3); // les réessais ont bien eu lieu
+    expect(server.count('catches', 'select')).toBe(readsBefore);
+  });
+
+  it('un réessai qui ENVOIE une prise relit la liste, comme avant', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    server.online = false;
+    await enqueueCatch({ payload: payload() });
+    await advance(2000);
+    expect(catches()).toHaveLength(0);
+    const readsBefore = server.count('catches', 'select');
+
+    server.online = true;
+    await advance(40_000); // réessai à 15 s (et lecture espacée de 20 s au plus)
+
+    expect(catches()).toHaveLength(1);
+    expect(server.count('catches', 'select')).toBeGreaterThan(readsBefore);
+  });
+
   it('pour du travail secondaire seul, les réessais s\'arrêtent après la séquence complète (dernier palier deux fois)', async () => {
     const fetchMock = jest.fn(() => Promise.reject(new Error('Network request failed')));
     global.fetch = fetchMock as unknown as typeof fetch;
@@ -446,6 +479,44 @@ describe('moteur de synchronisation : voyages', () => {
 
     expect(trips()).toHaveLength(1);
     expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: false });
+  });
+
+  it('RÉGRESSION : un voyage démarré avec « du réseau mais rien qui passe » est renvoyé tout seul', async () => {
+    // Signal faible : le téléphone se dit connecté, l'envoi fait par le stockage
+    // des voyages au moment du changement échoue. Avant, rien n'était demandé au
+    // moteur : le voyage attendait une nouvelle prise ou un changement de réseau.
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    server.online = false; // connecté, mais le serveur ne répond pas
+
+    await saveActiveTrip(trip('t1'));
+    await advance(2000);
+    expect(trips()).toHaveLength(0);
+    expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: true });
+
+    server.online = true; // le signal revient, sans aucun événement de l'OS
+    await advance(16_000); // 1er réessai automatique à 15 s
+
+    expect(trips()).toHaveLength(1);
+    expect(getSyncEngineState().lastResult).toMatchObject({ tripsPending: false });
+  });
+
+  it('un voyage terminé hors-ligne ne lance aucune requête (le retour du réseau s\'en chargera)', async () => {
+    await setTripStorageUser(USER);
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await saveActiveTrip(trip('t1'));
+    await advance(1000);
+    goOffline();
+    await advance(1000);
+    const requestsBefore = server.log.length;
+
+    await endActiveTrip();
+    await advance(60_000);
+
+    expect(server.log.length).toBe(requestsBefore);
   });
 
   it('les prises partent AVANT les voyages ; la liste des prises est relue en dernier', async () => {
