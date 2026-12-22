@@ -689,6 +689,10 @@ les scripts — en respectant ces règles, quel que soit l'outil :
   par `insert into storage.buckets`. Supprimer une ligne de `storage.objects` par SQL est bloqué (API de stockage seulement).
 - Désigner un compte sans manipuler de courriel : comparer `md5(lower(email))` lu dans `auth.users` à l'empreinte
   calculée localement.
+- **Expo (compilation de l'APK)** : le même environnement « PecheLog » détient un jeton Expo (secret réseau pour
+  `api.expo.dev`, compte de service du compte `nitram54`). Commande, variables et historique des compilations :
+  `HANDOFF.md`, section « Compiler l'APK Android (EAS) ». **Jamais de compilation sans l'accord de l'utilisateur**
+  (quota mensuel).
 - Vérification de bout en bout : l'adresse de l'API du projet (`qgkwbjnqzhcesxtucrvt.supabase.co`) est ouverte sur
   l'environnement « PecheLog ». Avec la clé publique de `lib/supabase.ts`, un appel **anonyme** à une fonction
   réservée répond `42501` (elle est connue de l'API et refusée) ; une fonction absente du cache de l'API répond

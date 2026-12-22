@@ -272,6 +272,13 @@ s'installe **par-dessus** l'app existante, données locales conservées.
   (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/662669be-716c-4494-95d1-9e3d0e82cf50).
   Il contient les corrections de la deuxième revue, **pas celles de la troisième**.
   Le fichier APK expire le 5 janvier 2027.
+- Compilation du commit `3eb15a6` (22 décembre, branche réunie `claude/youthful-lovelace-nv8sy5`, accord de
+  l'utilisateur) : build `2ecc385e-e838-4cdf-b88a-bf280cb6d101`, réussi en 14 minutes
+  (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/2ecc385e-e838-4cdf-b88a-bf280cb6d101).
+  Il contient la refonte hors-ligne jusqu'à `2584f83`, le catalogue commun de leurres (Phase 1) et les photos
+  de prises par adresses signées. Il ne contient **ni** les corrections de la troisième revue **ni** le commit
+  `873c072` (écritures du cache des leurres faites l'une après l'autre). Le fichier APK expire le 5 janvier 2027.
+- Le même jeton Expo est aussi enregistré sur l'environnement cloud « PecheLog » (celui de la branche réunie).
 - Ne pas lancer une nouvelle compilation sans l'accord de l'utilisateur (son quota EAS).
 
 ## Reste à faire
