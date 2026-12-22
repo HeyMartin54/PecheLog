@@ -776,3 +776,37 @@ describe('détail : la météo affichée est celle du lieu et du moment de la pr
     expect(savedRow()).toMatchObject({ temperature_c: 30, weather_conditions: 'Ensoleillé' });
   });
 });
+
+// ─── Profondeur saisie avec une virgule ──────────────────────────────────────
+
+describe('détail : profondeur en mode édition', () => {
+  const savedRow = () => server.rows('catches')[0] as Record<string, unknown>;
+
+  /** Ouvre l'édition d'une prise à 10 pi de profondeur et remplace la valeur du champ. */
+  async function editDepth(typed: string) {
+    await seedSyncedCatch({ depth_meters: 3.048 });
+    const r = await renderDetail();
+    await press(r, 'detail.edit');
+    const field = r.root.findAll((n) => n.type === TextInput && n.props.value === '10.0')[0];
+    await act(async () => { field.props.onChangeText(typed); });
+    await press(r, 'detail.save');
+    await flush();
+    return r;
+  }
+
+  it('RÉGRESSION : « 12,5 » (virgule du clavier français) est enregistré comme 12,5 pi, pas 12', async () => {
+    await editDepth('12,5');
+    expect(savedRow().depth_meters).toBeCloseTo(12.5 * 0.3048, 6);
+  });
+
+  it('avec un point, rien ne change', async () => {
+    await editDepth('12.5');
+    expect(savedRow().depth_meters).toBeCloseTo(12.5 * 0.3048, 6);
+  });
+
+  it('une saisie qui n\'est pas un nombre est ignorée : pas de profondeur, et pas de « NaN » à l\'écran', async () => {
+    const r = await editDepth(',');
+    expect(savedRow().depth_meters).toBeNull();
+    expect(textOf(r.root)).not.toContain('NaN');
+  });
+});

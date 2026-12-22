@@ -504,11 +504,15 @@ export default function CatchDetailScreen() {
 
     setSaving(true);
     try {
+      // Saisie en pieds. Le clavier numérique français propose la virgule :
+      // sans la remplacer, « 12,5 » était enregistré comme 12. Une saisie qui
+      // n'est pas un nombre est ignorée (pas de profondeur).
+      const depthFeet = parseFloat(depthMeters.replace(',', '.'));
       const updates = {
         species: species.trim(),
         lure: lure.trim() || null,
         lake_name: lakeName.trim() || null,
-        depth_meters: depthMeters !== '' ? parseFloat(depthMeters) * 0.3048 : null,
+        depth_meters: Number.isFinite(depthFeet) ? depthFeet * 0.3048 : null,
         size_category: sizeMode === 'approx' ? sizeCategory : null,
         weight_lbs:
           sizeMode === 'measures' && weightLbs !== ''
