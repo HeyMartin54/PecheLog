@@ -34,6 +34,7 @@ import {
 } from '@/components/MarkerIconFactory';
 import { useCatches } from '@/lib/hooks/useCatches';
 import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
+import { pickAndroid } from '@/lib/androidDateTimePicker';
 import { getPositionSafe } from '@/lib/locationSafe';
 import {
   clusterCatches,
@@ -783,6 +784,25 @@ export default function MapScreen() {
 
   const { icons: markerIcons, renderer: markerIconRenderer } = useMarkerIcons(markerSpecs);
 
+  // ─── Filtre de dates : ouverture du sélecteur ──────────────────────────────
+  // Android : le composant <DateTimePicker> rouvre son dialogue à chaque rendu
+  // de l'écran (prise reçue, synchronisation, icône capturée…) et le dialogue
+  // déjà affiché revient alors à sa date de départ : le jour que le pêcheur
+  // vient de toucher est effacé. Le dialogue est donc ouvert UNE fois, par un
+  // appel. iOS garde le composant (sélecteur intégré à l'écran).
+  const openDatePicker = (which: 'from' | 'to') => {
+    if (Platform.OS !== 'android') {
+      setShowDatePicker(which);
+      return;
+    }
+    const current = which === 'from' ? filters.dateFrom : filters.dateTo;
+    pickAndroid('date', current ?? new Date()).then((picked) => {
+      if (!picked) return; // Annuler : rien ne change
+      if (which === 'from') setFilters((f) => ({ ...f, dateFrom: startOfLocalDay(picked) }));
+      else setFilters((f) => ({ ...f, dateTo: startOfLocalDay(picked) }));
+    });
+  };
+
   // ─── Panneau de filtre ─────────────────────────────────────────────────────
 
   const FilterPanelContent = () => {
@@ -993,7 +1013,7 @@ export default function MapScreen() {
           <View style={styles.dateRow}>
             <TouchableOpacity
               style={[styles.dateBtn, filters.dateFrom && styles.dateBtnActive]}
-              onPress={() => setShowDatePicker('from')}
+              onPress={() => openDatePicker('from')}
               activeOpacity={0.8}
             >
               <Text style={styles.dateBtnLabel}>{t('map.from')}</Text>
@@ -1004,7 +1024,7 @@ export default function MapScreen() {
             <Text style={styles.dateSep}>→</Text>
             <TouchableOpacity
               style={[styles.dateBtn, filters.dateTo && styles.dateBtnActive]}
-              onPress={() => setShowDatePicker('to')}
+              onPress={() => openDatePicker('to')}
               activeOpacity={0.8}
             >
               <Text style={styles.dateBtnLabel}>{t('map.to')}</Text>
@@ -1022,7 +1042,7 @@ export default function MapScreen() {
               </TouchableOpacity>
             )}
           </View>
-          {showDatePicker && (
+          {showDatePicker && Platform.OS !== 'android' && (
             <DateTimePicker
               value={showDatePicker === 'from' ? (filters.dateFrom ?? new Date()) : (filters.dateTo ?? new Date())}
               mode="date"

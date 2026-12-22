@@ -54,11 +54,16 @@ jest.mock('react-native-safe-area-context', () => ({
 }));
 // Sélecteur de date natif : on garde ses props pour simuler « OK » et « Annuler »
 const mockDatePicker: { props: Record<string, any> | null } = { props: null };
+// Android : le dialogue est ouvert par un appel ; on retient chaque ouverture
+const mockAndroidPicker: { opened: Record<string, any>[] } = { opened: [] };
 jest.mock('@react-native-community/datetimepicker', () => ({
   __esModule: true,
   default: (props: Record<string, any>) => {
     mockDatePicker.props = props;
     return null;
+  },
+  DateTimePickerAndroid: {
+    open: (args: Record<string, any>) => { mockAndroidPicker.opened.push(args); },
   },
 }));
 
@@ -242,6 +247,7 @@ beforeEach(async () => {
   mockMapApi.animateToRegion.mockClear();
   mockPush.mockClear();
   mockDatePicker.props = null;
+  mockAndroidPicker.opened.length = 0;
   mockMarkerLog.length = 0;
   Object.assign(mockViewShot, { fails: false, calls: 0 });
   Object.assign(mockLocation, {
@@ -547,6 +553,68 @@ describe('carte native : filtre de dates', () => {
     expect(markers(r)).toHaveLength(2); // 1er et 2 juin
     expect(markerAt(r, 46.9437)).toBeDefined();
     expect(markerAt(r, 46.9450)).toBeUndefined(); // 3 juin
+  });
+
+  // Android : le composant <DateTimePicker> rouvrait le dialogue à chaque rendu
+  // de l'écran, et le dialogue déjà affiché revenait à sa date de départ. Le
+  // dialogue natif ne peut pas être exécuté ici : on vérifie qu'il est ouvert
+  // par UN appel, et que rien ne lui est renvoyé ensuite.
+  describe('Android', () => {
+    const RNPlatform = jest.requireActual('react-native').Platform as { OS: string };
+    beforeEach(() => { RNPlatform.OS = 'android'; });
+    afterEach(() => { RNPlatform.OS = 'ios'; });
+
+    it('RÉGRESSION : le calendrier est ouvert UNE fois, par un appel ; un nouveau rendu de l\'écran ne le touche plus (avant : le jour touché était effacé)', async () => {
+      const r = await renderMap();
+      await zoomIn();
+      await pressText(r, 'map.dates');
+      await pressText(r, 'map.from');
+
+      expect(mockAndroidPicker.opened).toHaveLength(1);
+      expect(mockAndroidPicker.opened[0].mode).toBe('date');
+      expect(mockDatePicker.props).toBeNull(); // le composant n'est plus rendu sur Android
+
+      // Pendant que le calendrier est ouvert, l'écran est redessiné (nouvelle prise, synchronisation…)
+      await act(async () => { await enqueueCatch({ payload: payload(46.9440, -71.3870) }); });
+      await flush();
+      expect(markers(r)).toHaveLength(5);
+      expect(mockAndroidPicker.opened).toHaveLength(1);
+      expect(mockDatePicker.props).toBeNull();
+
+      // OK sur le 2 juin (le dialogue garde l'heure courante) : filtre depuis le début de cette journée
+      await act(async () => { mockAndroidPicker.opened[0].onChange({ type: 'set' }, new Date(2026, 5, 2, 23, 30)); });
+      expect(markerAt(r, 46.9412)).toBeUndefined(); // 1er juin : écartée
+      expect(markerAt(r, 46.9437)).toBeDefined(); // 2 juin : gardée
+      expect(markers(r)).toHaveLength(4);
+    });
+
+    it('ANNULER ne change rien (Android rappelle pourtant avec la date de départ)', async () => {
+      const r = await renderMap();
+      await zoomIn();
+      await pressText(r, 'map.dates');
+      await pressText(r, 'map.from');
+
+      const [opened] = mockAndroidPicker.opened;
+      await act(async () => { opened.onChange({ type: 'dismissed' }, opened.value); });
+
+      expect(markers(r)).toHaveLength(4);
+      expect(texts(r)).not.toContain('map.result');
+    });
+
+    it('« au » : le calendrier s\'ouvre sur la date déjà choisie, et la journée entière est incluse', async () => {
+      const r = await renderMap();
+      await zoomIn();
+      await pressText(r, 'map.dates');
+      await pressText(r, 'map.to');
+      await act(async () => { mockAndroidPicker.opened[0].onChange({ type: 'set' }, new Date(2026, 5, 2, 0, 5)); });
+
+      expect(markers(r)).toHaveLength(2); // 1er et 2 juin
+      expect(markerAt(r, 46.9450)).toBeUndefined(); // 3 juin
+
+      await pressText(r, 'map.to');
+      expect(mockAndroidPicker.opened).toHaveLength(2);
+      expect(mockAndroidPicker.opened[1].value).toEqual(new Date(2026, 5, 2, 0, 0));
+    });
   });
 });
 
