@@ -129,7 +129,7 @@ jest.mock('react-native-maps', () => {
       View,
       {
         testID: 'map-marker', coordinate: props.coordinate, onPress: props.onPress,
-        image: props.image, anchor: props.anchor,
+        image: props.image, anchor: props.anchor, pinColor: props.pinColor,
       },
       props.children,
     );
@@ -140,6 +140,7 @@ jest.mock('react-native-maps', () => {
 // ─── Imports testés (après les simulations) ──────────────────────────────────
 
 import MapScreen from '@/app/(tabs)/map';
+import { markerSettings } from '@/components/MarkerIconFactory';
 import { saveCatchesCache, type CachedCatch } from '@/lib/catchCache';
 import { resetCatchStoreForTests } from '@/lib/catchStore';
 import { enqueueCatch } from '@/lib/offlineQueue';
@@ -516,6 +517,29 @@ describe('carte native : ouvrir un groupe de prises', () => {
     expect(texts(r)).not.toContain('map.stackPosition');
   });
 
+  it('une série d\'appuis rapprochés, même longue, ne montre pas la fiche : le délai repart du dernier appui', async () => {
+    // Avant : le délai était compté depuis le PREMIER appui. Quatre appuis à
+    // 0,4 s d'intervalle (téléphone lent à réagir) affichaient la fiche alors
+    // que le groupe était en train de s'ouvrir.
+    await twoCatchesOnOneSpot();
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(46.94, -71.39, 0.5, 0.4);
+    mockMapApi.animateToRegion.mockClear();
+    const realNow = Date.now;
+    let clock = realNow();
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    for (let tap = 0; tap < 4; tap++) {
+      await tapGroup(r);
+      clock += 400;
+    }
+    nowSpy.mockRestore();
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(4);
+    expect(texts(r)).not.toContain('map.stackPosition');
+  });
+
   it('un groupe qui s\'est ouvert, puis reformé en reculant, zoome de nouveau quand on le touche', async () => {
     await twoCatchesOnOneSpot();
     const r = await renderMap();
@@ -882,7 +906,7 @@ function expectPinFitsBox(views: Record<string, any>[], pixelRatio: number) {
   expect(pin.width).toBeGreaterThan(side / 2); // et elle reste bien visible
 }
 
-describe('carte native Android : marqueurs', () => {
+describe('carte native Android : réglage par défaut (épingles en vue custom)', () => {
   const RNPlatform = jest.requireActual('react-native').Platform as { OS: string };
 
   beforeEach(() => {
@@ -890,6 +914,52 @@ describe('carte native Android : marqueurs', () => {
     RNPlatform.OS = 'android';
   });
   afterEach(() => { RNPlatform.OS = 'ios'; });
+
+  it.each([2.625, 3, 3.5, 4])(
+    'RÉGRESSION : une prise seule garde son épingle en vue custom, tenue dans les 100 px ; aucune image n\'est demandée pour elle (densité %s)',
+    async (pixelRatio) => {
+      jest.spyOn(PixelRatio, 'get').mockReturnValue(pixelRatio);
+      const r = await renderMap();
+      await zoomIn();
+      mockViewShot.calls = 0;
+      await captureIcons(r);
+
+      expect(mockViewShot.calls).toBe(0); // quatre prises seules : rien à capturer
+      const shown = markers(r);
+      expect(shown).toHaveLength(4);
+      for (const marker of shown) {
+        expect(marker.props.image).toBeUndefined();
+        expect(marker.props.anchor).toEqual({ x: 0.5, y: 1 });
+        expectPinFitsBox(viewsIn(marker), pixelRatio);
+      }
+      await act(async () => { markerAt(r, 46.9425)?.props.onPress({ stopPropagation: () => undefined }); });
+      expect(texts(r)).toContain('Brochet');
+    },
+  );
+
+  it('la pastille d\'un groupe porte la teinte de son espèce : l\'épingle par défaut de la carte, visible le temps de décoder l\'image, n\'est pas rouge', async () => {
+    const r = await renderMap();
+    await captureIcons(r);
+
+    const [group] = markers(r);
+    expect(group.props.image?.uri).toMatch(/^data:image\/png/);
+    expect(typeof group.props.pinColor).toBe('string');
+    expect(group.props.pinColor).toMatch(/^#|^rgb/);
+  });
+});
+
+describe('carte native Android : épingles dessinées par une image (réglage optionnel)', () => {
+  const RNPlatform = jest.requireActual('react-native').Platform as { OS: string };
+
+  beforeEach(() => {
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    RNPlatform.OS = 'android';
+    markerSettings.androidPinsAsImages = true;
+  });
+  afterEach(() => {
+    RNPlatform.OS = 'ios';
+    markerSettings.androidPinsAsImages = false;
+  });
 
   it('RÉGRESSION : une prise seule est dessinée par une IMAGE, ancrée à sa pointe (avant : vue custom coupée à 100 px)', async () => {
     const r = await renderMap();
@@ -903,6 +973,7 @@ describe('carte native Android : marqueurs', () => {
       expect(viewsIn(marker)).toHaveLength(0); // aucune vue custom à dessiner par la carte
       expect(marker.props.anchor.x).toBe(0.5);
       expect(marker.props.anchor.y).toBeCloseTo(46 / 48); // pointe de l'épingle de l'image
+      expect(typeof marker.props.pinColor).toBe('string'); // teinte de l'épingle éphémère par défaut
     }
     // Toucher l'image ouvre toujours la fiche de la prise
     await act(async () => { markerAt(r, 46.9425)?.props.onPress({ stopPropagation: () => undefined }); });
@@ -1017,6 +1088,7 @@ describe('carte native iOS : marqueurs inchangés', () => {
     await captureIcons(r);
     expect(markers(r)).toHaveLength(1);
     expect(markers(r)[0].props.image?.uri).toMatch(/^data:image\/png/); // le groupe
+    expect(markers(r)[0].props.pinColor).toBeUndefined(); // la teinte n'est ajoutée que sur Android
 
     await zoomIn();
     await captureIcons(r);

@@ -31,6 +31,7 @@ import {
   CLUSTER_ANCHOR,
   PIN_ANCHOR,
   type MarkerSpec,
+  markerSettings,
 } from '@/components/MarkerIconFactory';
 import { useCatches } from '@/lib/hooks/useCatches';
 import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
@@ -160,10 +161,18 @@ function TrackedMarker({ children, ...props }: ComponentProps<typeof Marker>) {
 
 // ─── Vues custom des marqueurs ────────────────────────────────────────────────
 // Android dessine toute vue custom d'un marqueur dans un bitmap de 100 x 100
-// pixels (voir MarkerIconFactory). Une prise seule y est donc dessinée par une
-// IMAGE, comme les groupes ; mettre cette constante à false revient à l'épingle
-// en vue custom partout.
-const ANDROID_PINS_AS_IMAGES = true;
+// pixels (voir MarkerIconFactory). L'épingle d'une prise seule est donc dessinée
+// dans un carré de 100 pixels exactement (PinView) : plus rien n'est coupé, et
+// sa pointe tombe sur la position. Elle peut aussi être dessinée par une IMAGE,
+// comme les groupes : voir `markerSettings.androidPinsAsImages`.
+
+/**
+ * Android : tant que l'image d'un marqueur n'est pas décodée (la première fois
+ * pour chaque image), la carte dessine son épingle par défaut — ROUGE. Avec
+ * `pinColor`, cette épingle éphémère prend la teinte de l'espèce. Sans effet
+ * une fois l'image affichée. iOS : rien n'est ajouté (aucun changement).
+ */
+const androidHue = (color: string) => (Platform.OS === 'android' ? { pinColor: color } : null);
 
 const PIN_SIZE = 26;
 const PIN_DOT_SIZE = 8;
@@ -759,8 +768,13 @@ export default function MapScreen() {
       } else if (Date.now() - previous.at >= SAME_GROUP_RETAP_MS) {
         setSelection({ ids: sortByRecent(cluster.catches).map((c) => c.id), index: 0 });
         return;
+      } else {
+        // Appui répété avant ce délai : la caméra est encore en route, on
+        // redemande — et le délai repart de CET appui. Sinon une série d'appuis
+        // rapprochés finissait par afficher la fiche alors que le groupe était
+        // en train de s'ouvrir.
+        previous.at = Date.now();
       }
-      // (appui répété avant ce délai : la caméra est encore en route, on redemande)
       moveCamera(region, 400);
     }
   }, [mapDeltas.lat, moveCamera]);
@@ -796,7 +810,7 @@ export default function MapScreen() {
     [getColor],
   );
 
-  const pinsAsImages = ANDROID_PINS_AS_IMAGES && Platform.OS === 'android';
+  const pinsAsImages = markerSettings.androidPinsAsImages && Platform.OS === 'android';
 
   const markerSpecs = useMemo<MarkerSpec[]>(() => {
     const seen = new Set<string>();
@@ -1245,6 +1259,7 @@ export default function MapScreen() {
                   tracksViewChanges={false}
                   onPress={selectCatch}
                   image={{ uri: pinUri }}
+                  {...androidHue(pinColor)}
                 />
               );
             }
@@ -1299,6 +1314,7 @@ export default function MapScreen() {
               tracksViewChanges={false}
               onPress={zoomToCluster}
               image={{ uri }}
+              {...androidHue(clusterColor)}
             />
           );
         })}

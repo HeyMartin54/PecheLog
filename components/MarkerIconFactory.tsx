@@ -18,6 +18,21 @@ import { captureRef } from 'react-native-view-shot';
 // (pinColor natif les approximerait à une teinte standard sur Android).
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Android, prise seule : vue custom (défaut) ou IMAGE ?
+ *
+ * Par défaut l'épingle d'une prise reste une vue custom, dessinée dans un carré
+ * de 100 pixels (voir `androidMarkerBox`) : même aspect qu'avant, plus rien de
+ * coupé, taille d'origine jusqu'à une densité d'écran d'environ 3,2 (un peu plus
+ * petite au-delà).
+ *
+ * `androidPinsAsImages: true` la fait dessiner par une image PNG, comme les
+ * groupes : taille exacte sur tous les écrans, mais la carte montre un instant
+ * son épingle par défaut la première fois qu'une couleur apparaît, le temps de
+ * décoder l'image. À n'activer qu'après essai sur un téléphone.
+ */
+export const markerSettings = { androidPinsAsImages: false };
+
 export type MarkerSpec =
   | { kind: 'pin'; sig: string; color: string }
   | {
