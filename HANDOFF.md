@@ -6,10 +6,10 @@
 
 ## ⚠️ Fusion du 22 décembre 2026 avec le catalogue commun de leurres
 
-La branche `claude/youthful-lovelace-nv8sy5` réunit maintenant **ce chantier** (jusqu'au commit `7f5c212`)
+La branche `claude/youthful-lovelace-nv8sy5` réunit maintenant **ce chantier en entier** (jusqu'à son dernier
+commit `3ae91be`, corrections de la troisième revue comprises — seconde fusion : commit `eeea47d`)
 **et le catalogue commun de leurres** (Phase 1, décrit dans `CLAUDE.md`, section « 🪝 Leurres »). C'est elle
-qui sert à compiler l'APK. Toute correction faite ensuite sur `claude/affectionate-curie-utsmwc` devra y être
-fusionnée (ou être faite directement dessus).
+qui sert à compiler l'APK. `claude/affectionate-curie-utsmwc` est figée : toute suite se fait sur la branche réunie.
 
 Ce qui a changé pour ce chantier dans la fusion :
 
@@ -30,11 +30,20 @@ Ce qui a changé pour ce chantier dans la fusion :
   s'afficher. **Corrigé dans cette branche** : adresses signées (`lib/catchMedia.ts`,
   `lib/hooks/useCatchMediaUrls.ts`), le bucket reste privé. À relire avec le constat R-C2 (photos du détail).
 - Gardes de navigation (`login`, `(tabs)/_layout`) : la version de ce chantier a été gardée telle quelle.
-- Vérifications faites sur la branche réunie (22 décembre 2026, après fusion aussi du commit `2584f83`) :
-  `npx tsc --noEmit` (seule l'erreur antérieure d'`ExternalLink.tsx`) ; `npm test` : **19 fichiers, 303 tests
+- Vérifications faites sur la branche réunie après la SECONDE fusion (commit `eeea47d`, 22 décembre 2026) :
+  `npx tsc --noEmit` (seule l'erreur antérieure d'`ExternalLink.tsx`) ; `npm test` : **25 fichiers, 479 tests
   réussis** ; `e2e/offline-scenario.mjs` : **25 vérifications sur 25** ; exports web et Android réussis ; scénario
   navigateur des leurres contre un vrai PostgreSQL + PostgREST (hors dépôt) : 158 vérifications sur 158, dont
   « créer un leurre hors-ligne → envoyé au retour du réseau, sans doublon ». Rien n'a été vérifié sur un appareil.
+- Ce que la seconde fusion a tranché (les deux points « à reprendre sur le code combiné » de la note de portage) :
+  - **R-L1** : le formulaire de leurre se réarme dès que l'enregistrement rend la main (`finally`), l'écran le
+    ferme en cas de succès et le garde ouvert, avec sa saisie, en cas d'échec ; `createLure` rend la main dès que
+    le leurre existe (la photo part ensuite) ; les écritures du cache des leurres passent par une seule file
+    (`lib/lureStorage.ts`), dans l'ordre.
+  - **Leurres créés hors-ligne** : poussés par le moteur à CHAQUE passage, comme les voyages
+    (`EngineResult.luresPending`, travail secondaire réessayé tant qu'il en reste).
+  - **Photos du détail d'une prise** : la version du serveur s'affiche par son adresse signée ; tant que cette
+    adresse n'est pas connue (elle se demande au serveur), le fichier local de la file sert de repli.
 - **Piège rencontré** : `npx expo export` réutilise le cache de Metro même quand `EXPO_PUBLIC_SUPABASE_URL` change.
   Après un export sans la variable, l'export « faux serveur » gardait l'adresse réelle (l'app restait sur l'écran de
   connexion, 3 vérifications sur 25). Ajouter `--clear` à la commande d'export du scénario navigateur.
@@ -356,9 +365,10 @@ s'installe **par-dessus** l'app existante, données locales conservées.
 
 ## Reste à faire
 
-0. **Fusionner une seconde fois cette branche** dans la branche combinée (voir la note de
-   portage), y reprendre R-L1 et l'envoi des leurres par le moteur, puis **compiler un
-   seul APK** depuis la branche combinée (avec l'accord de l'utilisateur).
+0. ~~Fusionner une seconde fois cette branche dans la branche combinée~~ — **fait** (commit `eeea47d`, voir
+   le haut de ce fichier). Reste : **compiler un APK depuis la branche combinée**, avec l'accord de
+   l'utilisateur (l'APK `2ecc385e` date d'avant cette seconde fusion : il n'a pas les corrections de la
+   troisième revue).
 1. **Tester sur un téléphone** (l'APK `662669be` suffit pour les trois premiers points ;
    sur Android, lever le mode avion depuis le volet des réglages rapides, l'app restant
    affichée, ou revenir dans l'app : voir R-S5), en priorité :
