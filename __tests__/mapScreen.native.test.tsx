@@ -570,6 +570,55 @@ describe('carte native : ma position', () => {
     expect(mockMapProps.current.showsUserLocation).toBe(true);
   });
 
+  it('RÉGRESSION : en vue rapprochée, le zoom est gardé tel quel (avant : la carte reculait à chaque appui)', async () => {
+    const r = await renderMap();
+    await flush(400);
+    // Téléphone tenu à la verticale : la vue est plus haute que large (en degrés)
+    await showRegion(46.9431, -71.3881, 0.004, 0.0029);
+    mockMapApi.animateToRegion.mockClear();
+
+    await pressLabel(r, 'map.locateMe');
+    await flush();
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(1);
+    const [first] = mockMapApi.animateToRegion.mock.calls[0];
+    // Seul le centre change : demander une largeur égale à la hauteur obligeait la carte à reculer
+    expect(first).toEqual({ latitude: 46.8139, longitude: -71.2080, latitudeDelta: 0.004, longitudeDelta: 0.0029 });
+
+    // La carte arrive et rapporte la vue demandée : un second appui ne recule pas non plus
+    await showRegion(first.latitude, first.longitude, first.latitudeDelta, first.longitudeDelta);
+    await pressLabel(r, 'map.locateMe');
+    await flush();
+    expect(mockMapApi.animateToRegion.mock.calls[1][0]).toEqual(first);
+  });
+
+  it('en vue large, la carte se rapproche en gardant les proportions de l\'écran', async () => {
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(47.5, -71.5, 2, 1.46);
+    mockMapApi.animateToRegion.mockClear();
+
+    await pressLabel(r, 'map.locateMe');
+    await flush();
+
+    const [region] = mockMapApi.animateToRegion.mock.calls[0];
+    expect(region.latitudeDelta).toBeCloseTo(0.02, 10);
+    expect(region.longitudeDelta).toBeCloseTo(0.0146, 10);
+  });
+
+  it('une région inutilisable rapportée par la carte ne donne pas une vue de taille nulle', async () => {
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(0, 0, 0, 0);
+    mockMapApi.animateToRegion.mockClear();
+
+    await pressLabel(r, 'map.locateMe');
+    await flush();
+
+    const [region] = mockMapApi.animateToRegion.mock.calls[0];
+    expect(region).toMatchObject({ latitudeDelta: 0.02, longitudeDelta: 0.02 });
+  });
+
   it('demande la permission au premier appui, puis affiche le point bleu', async () => {
     mockLocation.permission = 'undetermined';
     const r = await renderMap();

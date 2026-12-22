@@ -105,6 +105,9 @@ const EMPTY_FILTERS: FilterState = { species: [], lures: [], dateFrom: null, dat
 
 const WEATHER_OPTIONS = ['☀️ Ensoleillé', '⛅ Nuageux', '🌧️ Pluie', '💨 Vent', '❄️ Froid'];
 
+/** Hauteur (en degrés) de la vue « autour de moi » du bouton « Ma position ». */
+const LOCATE_ME_DELTA = 0.02;
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 
@@ -350,15 +353,33 @@ export default function MapScreen() {
         Alert.alert(t('map.locationUnavailableTitle'), t('map.locationUnavailableBody'));
         return;
       }
-      // On garde le zoom courant s'il est déjà plus serré qu'une vue « autour de moi »
+      // On garde le zoom courant s'il est déjà plus serré qu'une vue « autour de moi ».
+      // La hauteur et la largeur de la vue (en degrés) ne sont PAS égales : sur un
+      // téléphone vertical, demander une largeur égale à la hauteur obligeait la
+      // carte à reculer d'un tiers à chaque appui. Vue déjà serrée : mêmes
+      // dimensions que la vue rapportée par la carte, seul le centre change.
+      // Sinon : hauteur par défaut, largeur dans la proportion de la vue.
       const current = lastRegionRef.current;
-      const delta = current ? Math.min(current.latitudeDelta, 0.02) : 0.02;
+      const usable =
+        current != null &&
+        Number.isFinite(current.latitudeDelta) && current.latitudeDelta > 0 &&
+        Number.isFinite(current.longitudeDelta) && current.longitudeDelta > 0;
+      let latitudeDelta = LOCATE_ME_DELTA;
+      let longitudeDelta = LOCATE_ME_DELTA;
+      if (current && usable) {
+        if (current.latitudeDelta <= LOCATE_ME_DELTA) {
+          latitudeDelta = current.latitudeDelta;
+          longitudeDelta = current.longitudeDelta;
+        } else {
+          longitudeDelta = (LOCATE_ME_DELTA * current.longitudeDelta) / current.latitudeDelta;
+        }
+      }
       moveCamera(
         {
           latitude: position.coords.latitude,
           longitude: position.coords.longitude,
-          latitudeDelta: delta,
-          longitudeDelta: delta,
+          latitudeDelta,
+          longitudeDelta,
         },
         600,
       );
