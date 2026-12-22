@@ -21,7 +21,10 @@ import { syncLocalTripsToSupabase } from '@/lib/tripStorage';
 //   • quand une prise est ajoutée à la file ;
 //   • quand la session utilisateur devient disponible ;
 //   • et, tant qu'il reste quelque chose à envoyer, à intervalles croissants
-//     (15 s → 30 s → 1 min → 2 min → 5 min).
+//     (15 s → 30 s → 1 min → 2 min → 5 min) ;
+//   • de même quand il ne reste que du travail SECONDAIRE (météo à compléter,
+//     suppression à répercuter), mais pour une séquence seulement : on ne
+//     sonde pas indéfiniment pour quelque chose qui peut ne jamais aboutir.
 //
 // La présence d'un réseau suffit pour tenter : chaque requête a son timeout.
 
@@ -38,6 +41,13 @@ export type SyncEngineState = {
 };
 
 const RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000];
+/**
+ * Réessais accordés quand il ne reste QUE du travail secondaire : la séquence
+ * entière, son dernier palier deux fois. Ensuite on attend un déclencheur
+ * extérieur (réseau, premier plan, nouvelle prise, session, demande manuelle),
+ * qui repart du premier palier.
+ */
+const MAX_SECONDARY_RETRIES = RETRY_DELAYS_MS.length + 1;
 const DEBOUNCE_MS = 400;
 
 let sessionUserId: string | null = null;
@@ -76,6 +86,11 @@ export function getSyncEngineState(): SyncEngineState {
 
 function clearRetry(): void {
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+}
+
+/** Reste-t-il du travail hors file des prises après ce passage ? */
+function hasSecondaryWork(result: EngineResult): boolean {
+  return result.weatherLeft + result.deletionsLeft > 0;
 }
 
 function scheduleRetry(): void {
@@ -162,6 +177,10 @@ function run(reason: SyncReason): Promise<EngineResult> {
         requestSync(next);
       } else if (started && result.remaining - result.blocked > 0) {
         // Il reste des éléments envoyables : nouvel essai automatique.
+        scheduleRetry();
+      } else if (started && hasSecondaryWork(result) && retryIndex < MAX_SECONDARY_RETRIES) {
+        // Plus rien d'envoyable dans la file, mais du travail secondaire reste dû.
+        // Avant, rien ne le relançait : il attendait un événement extérieur.
         scheduleRetry();
       }
       return result;

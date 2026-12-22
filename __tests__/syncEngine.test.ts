@@ -236,6 +236,138 @@ describe('moteur de synchronisation : suppression d\'une prise en attente', () =
   });
 });
 
+describe('moteur de synchronisation : travail secondaire (météo, suppressions)', () => {
+  const noWeather = { temperature_c: null, wind_speed_kmh: null, wind_direction_deg: null, weather_conditions: null };
+  const openMeteo = {
+    hourly: {
+      time: ['2026-06-01T11:00', '2026-06-01T12:00', '2026-06-01T13:00'],
+      temperature_2m: [15, 17.5, 19],
+      windspeed_10m: [5, 12, 9],
+      winddirection_10m: [90, 180, 200],
+      weathercode: [0, 3, 61],
+    },
+  };
+  const realFetch = global.fetch;
+  afterEach(() => { global.fetch = realFetch; });
+
+  it('RÉGRESSION : la météo qui n\'a pas pu être complétée est redemandée toute seule, file vide', async () => {
+    // Avant : la prise partie, plus rien dans la file → aucun réessai programmé.
+    // La météo n'était retentée qu'au prochain événement (réseau, premier plan…).
+    global.fetch = jest.fn(() => Promise.reject(new Error('Network request failed'))) as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(catches()).toHaveLength(1);
+    expect(await getQueue()).toEqual([]);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, weatherLeft: 1 });
+
+    global.fetch = jest.fn(async () => ({ ok: true, json: async () => openMeteo })) as unknown as typeof fetch;
+    await advance(16_000); // 1er réessai automatique à 15 s
+
+    expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+    expect(getSyncEngineState().lastResult).toMatchObject({ weatherLeft: 0 });
+  });
+
+  it('RÉGRESSION : une suppression qui n\'a pas pu être répercutée est rejouée toute seule', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    const item = await enqueueCatch({ payload: payload() });
+    await advance(1000);
+    catches().push({ ...item.payload }); // la ligne est en fait sur le serveur
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    server.online = false;
+    await advance(1000);
+
+    await discardPendingCatch(item.id, USER);
+    await advance(1000); // la suppression distante échoue (réseau)
+    expect(catches()).toHaveLength(1);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 0, deletionsLeft: 1 });
+
+    server.online = true; // le signal revient, sans que l'OS ne prévienne
+    await advance(16_000);
+
+    expect(catches()).toHaveLength(0);
+    expect(getSyncEngineState().lastResult).toMatchObject({ deletionsLeft: 0 });
+  });
+
+  it('pour du travail secondaire seul, les réessais s\'arrêtent après la séquence complète (dernier palier deux fois)', async () => {
+    const fetchMock = jest.fn(() => Promise.reject(new Error('Network request failed')));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 15 s + 30 s + 1 min + 2 min + 5 min = 8 min 45 s : cinq réessais…
+    await advance(9 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    // … + 5 min : le dernier palier une seconde fois
+    await advance(5 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+
+    // … puis plus rien : on ne sonde pas indéfiniment un service qui ne répond pas
+    await advance(2 * 60 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+
+    // Un déclencheur extérieur (retour au premier plan) repart du premier palier
+    appStateHandler?.('active');
+    await advance(1000);
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+    await advance(16_000);
+    expect(fetchMock).toHaveBeenCalledTimes(9);
+  });
+
+  it('des réessais déjà épuisés pour une prise ne sont pas prolongés pour du travail secondaire', async () => {
+    // Une prise refusée par le serveur n'est plus « envoyable » : s'il ne reste
+    // alors que de la météo, la séquence ne repart pas de zéro toute seule.
+    const fetchMock = jest.fn(() => Promise.reject(new Error('Network request failed')));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload(noWeather) });
+    await advance(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    server.online = false;
+    await enqueueCatch({ payload: payload({ notes: 'ne passe pas' }) });
+    await advance(30 * 60_000); // la séquence est à son dernier palier depuis longtemps
+    const before = fetchMock.mock.calls.length;
+
+    // La prise est maintenant refusée (plus rien d'envoyable) ; la météo reste due
+    server.online = true;
+    server.failures.push({
+      table: 'catches',
+      op: 'insert',
+      result: { data: null, error: { message: 'new row violates row-level security policy', code: '42501' }, status: 403 },
+    });
+    await advance(5 * 60_000 + 1000);
+    expect(getSyncEngineState().lastResult).toMatchObject({ remaining: 1, blocked: 1, weatherLeft: 1 });
+    const after = fetchMock.mock.calls.length;
+    expect(after).toBeGreaterThan(before);
+
+    await advance(60 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(after);
+  });
+
+  it('tant qu\'une prise reste à envoyer, les réessais ne s\'arrêtent jamais', async () => {
+    server.online = false;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload() });
+    await advance(3 * 60 * 60_000); // trois heures sans réponse du serveur
+    const attempts = server.count('catches', 'insert');
+
+    server.online = true;
+    await advance(5 * 60_000 + 1000); // au plus tard au prochain palier (5 min)
+
+    expect(attempts).toBeGreaterThan(30);
+    expect(catches()).toHaveLength(1);
+  });
+});
+
 describe('moteur de synchronisation : session', () => {
   it('sans session, les prises attendent ; elles partent dès qu\'elle revient', async () => {
     // Jeton expiré pendant la sortie : utilisateur connu, session pas restaurée
