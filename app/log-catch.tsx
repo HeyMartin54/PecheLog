@@ -33,7 +33,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { storeLength, storeWeight } from '@/lib/settingsStorage';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
-import { getPositionSafe } from '@/lib/locationSafe';
+import { getPositionSafe, watchFirstPosition } from '@/lib/locationSafe';
 import { fetchWithTimeout, isOnline } from '@/lib/net';
 import { getCatchStoreSnapshot } from '@/lib/catchStore';
 import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/catchWeather';
@@ -237,6 +237,9 @@ export default function LogCatchScreen() {
   const [speedInput, setSpeedInput] = useState('');       // valeur affichée (GPS pré-rempli, éditable)
   const [speedModified, setSpeedModified] = useState(false); // true si l'utilisateur a modifié
   const [autoLoading, setAutoLoading] = useState(true);
+  // La recherche GPS d'ouverture s'est terminée SANS position (permission
+  // accordée) : le formulaire continue d'écouter le GPS — voir plus bas.
+  const [gpsSearchFailed, setGpsSearchFailed] = useState(false);
 
   // Manual fields — espèces actives depuis les réglages utilisateur
   const [selectedSpecies, setSelectedSpecies] = useState<string | null>(null);
@@ -303,6 +306,39 @@ export default function LogCatchScreen() {
   const effectiveCoords = manualLocation ?? (coords ? { latitude: coords.coords.latitude, longitude: coords.coords.longitude } : null);
   const hasLocation = !!effectiveCoords;
 
+  /**
+   * Applique une position GPS au formulaire : coordonnées, vitesse, puis météo
+   * du MOMENT de la prise. Même traitement pour la position obtenue à
+   * l'ouverture et pour celle qui arrive plus tard (écoute prolongée).
+   */
+  const applyPosition = async (loc: Location.LocationObject) => {
+    setCoords(loc);
+
+    const speed = typeof loc.coords.speed === 'number' ? loc.coords.speed : null;
+    const computedSpeed = speed != null ? speed * 3.6 : null;
+    setSpeedKmh(computedSpeed);
+    // Pré-remplir le champ vitesse depuis le GPS seulement si l'utilisateur n'a pas déjà saisi
+    if (computedSpeed != null) {
+      setSpeedInput((prev) => (prev === '' ? computedSpeed.toFixed(1) : prev));
+    }
+
+    // Hors-ligne : on saute la météo/geocoding (la sync les complétera plus tard)
+    const [lake] = await Promise.all([
+      LAKE_NAME_FEATURE && (await isOnline())
+        ? reverseGeocodeLakeName(loc.coords.latitude, loc.coords.longitude)
+        : Promise.resolve(null),
+      // Météo du MOMENT de la prise : l'heure a pu être changée pendant la
+      // recherche GPS, et une réponse dépassée par une demande plus récente
+      // est ignorée.
+      refreshWeather(loc.coords.latitude, loc.coords.longitude, catchMomentRef.current),
+    ]);
+    return lake;
+  };
+  // Toujours la version du dernier rendu : l'écoute prolongée peut répondre
+  // bien après le rendu qui l'a lancée.
+  const applyPositionRef = useRef(applyPosition);
+  applyPositionRef.current = applyPosition;
+
   useEffect(() => {
     // Au montage, on tente de :
     // 1) Charger la localisation + vitesse
@@ -330,29 +366,13 @@ export default function LogCatchScreen() {
         if (!isMounted) return;
         if (!loc) {
           console.warn('[Location] Aucune position disponible');
+          // GPS froid, pas de réseau : la position arrive souvent juste après
+          // l'abandon de cette recherche. On continue de l'écouter (effet suivant).
+          setGpsSearchFailed(true);
           return;
         }
 
-        setCoords(loc);
-
-        const speed = typeof loc.coords.speed === 'number' ? loc.coords.speed : null;
-        const computedSpeed = speed != null ? speed * 3.6 : null;
-        setSpeedKmh(computedSpeed);
-        // Pré-remplir le champ vitesse depuis le GPS seulement si l'utilisateur n'a pas déjà saisi
-        if (computedSpeed != null) {
-          setSpeedInput((prev) => (prev === '' ? computedSpeed.toFixed(1) : prev));
-        }
-
-        // Hors-ligne : on saute la météo/geocoding (la sync les complétera plus tard)
-        const [lake] = await Promise.all([
-          LAKE_NAME_FEATURE && (await isOnline())
-            ? reverseGeocodeLakeName(loc.coords.latitude, loc.coords.longitude)
-            : Promise.resolve(null),
-          // Météo du MOMENT de la prise : l'heure a pu être changée pendant la
-          // recherche GPS, et une réponse dépassée par une demande plus récente
-          // est ignorée.
-          refreshWeather(loc.coords.latitude, loc.coords.longitude, catchMomentRef.current),
-        ]);
+        const lake = await applyPositionRef.current(loc);
 
         if (!isMounted) return;
         if (LAKE_NAME_FEATURE) setLakeName(lake);
@@ -371,6 +391,23 @@ export default function LogCatchScreen() {
       isMounted = false;
     };
   }, []);
+
+  // Écoute prolongée du GPS : tant que le formulaire est ouvert, n'a pas de
+  // position et que le pêcheur n'a pas placé la prise à la main. La première
+  // position reçue est appliquée comme celle de l'ouverture, puis l'écoute
+  // s'arrête (elle s'arrête aussi à la fermeture, ou si la prise est placée à
+  // la main). Permission refusée : la recherche n'a pas eu lieu, rien n'écoute.
+  const hasGpsPosition = coords != null;
+  const placedByHand = manualLocation != null;
+  const gpsListening = gpsSearchFailed && !hasGpsPosition && !placedByHand;
+  useEffect(() => {
+    if (!gpsListening) return;
+    return watchFirstPosition((loc) => {
+      applyPositionRef.current(loc)
+        .then((lake) => { if (LAKE_NAME_FEATURE) setLakeName(lake); })
+        .catch((error) => console.warn('[AutoFields] Erreur lors de la capture auto', error));
+    });
+  }, [gpsListening]);
 
   // Initialise l'espèce sélectionnée quand la liste active change
   useEffect(() => {
@@ -668,6 +705,14 @@ export default function LogCatchScreen() {
             <View style={styles.autoLoadingRow}>
               <ActivityIndicator size="small" color={ACCENT_COLOR} />
               <AutoFieldText style={styles.autoLoadingText}>{t('log.locating')}</AutoFieldText>
+            </View>
+          )}
+          {/* La recherche d'ouverture n'a rien donné : le GPS reste à l'écoute,
+              et la carte reste proposée (bouton ci-dessous). */}
+          {gpsListening && !autoLoading && (
+            <View style={styles.autoLoadingRow}>
+              <ActivityIndicator size="small" color={ACCENT_COLOR} />
+              <AutoFieldText style={styles.autoLoadingText}>{t('log.gpsStillSearching')}</AutoFieldText>
             </View>
           )}
 

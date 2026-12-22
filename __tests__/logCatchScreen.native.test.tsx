@@ -48,11 +48,12 @@ jest.mock('@react-native-community/datetimepicker', () => ({
   },
 }));
 
+type MockPosition = { coords: { latitude: number; longitude: number; speed: number | null } };
 const mockLocation = {
   permission: 'granted' as 'granted' | 'denied',
-  position: { coords: { latitude: 46.9412, longitude: -71.3871, speed: 1.5 } } as null | {
-    coords: { latitude: number; longitude: number; speed: number | null };
-  },
+  position: { coords: { latitude: 46.9412, longitude: -71.3871, speed: 1.5 } } as null | MockPosition,
+  /** Écoutes prolongées du GPS (watchPositionAsync) ouvertes par l'écran. */
+  watches: [] as { options: Record<string, unknown>; callback: (loc: MockPosition) => void; remove: jest.Mock }[],
 };
 jest.mock('expo-location', () => ({
   Accuracy: { High: 4, Balanced: 3 },
@@ -62,6 +63,11 @@ jest.mock('expo-location', () => ({
   getCurrentPositionAsync: jest.fn(async () => {
     if (!mockLocation.position) throw new Error('no fix');
     return mockLocation.position;
+  }),
+  watchPositionAsync: jest.fn(async (options: Record<string, unknown>, callback: (loc: MockPosition) => void) => {
+    const remove = jest.fn();
+    mockLocation.watches.push({ options, callback, remove });
+    return { remove };
   }),
 }));
 jest.mock('expo-image-picker', () => ({
@@ -168,6 +174,7 @@ beforeEach(async () => {
   Object.assign(mockLocation, {
     permission: 'granted',
     position: { coords: { latitude: 46.9412, longitude: -71.3871, speed: 1.5 } },
+    watches: [],
   });
   Object.assign(mockAuth, { user: null, cachedUserId: USER, session: null, sessionStatus: 'restoring' });
   process.env.EXPO_PUBLIC_OPENWEATHER_API_KEY = 'test-key';
@@ -279,6 +286,94 @@ describe('formulaire de prise : enregistrement local', () => {
     expect(await getQueue()).toHaveLength(0);
     expect(alertSpy.mock.calls[0][0]).toBe('log.locationTitle');
     expect(mockRouter.back).not.toHaveBeenCalled();
+  });
+});
+
+describe('formulaire de prise : position GPS qui arrive après la recherche d\'ouverture', () => {
+  const LATE_FIX: MockPosition = { coords: { latitude: 48.4321, longitude: -71.0567, speed: 2 } };
+
+  /** La position arrive enfin (GPS froid, sans réseau : souvent plus de 17 s). */
+  async function deliverLateFix(position: MockPosition = LATE_FIX) {
+    const watch = mockLocation.watches[mockLocation.watches.length - 1];
+    await act(async () => { watch.callback(position); });
+    await flush(60);
+  }
+
+  it('RÉGRESSION : la position reçue APRÈS l\'abandon de la recherche est appliquée (coordonnées, vitesse, météo)', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    mockLocation.position = null;
+    const r = await renderForm();
+
+    // La recherche d'ouverture n'a rien donné : le formulaire continue d'écouter
+    expect(mockLocation.watches).toHaveLength(1);
+    expect(mockLocation.watches[0].options).toMatchObject({ accuracy: 4 });
+    expect(textOf(r.root)).toContain('log.gpsStillSearching');
+
+    await deliverLateFix();
+
+    expect(textOf(r.root)).toContain('48.4321, -71.0567');
+    expect(textOf(r.root)).not.toContain('log.gpsStillSearching');
+    // Une seule position suffit : l'écoute est arrêtée
+    expect(mockLocation.watches[0].remove).toHaveBeenCalledTimes(1);
+
+    await press(r, 'log.save');
+    await flush();
+
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({
+      latitude: 48.4321,
+      longitude: -71.0567,
+      speed_kmh: 2 * 3.6,
+      // Météo du moment de la prise, demandée à l'arrivée de la position
+      temperature_c: 30,
+      weather_conditions: 'Ensoleillé',
+    });
+    expect(mockRouter.back).toHaveBeenCalledTimes(1);
+  });
+
+  it('position trouvée à l\'ouverture : aucune écoute prolongée', async () => {
+    await renderForm();
+    expect(mockLocation.watches).toHaveLength(0);
+  });
+
+  it('permission refusée : rien ne change (aucune écoute, la carte reste proposée)', async () => {
+    mockLocation.permission = 'denied';
+    mockLocation.position = null;
+    const r = await renderForm();
+
+    expect(mockLocation.watches).toHaveLength(0);
+    expect(textOf(r.root)).not.toContain('log.gpsStillSearching');
+    expect(textOf(r.root)).toContain('log.pickOnMap');
+  });
+
+  it('prise placée à la main : l\'écoute s\'arrête et une position tardive ne déplace pas la prise', async () => {
+    mockLocation.position = null;
+    const r = await renderForm();
+    expect(mockLocation.watches).toHaveLength(1);
+
+    // Ouvre la carte (dernière prise connue ou centre par défaut) et confirme
+    await press(r, 'log.pickOnMap');
+    await press(r, 'common.confirm');
+    await flush();
+
+    expect(mockLocation.watches[0].remove).toHaveBeenCalledTimes(1);
+    const placed = textOf(r.root);
+
+    await deliverLateFix();
+    expect(textOf(r.root)).toBe(placed);
+    expect(textOf(r.root)).not.toContain('48.4321');
+  });
+
+  it('formulaire fermé pendant l\'écoute : le GPS est relâché', async () => {
+    mockLocation.position = null;
+    await renderForm();
+    expect(mockLocation.watches).toHaveLength(1);
+
+    await act(async () => { renderer?.unmount(); });
+    renderer = null;
+
+    expect(mockLocation.watches[0].remove).toHaveBeenCalledTimes(1);
   });
 });
 
