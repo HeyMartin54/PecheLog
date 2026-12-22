@@ -118,6 +118,7 @@ export function resetTripStorageForTests(): void {
   owner = null;
   ownerReady = Promise.resolve();
   pushing = null;
+  reconciling = null;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -276,6 +277,9 @@ type PushOutcome = 'clean' | 'dirty' | 'failed';
 
 let pushing: Promise<boolean> | null = null;
 
+type TripsState = { active: Trip | null; history: Trip[] };
+let reconciling: Promise<TripsState | null> | null = null;
+
 type PgError = { message?: string; code?: string } | null;
 
 /**
@@ -292,6 +296,8 @@ function isTransientFailure(error: PgError, status: number): boolean {
 
 /** Refus de la politique « chacun ses voyages » (RLS de la table trips). */
 const RLS_REFUSAL_CODE = '42501';
+/** Clé primaire déjà utilisée : la ligne existe (même si elle nous est invisible). */
+const DUPLICATE_KEY_CODE = '23505';
 
 /** Retire de l'appareil (voyage actif ou historique) un voyage qui n'est pas à ce compte. */
 async function forgetTrip(tripId: string, userId: string | null): Promise<void> {
@@ -353,10 +359,27 @@ async function pushOneByOne(
       );
       if (check.error && isTransientFailure(check.error, check.status)) return null;
       if (!check.error && !check.data) {
-        console.warn('[TripStorage] voyage d\'un autre compte, retiré de cet appareil:', row.id);
-        await forgetTrip(row.id, forUser);
-        removed.push(row.id);
-        continue;
+        // « Invisible » ne prouve pas « à un autre compte » : un voyage à MOI
+        // qui n'est pas encore sur le serveur est tout aussi invisible, et un
+        // refus 42501 peut avoir une autre cause (droit d'écriture manquant).
+        // La preuve, c'est l'insertion simple :
+        //  - acceptée : le voyage était le mien, il est maintenant envoyé ;
+        //  - « identifiant déjà pris » (23505) : la ligne existe et n'est pas à
+        //    moi → c'est bien le voyage d'un autre compte, il quitte l'appareil ;
+        //  - tout autre refus : le voyage RESTE sur l'appareil.
+        const proof = await withTimeout(
+          supabase.from('trips').insert([row]),
+          REQUEST_TIMEOUT_MS,
+          'trips insert',
+        );
+        if (!proof.error) continue;
+        if (isTransientFailure(proof.error, proof.status)) return null;
+        if (proof.error.code === DUPLICATE_KEY_CODE) {
+          console.warn('[TripStorage] voyage d\'un autre compte, retiré de cet appareil:', row.id);
+          await forgetTrip(row.id, forUser);
+          removed.push(row.id);
+          continue;
+        }
       }
     }
 
@@ -488,7 +511,21 @@ export function syncLocalTripsToSupabase(): Promise<boolean> {
  * état local, ou null si le serveur n'a pas pu être joint (l'état local reste
  * alors inchangé et valide).
  */
-export async function refreshTripsFromServer(): Promise<{ active: Trip | null; history: Trip[] } | null> {
+export function refreshTripsFromServer(): Promise<TripsState | null> {
+  // Une seule réconciliation à la fois : un second appel pendant qu'une est en
+  // cours reçoit SON résultat. L'onglet Voyage en lance deux à quelques
+  // millisecondes d'écart à son ouverture ; la seconde pouvait lire l'appareil
+  // au milieu des écritures de la première et rendre un état mélangé (ancien
+  // voyage actif, nouvel historique), que l'écran affichait.
+  if (reconciling) return reconciling;
+  const promise = reconcileWithServer().finally(() => {
+    if (reconciling === promise) reconciling = null;
+  });
+  reconciling = promise;
+  return promise;
+}
+
+async function reconcileWithServer(): Promise<TripsState | null> {
   try {
     const changesBefore = localChanges;
     if (!(await mayReachNetwork())) return null;

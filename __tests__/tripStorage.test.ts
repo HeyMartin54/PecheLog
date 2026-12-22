@@ -515,6 +515,57 @@ describe('voyages : installation utilisée avec deux comptes (un voyage adopté 
     expect((await loadActiveTrip())?.id).toBe('trip_actif');
     expect(await dirtyFlag()).toBe('1');
   });
+
+  it('RÉGRESSION : MON voyage pas encore envoyé n\'est jamais pris pour celui d\'un autre compte', async () => {
+    // Le serveur refuse l'écriture avec 42501 pour une raison qui n'est PAS la
+    // ligne d'un autre compte (droit d'écriture manquant), mais répond à la
+    // lecture : « aucune ligne ». Un voyage à moi qui n'est pas encore sur le
+    // serveur est invisible lui aussi. Sans preuve, il était retiré du
+    // téléphone, n'existait nulle part, et l'envoi se disait réussi.
+    await setTripStorageUser(USER);
+    goOffline();
+    await saveActiveTrip(trip('trip_actif'));
+    goOnline();
+    const denied = {
+      data: null,
+      error: { message: 'new row violates row-level security policy for table "trips"', code: '42501' },
+      status: 403,
+    };
+    server.failures.push(
+      { table: 'trips', op: 'upsert', result: denied }, // envoi groupé
+      { table: 'trips', op: 'upsert', result: denied }, // envoi un par un
+      { table: 'trips', op: 'insert', result: denied }, // la preuve par l'insertion : refusée aussi
+    );
+
+    expect(await syncLocalTripsToSupabase()).toBe(false);
+
+    expect(server.failures).toEqual([]);
+    expect((await loadActiveTrip())?.id).toBe('trip_actif'); // toujours sur le téléphone
+    expect(await dirtyFlag()).toBe('1'); // et toujours à envoyer
+    expect(trips()).toHaveLength(0);
+  });
+
+  it('un 42501 passager sur MON voyage : l\'insertion de preuve l\'envoie, il reste sur le téléphone', async () => {
+    await setTripStorageUser(USER);
+    goOffline();
+    await saveActiveTrip(trip('trip_actif'));
+    goOnline();
+    const denied = {
+      data: null,
+      error: { message: 'new row violates row-level security policy for table "trips"', code: '42501' },
+      status: 403,
+    };
+    server.failures.push(
+      { table: 'trips', op: 'upsert', result: denied },
+      { table: 'trips', op: 'upsert', result: denied },
+    );
+
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    expect((await loadActiveTrip())?.id).toBe('trip_actif');
+    expect(trips().map((t) => t.id)).toEqual(['trip_actif']);
+    expect(await dirtyFlag()).toBe('0');
+  });
 });
 
 describe('voyages : ils se suivent (un seul peut rester « en cours »)', () => {
@@ -785,30 +836,39 @@ describe('voyages : une lecture du serveur partie AVANT un changement local ne l
     expect((await loadTripHistory()).map((t) => t.id)).toEqual(['t1']);
   });
 
-  it('RÉGRESSION : deux réconciliations en même temps — la fin d\'un voyage oublié, déjà envoyée par l\'une, n\'est pas refaite par l\'autre', async () => {
-    trips().push(serverRow('trip_A', '2026-05-01T08:00:00.000Z'), serverRow('trip_B', '2026-06-01T08:00:00.000Z'));
+  it('RÉGRESSION : deux réconciliations demandées en même temps n\'en font qu\'une, et rendent le même état', async () => {
+    // L'onglet Voyage en lance deux à quelques millisecondes d'écart à son
+    // ouverture. Menées séparément, la seconde pouvait lire l'appareil au milieu
+    // des écritures de la première (voyage oublié en train d'être terminé) et
+    // rendre « A en cours » alors que plus aucun voyage n'est actif.
+    trips().push(
+      serverRow('trip_A', '2026-05-01T08:00:00.000Z'),
+      serverRow('trip_B', '2026-06-01T08:00:00.000Z', '2026-06-01T18:00:00.000Z'),
+    );
     await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    await AsyncStorage.setItem('@pechelog_active_trip', JSON.stringify(trip('trip_A')));
 
-    // La première lit « A et B en cours » ; ses réponses tardent
-    const reads = holdTripReads();
-    const slowRefresh = refreshTripsFromServer();
-    await reads.executed;
-    server.onResponse = null;
+    const first = refreshTripsFromServer();
+    const second = refreshTripsFromServer();
+    const [a, b] = await Promise.all([first, second]);
 
-    // La seconde range A (terminé au démarrage de B) et l'envoie
-    const quick = await refreshTripsFromServer();
-    expect(quick?.active?.id).toBe('trip_B');
-    expect(await syncLocalTripsToSupabase()).toBe(true);
-    expect(trips().find((t) => t.id === 'trip_A')?.ended_at).toBe('2026-06-01T08:00:00.000Z');
-    expect(server.count('trips', 'upsert')).toBe(1);
+    expect(a?.active).toBeNull(); // A, oublié « en cours », est terminé
+    expect(b).toEqual(a); // le même état pour les deux appels
+    expect(await loadActiveTrip()).toBeNull();
+    // … et le serveur n'a été lu qu'une fois : les deux listes, plus la recherche
+    // du voyage qui a suivi A (deux réconciliations séparées en feraient au moins 4)
+    expect(server.count('trips', 'select')).toBeLessThan(4);
+  });
 
-    reads.release();
-    const state = await slowRefresh;
-    await syncLocalTripsToSupabase();
+  it('une réconciliation terminée ne retient rien : la suivante relit le serveur', async () => {
+    await saveActiveTrip(trip('t1'));
+    expect((await refreshTripsFromServer())?.active?.id).toBe('t1');
 
-    expect(state?.active?.id).toBe('trip_B');
-    expect(state?.history).toEqual([expect.objectContaining({ id: 'trip_A', endedAt: '2026-06-01T08:00:00.000Z' })]);
-    expect(server.count('trips', 'upsert')).toBe(1);
+    trips()[0].ended_at = '2026-06-01T18:00:00.000Z'; // terminé sur un autre appareil
+    const next = await refreshTripsFromServer();
+
+    expect(next?.active).toBeNull();
+    expect(next?.history.map((t) => t.id)).toEqual(['t1']);
   });
 
   it('sans changement local pendant la lecture, une réponse tardive est appliquée normalement', async () => {
