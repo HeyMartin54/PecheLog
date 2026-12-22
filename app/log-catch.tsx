@@ -38,7 +38,7 @@ import { pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 import { getPositionSafe, watchFirstPosition } from '@/lib/locationSafe';
 import { fetchWithTimeout, isOnline } from '@/lib/net';
 import { getCatchStoreSnapshot } from '@/lib/catchStore';
-import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/catchWeather';
+import { fetchWeatherForMoment, type FormWeather } from '@/lib/catchWeather';
 import { enqueueCatch, persistMediaForOffline } from '@/lib/offlineSync';
 import { loadActiveTrip, saveLastCatchSettings, type Trip } from '@/lib/tripStorage';
 import { generateUuid } from '@/lib/uuid';
@@ -288,20 +288,36 @@ export default function LogCatchScreen() {
     setWeatherConditions(weather?.conditions ?? null);
     setWeatherConditionsIcon(weather?.conditionsIcon ?? '🌡');
   };
+  // Lieu et moment auxquels appartient la météo AFFICHÉE (null : aucune).
+  const shownWeatherFor = useRef<string | null>(null);
+  /** La prise n'a plus de lieu : la météo affichée n'est plus celle de rien. */
+  const clearWeather = () => {
+    weatherSeq.current++;
+    shownWeatherFor.current = null;
+    applyWeather(null);
+  };
   /** Met la météo du formulaire en accord avec le lieu et le moment de la prise. */
   const refreshWeather = async (latitude: number, longitude: number, at: Date) => {
     const seq = ++weatherSeq.current;
-    const past = isPastMoment(at);
-    // Prise datée dans le passé : la météo affichée (celle de maintenant) n'est
-    // plus la bonne → on l'efface tout de suite. Si celle de l'époque n'arrive
-    // pas (pas de réseau), la prise part sans météo et la synchronisation la
-    // complétera ; avec la météo d'un autre moment, elle ne le serait jamais.
-    if (past) applyWeather(null);
+    const wanted = `${latitude},${longitude},${at.getTime()}`;
+    // La météo affichée est celle d'un AUTRE lieu ou d'un AUTRE moment : elle
+    // n'est plus la bonne → on l'efface tout de suite, dans les deux sens
+    // (heure reculée, ou ramenée d'hier à maintenant). Si la nouvelle n'arrive
+    // pas (pas de réseau, service en panne), la prise part sans météo et la
+    // synchronisation la complétera ; avec la météo d'un autre moment ou d'un
+    // autre lieu, elle ne le serait jamais.
+    if (shownWeatherFor.current !== wanted) {
+      shownWeatherFor.current = null;
+      applyWeather(null);
+    }
     // Enrichissement facultatif : aucune tentative sans internet utilisable
     if (!(await isOnline())) return;
     const weather = await fetchWeatherForMoment(latitude, longitude, at);
     if (seq !== weatherSeq.current) return;
-    if (weather) applyWeather(weather);
+    if (weather) {
+      applyWeather(weather);
+      shownWeatherFor.current = wanted;
+    }
   };
 
   const [manualLocation, setManualLocation] = useState<{ latitude: number; longitude: number } | null>(null);
@@ -334,8 +350,11 @@ export default function LogCatchScreen() {
         : Promise.resolve(null),
       // Météo du MOMENT de la prise : l'heure a pu être changée pendant la
       // recherche GPS, et une réponse dépassée par une demande plus récente
-      // est ignorée.
-      refreshWeather(loc.coords.latitude, loc.coords.longitude, catchMomentRef.current),
+      // est ignorée. Prise déjà placée à la main (pendant la recherche) : son
+      // lieu n'est pas cette position, sa météo non plus.
+      manualLocation
+        ? Promise.resolve()
+        : refreshWeather(loc.coords.latitude, loc.coords.longitude, catchMomentRef.current),
     ]);
     return lake;
   };
@@ -482,8 +501,14 @@ export default function LogCatchScreen() {
 
   const handleResetLocation = () => {
     setManualLocation(null);
+    // Le lieu de la prise change : la météo du point placé à la main ne doit
+    // pas rester.
     if (coords) {
       setPickerCoord({ latitude: coords.coords.latitude, longitude: coords.coords.longitude });
+      refreshWeather(coords.coords.latitude, coords.coords.longitude, catchMomentRef.current)
+        .catch((error) => console.warn('[Weather] Erreur lors du fetch météo', error));
+    } else {
+      clearWeather();
     }
   };
 

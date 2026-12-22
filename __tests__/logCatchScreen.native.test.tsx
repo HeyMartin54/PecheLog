@@ -5,6 +5,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
+import * as Location from 'expo-location';
 import React from 'react';
 import { Alert, Text, TextInput } from 'react-native';
 import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
@@ -187,9 +188,10 @@ async function press(r: ReactTestRenderer, label: string) {
 }
 
 /** Réponses des deux services météo, reconnaissables à leurs valeurs. */
-function mockWeatherServices(options: { historyFails?: boolean } = {}) {
+function mockWeatherServices(options: { historyFails?: boolean; currentFails?: boolean } = {}) {
   const fn = jest.fn(async (url: string) => {
     if (String(url).includes('openweathermap')) {
+      if (options.currentFails) throw new Error('Network request failed');
       // Météo « de maintenant » : 30 °C, ensoleillé
       return {
         ok: true,
@@ -511,6 +513,177 @@ describe('formulaire de prise : retour après l\'enregistrement', () => {
   });
 });
 
+describe('formulaire de prise : la météo affichée est celle du LIEU de la prise', () => {
+  const ELSEWHERE = { latitude: 47.5, longitude: -72.25 };
+  const NO_WEATHER = {
+    temperature_c: null,
+    wind_speed_kmh: null,
+    wind_direction_deg: null,
+    weather_conditions: null,
+  };
+
+  /** Ouvre la carte, déplace le repère (ou non) et confirme. */
+  async function placeByHand(r: ReactTestRenderer, coordinate: { latitude: number; longitude: number } | null) {
+    await press(r, '46.9412, -71.3871');
+    if (coordinate) {
+      const map = r.root.findAll((n) => typeof n.props.onCoordinateChange === 'function')[0];
+      await act(async () => { map.props.onCoordinateChange(coordinate); });
+    }
+    await press(r, 'common.confirm');
+    await flush(60);
+  }
+
+  it('RÉGRESSION : prise déplacée à la main SANS réseau → la météo de l\'ancien lieu n\'est pas gardée', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+    // Météo de la position GPS, obtenue à l'ouverture
+    expect(textOf(r.root)).toContain('30.0 °C');
+
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    await placeByHand(r, ELSEWHERE);
+    expect(textOf(r.root)).not.toContain('30.0 °C');
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ ...ELSEWHERE, ...NO_WEATHER });
+  });
+
+  it('prise déplacée à la main, en ligne : météo du nouveau lieu', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const fetchSpy = mockWeatherServices();
+    const r = await renderForm();
+
+    await placeByHand(r, ELSEWHERE);
+    expect(String(fetchSpy.mock.calls[fetchSpy.mock.calls.length - 1][0])).toContain('lat=47.5&lon=-72.25');
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ ...ELSEWHERE, temperature_c: 30, weather_conditions: 'Ensoleillé' });
+  });
+
+  it('même lieu et même moment confirmés SANS réseau : la météo affichée reste (c\'est la bonne)', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    await placeByHand(r, null);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ latitude: 46.9412, temperature_c: 30, weather_conditions: 'Ensoleillé' });
+  });
+
+  it('RÉGRESSION : « revenir au GPS » SANS réseau → la météo du point placé à la main n\'est pas gardée', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+    await placeByHand(r, ELSEWHERE);
+    expect(textOf(r.root)).toContain('30.0 °C');
+
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    await press(r, '47.5000, -72.2500');
+    await press(r, 'log.resetGps');
+    await flush(60);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ latitude: 46.9412, longitude: -71.3871, ...NO_WEATHER });
+  });
+
+  it('RÉGRESSION : prise placée à la main PENDANT la recherche GPS → la position qui arrive ensuite n\'impose pas sa météo', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const fetchSpy = mockWeatherServices();
+    // La recherche GPS d'ouverture ne répond pas tout de suite
+    let deliverFix: (loc: MockPosition) => void = () => undefined;
+    (Location.getLastKnownPositionAsync as jest.Mock).mockResolvedValueOnce(null);
+    (Location.getCurrentPositionAsync as jest.Mock).mockImplementationOnce(
+      () => new Promise<MockPosition>((resolve) => { deliverFix = resolve; }),
+    );
+    const r = await renderForm();
+
+    // « Enregistrer » sans position → « Choisir sur la carte »
+    await press(r, 'log.save');
+    const buttons = alertSpy.mock.calls[0][2] as { text: string; onPress?: () => void }[];
+    await act(async () => { buttons[1].onPress?.(); });
+    const map = r.root.findAll((n) => typeof n.props.onCoordinateChange === 'function')[0];
+    await act(async () => { map.props.onCoordinateChange(ELSEWHERE); });
+    await press(r, 'common.confirm');
+    await flush(60);
+    expect(textOf(r.root)).toContain('47.5000, -72.2500');
+
+    // La position GPS arrive enfin (ailleurs : le pêcheur saisit depuis la maison)
+    await act(async () => { deliverFix(mockLocation.position as MockPosition); });
+    await flush(60);
+
+    // La seule météo demandée est celle du lieu de la prise
+    const asked = fetchSpy.mock.calls.map((c) => String(c[0]));
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((url) => url.includes('lat=47.5&lon=-72.25'))).toBe(true);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ ...ELSEWHERE, temperature_c: 30 });
+  });
+
+  it('RÉGRESSION : « revenir au GPS » alors que le GPS n\'a encore rien donné → plus de lieu, plus de météo', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    mockLocation.position = null;
+    const r = await renderForm();
+
+    // Prise placée à la main, en ligne : météo de ce point
+    await press(r, 'log.pickOnMap');
+    const map = r.root.findAll((n) => typeof n.props.onCoordinateChange === 'function')[0];
+    await act(async () => { map.props.onCoordinateChange(ELSEWHERE); });
+    await press(r, 'common.confirm');
+    await flush(60);
+    expect(textOf(r.root)).toContain('30.0 °C');
+
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    await press(r, '47.5000, -72.2500');
+    await press(r, 'log.resetGps');
+    await flush(60);
+    expect(textOf(r.root)).not.toContain('30.0 °C');
+
+    // Le GPS, de nouveau écouté, finit par répondre (sans réseau : pas de météo)
+    const watch = mockLocation.watches[mockLocation.watches.length - 1];
+    await act(async () => { watch.callback({ coords: { latitude: 48.4321, longitude: -71.0567, speed: 2 } }); });
+    await flush(60);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ latitude: 48.4321, longitude: -71.0567, ...NO_WEATHER });
+  });
+
+  it('« revenir au GPS », en ligne : météo de la position GPS', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const fetchSpy = mockWeatherServices();
+    const r = await renderForm();
+    await placeByHand(r, ELSEWHERE);
+
+    await press(r, '47.5000, -72.2500');
+    await press(r, 'log.resetGps');
+    await flush(60);
+    expect(String(fetchSpy.mock.calls[fetchSpy.mock.calls.length - 1][0])).toContain('lat=46.9412&lon=-71.3871');
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ latitude: 46.9412, temperature_c: 30, weather_conditions: 'Ensoleillé' });
+  });
+});
+
 describe('formulaire de prise : date, heure et météo', () => {
   /** Le dialogue affiché (échec net s'il n'y en a pas). */
   function dialog(mode: 'date' | 'time'): MockDialog {
@@ -588,6 +761,68 @@ describe('formulaire de prise : date, heure et météo', () => {
       wind_direction_deg: null,
       weather_conditions: null,
     });
+  });
+
+  const NO_WEATHER = {
+    temperature_c: null,
+    wind_speed_kmh: null,
+    wind_direction_deg: null,
+    weather_conditions: null,
+  };
+
+  it('RÉGRESSION : heure ramenée d\'hier à « à l\'instant », météo actuelle en panne → SANS météo (jamais celle d\'hier)', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+
+    // Erreur de date : la météo d'hier (5 °C, pluie) est chargée
+    await pickMoment(r, new Date(Date.now() - 26 * 3_600_000));
+    expect(textOf(r.root)).toContain('5.0 °C');
+
+    // Correction, au moment où le service de météo actuelle ne répond plus
+    mockWeatherServices({ currentFails: true });
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60_000);
+    await pickMoment(r, tenMinutesAgo);
+    expect(textOf(r.root)).not.toContain('5.0 °C');
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(Math.abs(Date.parse(item.payload.caught_at) - tenMinutesAgo.getTime())).toBeLessThan(60_000);
+    // Sans météo, la synchronisation complétera ; avec celle d'hier, jamais
+    expect(item.payload).toMatchObject(NO_WEATHER);
+  });
+
+  it('RÉGRESSION : heure ramenée d\'hier à « à l\'instant » SANS réseau → SANS météo (jamais celle d\'hier)', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+
+    await pickMoment(r, new Date(Date.now() - 26 * 3_600_000));
+    expect(textOf(r.root)).toContain('5.0 °C');
+
+    // Le signal tombe : aucune recherche n'est possible pour le nouveau moment
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    await pickMoment(r, new Date(Date.now() - 10 * 60_000));
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject(NO_WEATHER);
+  });
+
+  it('heure changée, nouvelle météo obtenue : c\'est elle qui est enregistrée', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+
+    await pickMoment(r, new Date(Date.now() - 26 * 3_600_000));
+    await pickMoment(r, new Date(Date.now() - 10 * 60_000));
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ temperature_c: 30, weather_conditions: 'Ensoleillé' });
   });
 
   it('RÉGRESSION Android : « Annuler » dans le calendrier ferme le sélecteur sans rien changer', async () => {
