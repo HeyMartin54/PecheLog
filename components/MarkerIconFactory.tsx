@@ -43,6 +43,42 @@ const PIN_PAD_BOTTOM = 2;
 export const PIN_ANCHOR = { x: 0.5, y: (PIN_CANVAS - PIN_PAD_BOTTOM) / PIN_CANVAS }; // ≈ {0.5,0.96}
 export const CLUSTER_ANCHOR = { x: 0.5, y: 0.5 };
 
+// ─── Vue custom d'un marqueur sur Android : boîte de 100 pixels ──────────────
+//
+// Avec la nouvelle architecture, react-native-maps dessine la vue custom d'un
+// marqueur dans un bitmap de 100 x 100 PIXELS, quelle que soit la taille de la
+// vue (MapMarker.createDrawable : la taille réelle n'est transmise que par un
+// « shadow node » que Fabric n'appelle jamais). Une vue plus grande est coupée,
+// et l'ancre s'applique au bitmap, pas à la vue : le marqueur est décalé.
+//
+// Toute vue custom encore utilisée sur Android (épingle de secours, poignées du
+// dessin de zone) a donc pour racine un carré d'exactement 100 pixels, et se
+// dessine en entier dedans : rien n'est coupé et l'ancre tombe juste.
+
+const ANDROID_VIEW_MARKER_PX = 100;
+
+/** Côté, en unités de mise en page, du carré de 100 pixels réels. */
+export function androidMarkerBox(pixelRatio: number): number {
+  return ANDROID_VIEW_MARKER_PX / (Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1);
+}
+
+/**
+ * Épingle de secours (carré tourné de 45°, pointe en bas, tête ronde) placée
+ * dans la boîte : pointe au milieu du bord inférieur (ancre 0.5, 1), rien ne
+ * dépasse. Elle garde sa taille d'origine tant qu'elle tient ; sur un écran
+ * très dense, elle rétrécit.
+ */
+export function fallbackPinLayout(
+  box: number,
+  maxSize: number,
+): { size: number; left: number; top: number } {
+  // Hauteur dessinée : demi-côté (tête) + demi-diagonale (pointe). Une unité de
+  // marge en haut pour l'arrondi au pixel.
+  const drawnHeight = 0.5 + Math.SQRT1_2;
+  const size = Math.max(0, Math.min(maxSize, (box - 1) / drawnHeight));
+  return { size, left: (box - size) / 2, top: box - size * drawnHeight };
+}
+
 function Design({ spec }: { spec: MarkerSpec }) {
   if (spec.kind === 'pin') {
     // Tête ronde + triangle bas (bordures), sans transform → capture fiable.

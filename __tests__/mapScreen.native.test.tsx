@@ -6,7 +6,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import React from 'react';
-import { ActivityIndicator, Text } from 'react-native';
+import { ActivityIndicator, PixelRatio, StyleSheet, Text } from 'react-native';
 import { Alert } from 'react-native';
 import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 
@@ -83,8 +83,14 @@ jest.mock('expo-location', () => ({
     return mockLocation.position;
   }),
 }));
+// Capture des icônes de marqueurs (native) : réussit par défaut, peut échouer
+const mockViewShot = { fails: false, calls: 0 };
 jest.mock('react-native-view-shot', () => ({
-  captureRef: jest.fn(async () => `data:image/png;base64,${'A'.repeat(200)}`),
+  captureRef: jest.fn(async () => {
+    mockViewShot.calls++;
+    if (mockViewShot.fails) throw new Error('capture impossible');
+    return `data:image/png;base64,${'A'.repeat(200)}`;
+  }),
 }));
 
 // Carte Google simulée : enregistre les ordres de caméra et expose ses props
@@ -93,6 +99,8 @@ const mockMapApi = {
   getCamera: jest.fn(async () => ({ center: { latitude: 46.94, longitude: -71.39 } })),
 };
 const mockMapProps: { current: Record<string, any> } = { current: {} };
+// Marqueurs NATIFS créés (+) et détruits (-) : « vue » = vue custom, « image » = bitmap
+const mockMarkerLog: string[] = [];
 jest.mock('react-native-maps', () => {
   const ReactActual = require('react');
   const { View } = require('react-native');
@@ -105,12 +113,22 @@ jest.mock('react-native-maps', () => {
     }, []);
     return ReactActual.createElement(View, { testID: 'map-view' }, props.children);
   });
-  const Marker = (props: Record<string, any>) =>
-    ReactActual.createElement(
+  const Marker = (props: Record<string, any>) => {
+    ReactActual.useEffect(() => {
+      const what = `${props.image ? 'image' : 'vue'}@${props.coordinate.latitude}`;
+      mockMarkerLog.push(`+${what}`);
+      return () => { mockMarkerLog.push(`-${what}`); };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+    return ReactActual.createElement(
       View,
-      { testID: 'map-marker', coordinate: props.coordinate, onPress: props.onPress },
+      {
+        testID: 'map-marker', coordinate: props.coordinate, onPress: props.onPress,
+        image: props.image, anchor: props.anchor,
+      },
       props.children,
     );
+  };
   return { __esModule: true, default: MapView, Marker, Polygon: () => null };
 });
 
@@ -193,6 +211,26 @@ const markerAt = (r: ReactTestRenderer, lat: number) =>
 const texts = (r: ReactTestRenderer) =>
   r.root.findAllByType(Text).map((t) => ([] as unknown[]).concat(t.props.children).join('')).join(' | ');
 
+/**
+ * Les vues de capture des icônes signalent leur mise en page (ce que fait
+ * l'appareil, pas le moteur de rendu de test), puis on attend les captures.
+ */
+async function captureIcons(r: ReactTestRenderer, ms = 150) {
+  const roots = r.root.findAll(
+    (n) => typeof n.type === 'string' && n.props.collapsable === false && typeof n.props.onLayout === 'function',
+  );
+  await act(async () => { roots.forEach((v) => v.props.onLayout()); });
+  await flush(ms);
+}
+
+/** Vues (hôtes) dessinées DANS un marqueur, de la racine vers les feuilles, avec leur style aplati. */
+function viewsIn(marker: ReactTestInstance): Record<string, any>[] {
+  return marker
+    .findAll((n) => typeof n.type === 'string')
+    .slice(1) // la première est le marqueur lui-même
+    .map((n) => StyleSheet.flatten(n.props.style) ?? {});
+}
+
 let renderer: ReactTestRenderer | null = null;
 
 beforeEach(async () => {
@@ -204,6 +242,8 @@ beforeEach(async () => {
   mockMapApi.animateToRegion.mockClear();
   mockPush.mockClear();
   mockDatePicker.props = null;
+  mockMarkerLog.length = 0;
+  Object.assign(mockViewShot, { fails: false, calls: 0 });
   Object.assign(mockLocation, {
     permission: 'granted', afterRequest: 'granted', requests: 0,
     position: { coords: { latitude: 46.8139, longitude: -71.2080 } },
@@ -570,5 +610,200 @@ describe('carte native : ma position', () => {
     await flush(50);
 
     expect(mockMapProps.current.showsUserLocation).toBe(true);
+  });
+});
+
+// ─── Revue indépendante : marqueurs dessinés par la carte Android ────────────
+//
+// Sur Android (nouvelle architecture), react-native-maps dessine TOUTE vue
+// custom d'un marqueur dans un bitmap de 100 x 100 pixels, quelle que soit la
+// taille de la vue. Le rendu natif ne peut pas être exécuté ici : on vérifie ce
+// que l'écran DEMANDE à la carte (image ou vue, tailles, ancre), par plateforme.
+
+const ANDROID_BITMAP_PX = 100;
+
+/** L'épingle (carré tourné de 45°, pointe en bas) tient dans la boîte, pointe au milieu du bord inférieur. */
+function expectPinFitsBox(views: Record<string, any>[], pixelRatio: number) {
+  const [box, pin] = views;
+  const side = ANDROID_BITMAP_PX / pixelRatio;
+  expect(box.width).toBeCloseTo(side, 6);
+  expect(box.height).toBeCloseTo(side, 6);
+
+  expect(pin.transform).toEqual([{ rotate: '-45deg' }]);
+  expect(pin.width).toBeCloseTo(pin.height, 6);
+  const centerX = pin.left + pin.width / 2;
+  const centerY = pin.top + pin.height / 2;
+  const halfDiagonal = (pin.width * Math.SQRT2) / 2;
+  // Pointe : au milieu du bord inférieur (c'est là que l'ancre 0.5, 1 la suppose)
+  expect(centerX).toBeCloseTo(side / 2, 6);
+  expect(centerY + halfDiagonal).toBeCloseTo(side, 6);
+  // Tête ronde (rayon = demi-côté) : rien ne dépasse de la boîte
+  expect(centerY - pin.width / 2).toBeGreaterThanOrEqual(0);
+  expect(centerX - pin.width / 2).toBeGreaterThanOrEqual(0);
+  expect(centerX + pin.width / 2).toBeLessThanOrEqual(side);
+  expect(pin.width).toBeGreaterThan(side / 2); // et elle reste bien visible
+}
+
+describe('carte native Android : marqueurs', () => {
+  const RNPlatform = jest.requireActual('react-native').Platform as { OS: string };
+
+  beforeEach(() => {
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    RNPlatform.OS = 'android';
+  });
+  afterEach(() => { RNPlatform.OS = 'ios'; });
+
+  it('RÉGRESSION : une prise seule est dessinée par une IMAGE, ancrée à sa pointe (avant : vue custom coupée à 100 px)', async () => {
+    const r = await renderMap();
+    await zoomIn();
+    await captureIcons(r);
+
+    const shown = markers(r);
+    expect(shown).toHaveLength(4);
+    for (const marker of shown) {
+      expect(marker.props.image?.uri).toMatch(/^data:image\/png/);
+      expect(viewsIn(marker)).toHaveLength(0); // aucune vue custom à dessiner par la carte
+      expect(marker.props.anchor.x).toBe(0.5);
+      expect(marker.props.anchor.y).toBeCloseTo(46 / 48); // pointe de l'épingle de l'image
+    }
+    // Toucher l'image ouvre toujours la fiche de la prise
+    await act(async () => { markerAt(r, 46.9425)?.props.onPress({ stopPropagation: () => undefined }); });
+    expect(texts(r)).toContain('Brochet');
+  });
+
+  it('le marqueur natif est RECRÉÉ quand son image arrive (une vue et une image ne se mélangent pas)', async () => {
+    const r = await renderMap();
+    await zoomIn();
+    expect(markerAt(r, 46.9412)?.props.image).toBeUndefined(); // image pas encore prête : épingle de secours
+    mockMarkerLog.length = 0;
+
+    await captureIcons(r);
+
+    expect(mockMarkerLog).toContain('-vue@46.9412');
+    expect(mockMarkerLog).toContain('+image@46.9412');
+  });
+
+  it.each([2.625, 3, 3.5, 4])(
+    'RÉGRESSION : en attendant l\'image, l\'épingle de secours tient dans les 100 px (densité %s)',
+    async (pixelRatio) => {
+      jest.spyOn(PixelRatio, 'get').mockReturnValue(pixelRatio);
+      const r = await renderMap();
+      await zoomIn();
+
+      const shown = markers(r);
+      expect(shown).toHaveLength(4);
+      for (const marker of shown) {
+        expect(marker.props.image).toBeUndefined();
+        expect(marker.props.anchor).toEqual({ x: 0.5, y: 1 });
+        expectPinFitsBox(viewsIn(marker), pixelRatio);
+      }
+    },
+  );
+
+  it('si la capture échoue pour de bon, chaque prise garde son épingle de secours', async () => {
+    mockViewShot.fails = true;
+    const r = await renderMap();
+    await zoomIn();
+    await captureIcons(r, 1900); // 6 tentatives espacées, puis abandon
+
+    expect(mockViewShot.calls).toBeGreaterThanOrEqual(6);
+    const shown = markers(r);
+    expect(shown).toHaveLength(4);
+    for (const marker of shown) {
+      expect(marker.props.image).toBeUndefined();
+      expectPinFitsBox(viewsIn(marker), PixelRatio.get());
+    }
+    // …et reste utilisable
+    await act(async () => { markerAt(r, 46.9425)?.props.onPress({ stopPropagation: () => undefined }); });
+    expect(texts(r)).toContain('Brochet');
+  });
+
+  it('RÉGRESSION : l\'épingle provisoire d\'un groupe tient aussi dans les 100 px, puis laisse place à la pastille', async () => {
+    jest.spyOn(PixelRatio, 'get').mockReturnValue(3.5);
+    const r = await renderMap();
+    expect(markers(r)).toHaveLength(1); // vue large : un groupe de 4 prises
+    expect(markers(r)[0].props.image).toBeUndefined();
+    expectPinFitsBox(viewsIn(markers(r)[0]), 3.5);
+
+    await captureIcons(r);
+
+    expect(markers(r)).toHaveLength(1);
+    expect(markers(r)[0].props.image?.uri).toMatch(/^data:image\/png/);
+    expect(markers(r)[0].props.anchor).toEqual({ x: 0.5, y: 0.5 });
+  });
+
+  it.each([2.625, 3.5, 4])(
+    'RÉGRESSION : les poignées du dessin de zone sont centrées dans les 100 px (densité %s ; avant : décalées du coin qu\'elles déplacent)',
+    async (pixelRatio) => {
+      jest.spyOn(PixelRatio, 'get').mockReturnValue(pixelRatio);
+      const side = ANDROID_BITMAP_PX / pixelRatio;
+      const r = await renderMap();
+
+      // Dessin point par point : un sommet
+      await pressText(r, 'zones.button');
+      await pressText(r, 'zones.draw');
+      await act(async () => {
+        mockMapProps.current.onPress({ nativeEvent: { coordinate: { latitude: 46.95, longitude: -71.4 } } });
+      });
+      const vertex = markerAt(r, 46.95);
+      expect(vertex?.props.anchor).toEqual({ x: 0.5, y: 0.5 });
+      const [vertexBox, vertexHandle] = viewsIn(vertex as ReactTestInstance);
+      expect(vertexBox).toMatchObject({ alignItems: 'center', justifyContent: 'center' });
+      expect(vertexBox.width).toBeCloseTo(side, 6);
+      expect(vertexBox.height).toBeCloseTo(side, 6);
+      expect(vertexHandle.width).toBe(14);
+      expect(vertexHandle.height).toBe(14);
+
+      // Zone rapide : le centre du cercle (au centre de la vue : 46.94, -71.39)
+      await pressText(r, 'zones.modeCircle');
+      await flush();
+      const center = markerAt(r, 46.94);
+      expect(center?.props.anchor).toEqual({ x: 0.5, y: 0.5 });
+      const [centerBox, centerHandle] = viewsIn(center as ReactTestInstance);
+      expect(centerBox).toMatchObject({ alignItems: 'center', justifyContent: 'center' });
+      expect(centerBox.width).toBeCloseTo(side, 6);
+      expect(centerBox.height).toBeCloseTo(side, 6);
+      // La poignée garde sa taille tant qu'elle tient dans la boîte, sinon elle la remplit
+      expect(centerHandle.width).toBeCloseTo(Math.min(28, side), 6);
+      expect(centerHandle.height).toBeCloseTo(centerHandle.width, 6);
+      expect(centerHandle.borderRadius).toBeCloseTo(centerHandle.width / 2, 6);
+    },
+  );
+});
+
+describe('carte native iOS : marqueurs inchangés', () => {
+  beforeEach(() => net.__setState({ isConnected: false, isInternetReachable: false }));
+
+  it('une prise seule garde son épingle en vue custom ; seuls les groupes passent par une image', async () => {
+    const r = await renderMap();
+    await captureIcons(r);
+    expect(markers(r)).toHaveLength(1);
+    expect(markers(r)[0].props.image?.uri).toMatch(/^data:image\/png/); // le groupe
+
+    await zoomIn();
+    await captureIcons(r);
+
+    const shown = markers(r);
+    expect(shown).toHaveLength(4);
+    for (const marker of shown) {
+      expect(marker.props.image).toBeUndefined();
+      expect(marker.props.anchor).toEqual({ x: 0.5, y: 1 });
+      const [container, pin] = viewsIn(marker);
+      expect(container).toMatchObject({ width: 44, height: 44 });
+      expect(pin).toMatchObject({ width: 26, height: 26 });
+    }
+    expect(mockViewShot.calls).toBe(1); // aucune image d'épingle n'est fabriquée
+  });
+
+  it('les poignées du dessin de zone gardent leur vue d\'origine', async () => {
+    const r = await renderMap();
+    await pressText(r, 'zones.button');
+    await pressText(r, 'zones.draw');
+    await act(async () => {
+      mockMapProps.current.onPress({ nativeEvent: { coordinate: { latitude: 46.95, longitude: -71.4 } } });
+    });
+    const views = viewsIn(markerAt(r, 46.95) as ReactTestInstance);
+    expect(views).toHaveLength(1);
+    expect(views[0]).toMatchObject({ width: 14, height: 14 });
   });
 });

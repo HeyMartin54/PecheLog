@@ -1,9 +1,11 @@
-import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  PixelRatio,
+  Platform,
   Pressable,
   ScrollView,
   Share,
@@ -22,7 +24,14 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
-import { useMarkerIcons, CLUSTER_ANCHOR, type MarkerSpec } from '@/components/MarkerIconFactory';
+import {
+  useMarkerIcons,
+  androidMarkerBox,
+  fallbackPinLayout,
+  CLUSTER_ANCHOR,
+  PIN_ANCHOR,
+  type MarkerSpec,
+} from '@/components/MarkerIconFactory';
 import { useCatches } from '@/lib/hooks/useCatches';
 import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
 import { getPositionSafe } from '@/lib/locationSafe';
@@ -136,6 +145,74 @@ function TrackedMarker({ children, ...props }: ComponentProps<typeof Marker>) {
       {children}
     </Marker>
   );
+}
+
+// ─── Vues custom des marqueurs ────────────────────────────────────────────────
+// Android dessine toute vue custom d'un marqueur dans un bitmap de 100 x 100
+// pixels (voir MarkerIconFactory). Une prise seule y est donc dessinée par une
+// IMAGE, comme les groupes ; mettre cette constante à false revient à l'épingle
+// en vue custom partout.
+const ANDROID_PINS_AS_IMAGES = true;
+
+const PIN_SIZE = 26;
+const PIN_DOT_SIZE = 8;
+const CIRCLE_CENTER_SIZE = 28;
+
+/**
+ * Épingle en vue custom : marqueur d'une prise seule sur iOS ; sur Android,
+ * épingle de secours tant que l'image n'est pas prête (ou si sa capture échoue).
+ */
+function PinView({ color }: { color: string }) {
+  if (Platform.OS !== 'android') {
+    return (
+      <View style={styles.pinContainer}>
+        <View style={[styles.pinShape, { backgroundColor: color }]}>
+          <View style={styles.pinDot} />
+        </View>
+      </View>
+    );
+  }
+  // Android : carré de 100 pixels, épingle entière dedans, pointe en bas au centre
+  const box = androidMarkerBox(PixelRatio.get());
+  const { size, left, top } = fallbackPinLayout(box, PIN_SIZE);
+  const dot = (size * PIN_DOT_SIZE) / PIN_SIZE;
+  return (
+    <View style={{ width: box, height: box }}>
+      <View
+        style={[
+          styles.pinShape,
+          {
+            position: 'absolute', left, top, width: size, height: size,
+            borderTopLeftRadius: size / 2, borderTopRightRadius: size / 2, borderBottomRightRadius: size / 2,
+            backgroundColor: color,
+          },
+        ]}
+      >
+        <View style={[styles.pinDot, { width: dot, height: dot, borderRadius: dot / 2 }]} />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * Poignée du dessin de zone (ancre 0.5, 0.5). Android : centrée dans le carré
+ * de 100 pixels — sinon l'ancre tombait à côté du coin qu'elle déplace.
+ */
+function HandleBox({ children }: { children: ReactNode }) {
+  if (Platform.OS !== 'android') return <>{children}</>;
+  const box = androidMarkerBox(PixelRatio.get());
+  return (
+    <View style={{ width: box, height: box, alignItems: 'center', justifyContent: 'center' }}>
+      {children}
+    </View>
+  );
+}
+
+/** Android, écran très dense : une poignée ronde plus grande que la boîte est ramenée à sa taille. */
+function fitHandle(size: number) {
+  if (Platform.OS !== 'android') return null;
+  const box = androidMarkerBox(PixelRatio.get());
+  return size <= box ? null : { width: box, height: box, borderRadius: box / 2 };
 }
 
 // ─── Composant principal ──────────────────────────────────────────────────────
@@ -666,12 +743,14 @@ export default function MapScreen() {
     [getColor],
   );
 
+  const pinsAsImages = ANDROID_PINS_AS_IMAGES && Platform.OS === 'android';
+
   const markerSpecs = useMemo<MarkerSpec[]>(() => {
     const seen = new Set<string>();
     const list: MarkerSpec[] = [];
     for (const c of renderedClusters) {
-      // Seuls les clusters utilisent une image ; les prises uniques restent en épingle custom.
-      if (c.catches.length <= 1) continue;
+      // iOS : seuls les groupes utilisent une image ; les prises seules restent en épingle custom.
+      if (c.catches.length <= 1 && !pinsAsImages) continue;
       const spec = clusterSpec(c);
       if (!seen.has(spec.sig)) {
         seen.add(spec.sig);
@@ -679,7 +758,7 @@ export default function MapScreen() {
       }
     }
     return list;
-  }, [renderedClusters, clusterSpec]);
+  }, [renderedClusters, clusterSpec, pinsAsImages]);
 
   const { icons: markerIcons, renderer: markerIconRenderer } = useMarkerIcons(markerSpecs);
 
@@ -1036,7 +1115,9 @@ export default function MapScreen() {
               setDraftPoints((prev) => prev.map((pt, i) => (i === idx ? { latitude, longitude } : pt)));
             }}
           >
-            <View style={styles.draftVertex} />
+            <HandleBox>
+              <View style={styles.draftVertex} />
+            </HandleBox>
           </TrackedMarker>
         ))}
         {/* Mode cercle : centre déplaçable par glisser */}
@@ -1053,18 +1134,44 @@ export default function MapScreen() {
           >
             {/* Vues simples uniquement (pas de glyphe de police) : la capture bitmap
                 Android rogne les vues custom complexes — cf. mémoire projet marqueurs */}
-            <View style={styles.circleCenterMarker}>
-              <View style={styles.circleCenterDot} />
-            </View>
+            <HandleBox>
+              <View style={[styles.circleCenterMarker, fitHandle(CIRCLE_CENTER_SIZE)]}>
+                <View style={styles.circleCenterDot} />
+              </View>
+            </HandleBox>
           </TrackedMarker>
         )}
         {renderedClusters.map((cluster) => {
           const isCluster = cluster.catches.length > 1;
 
-          // ── Prise unique : épingle custom d'origine (fiable, fonctionnait bien) ──
+          // ── Prise unique ──
           if (!isCluster) {
             const singleCatch = cluster.catches[0];
             const pinColor = getColor(singleCatch.species);
+            const selectCatch = (e: { stopPropagation: () => void }) => {
+              e.stopPropagation();
+              setSelectedCatch(singleCatch);
+              setOpenPanel(null);
+            };
+            // Android : image PNG (générée hors-écran), comme les groupes. La clé
+            // diffère de celle de l'épingle de secours : le marqueur natif est
+            // recréé (une vue custom et une image ne se mélangent pas).
+            const pinSig = clusterSpec(cluster).sig;
+            const pinUri = pinsAsImages ? markerIcons[pinSig] : undefined;
+            if (pinUri) {
+              return (
+                <Marker
+                  key={`${cluster.id}:img:${pinSig}`}
+                  coordinate={{ latitude: cluster.latitude, longitude: cluster.longitude }}
+                  anchor={PIN_ANCHOR}
+                  tracksViewChanges={false}
+                  onPress={selectCatch}
+                  image={{ uri: pinUri }}
+                />
+              );
+            }
+            // iOS, ou Android tant que l'image n'est pas prête (ou si sa capture
+            // échoue durablement) : épingle en vue custom.
             return (
               <TrackedMarker
                 // La couleur fait partie de la clé : si une couleur personnalisée
@@ -1073,13 +1180,9 @@ export default function MapScreen() {
                 key={`${cluster.id}:${pinColor}`}
                 coordinate={{ latitude: cluster.latitude, longitude: cluster.longitude }}
                 anchor={{ x: 0.5, y: 1 }}
-                onPress={(e) => { e.stopPropagation(); setSelectedCatch(singleCatch); setOpenPanel(null); }}
+                onPress={selectCatch}
               >
-                <View style={styles.pinContainer}>
-                  <View style={[styles.pinShape, { backgroundColor: pinColor }]}>
-                    <View style={styles.pinDot} />
-                  </View>
-                </View>
+                <PinView color={pinColor} />
               </TrackedMarker>
             );
           }
@@ -1103,11 +1206,7 @@ export default function MapScreen() {
                 anchor={{ x: 0.5, y: 1 }}
                 onPress={zoomToCluster}
               >
-                <View style={styles.pinContainer}>
-                  <View style={[styles.pinShape, { backgroundColor: clusterColor }]}>
-                    <View style={styles.pinDot} />
-                  </View>
-                </View>
+                <PinView color={clusterColor} />
               </TrackedMarker>
             );
           }
