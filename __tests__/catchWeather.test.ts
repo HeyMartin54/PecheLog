@@ -89,6 +89,78 @@ describe('météo à un moment passé (Open-Meteo)', () => {
     expect(result).toMatchObject({ status: 'ok', weather: { temperature_c: 14 } });
   });
 
+  it('RÉGRESSION : la période demandée contient TOUJOURS la prise, quel que soit son âge (prises de 16 à 17 jours)', async () => {
+    // Faux service qui répond comme Open-Meteo en timezone=UTC :
+    //  - prévisions : de 00 h UTC, `past_days` jours avant aujourd'hui, jusqu'à
+    //    la fin d'aujourd'hui ;
+    //  - archives : les journées UTC demandées.
+    // La « température » de chaque relevé est son heure absolue (modulo 1000) :
+    // on vérifie ainsi que le relevé retenu est bien voisin de la prise.
+    const HOUR = 3_600_000;
+    const DAY = 24 * HOUR;
+    const serve = (url: string) => {
+      const todayStart = Math.floor(Date.now() / DAY) * DAY;
+      let from: number;
+      let to: number;
+      const past = /past_days=(\d+)/.exec(url);
+      if (url.includes('/v1/forecast') && past) {
+        from = todayStart - Number(past[1]) * DAY;
+        to = todayStart + DAY;
+      } else {
+        const range = /start_date=(\d{4}-\d{2}-\d{2})&end_date=(\d{4}-\d{2}-\d{2})/.exec(url);
+        if (!range) throw new Error(`requête inattendue : ${url}`);
+        from = Date.parse(`${range[1]}T00:00:00Z`);
+        to = Date.parse(`${range[2]}T00:00:00Z`) + DAY;
+      }
+      const time: string[] = [];
+      const temperature_2m: number[] = [];
+      for (let t = from; t < to; t += HOUR) {
+        time.push(new Date(t).toISOString().slice(0, 16));
+        temperature_2m.push((t / HOUR) % 1000);
+      }
+      const filler = time.map(() => 5);
+      return {
+        hourly: { time, temperature_2m, windspeed_10m: filler, winddirection_10m: filler, weathercode: time.map(() => 3) },
+      };
+    };
+    global.fetch = jest.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => serve(String(url)),
+    })) as unknown as typeof fetch;
+
+    // À trois moments de la journée UTC (juste après minuit : le pire cas)…
+    const missed: string[] = [];
+    for (const now of ['2026-12-22T01:00:00.000Z', '2026-12-22T15:00:00.000Z', '2026-12-22T23:30:00.000Z']) {
+      (Date.now as jest.Mock).mockReturnValue(Date.parse(now));
+      // … pour des prises âgées de 2 heures à 20 jours, par pas de 5 heures.
+      for (let ageHours = 2; ageHours <= 20 * 24; ageHours += 5) {
+        const catchTs = Date.parse(now) - ageHours * HOUR + 20 * 60_000; // à « h 20 »
+        const result = await fetchWeatherAtTime(46.8, -71.2, new Date(catchTs).toISOString());
+        // Le relevé retenu doit être l'une des deux heures qui encadrent la prise
+        // (les archives ne couvrent que la journée UTC de la prise : à 23 h 50,
+        // c'est le relevé de 23 h qui sert, pas celui de minuit le lendemain).
+        const around = [Math.floor(catchTs / HOUR) % 1000, Math.ceil(catchTs / HOUR) % 1000];
+        if (result.status !== 'ok' || !around.includes(result.weather.temperature_c as number)) {
+          missed.push(`${now} − ${ageHours} h → ${result.status}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+  });
+
+  it('bascule vers les archives à 15 jours ; avant, les jours passés demandés ne dépassent jamais 16', async () => {
+    const fetchMock = mockFetchJson({ hourly: { time: [] } });
+    const DAY = 24 * 3_600_000;
+
+    await fetchWeatherAtTime(46.8, -71.2, new Date(NOW - 14 * DAY - 23 * 3_600_000).toISOString()); // 14 j 23 h
+    expect(String(fetchMock.mock.calls[0][0])).toContain('api.open-meteo.com/v1/forecast');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('past_days=16');
+
+    await fetchWeatherAtTime(46.8, -71.2, new Date(NOW - 15 * DAY - 3_600_000).toISOString()); // 15 j 1 h
+    expect(String(fetchMock.mock.calls[1][0])).toContain('archive-api.open-meteo.com');
+  });
+
   it('ne renvoie jamais la météo d\'un AUTRE moment si la période reçue ne contient pas la prise', async () => {
     // Le service répond, mais pour une autre journée
     mockFetchJson(hourly('2026-07-10T00:00:00.000Z', 24));

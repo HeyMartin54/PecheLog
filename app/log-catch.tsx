@@ -190,9 +190,8 @@ function fmtTime(d: Date): string {
 
 export default function LogCatchScreen() {
   const router = useRouter();
+  // Identité locale (`cachedUserId`) : suffit pour saisir une prise, même sans session valide
   const { user, cachedUserId } = useAuth();
-  // Identité locale : suffit pour saisir une prise, même sans session valide
-  const knownUserId = user?.id ?? cachedUserId;
   const { settings, t, locale, fmtTemp } = useSettings();
   const insets = useSafeAreaInsets();
   const { activeSpecies } = useActiveSpecies();

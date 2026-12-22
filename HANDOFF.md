@@ -30,7 +30,14 @@ Ce qui a changé pour ce chantier dans la fusion :
   s'afficher. **Corrigé dans cette branche** : adresses signées (`lib/catchMedia.ts`,
   `lib/hooks/useCatchMediaUrls.ts`), le bucket reste privé. À relire avec le constat R-C2 (photos du détail).
 - Gardes de navigation (`login`, `(tabs)/_layout`) : la version de ce chantier a été gardée telle quelle.
-- Vérifications après fusion : voir la fin de `CLAUDE.md` et le message de commit de la fusion.
+- Vérifications faites sur la branche réunie (22 décembre 2026, après fusion aussi du commit `2584f83`) :
+  `npx tsc --noEmit` (seule l'erreur antérieure d'`ExternalLink.tsx`) ; `npm test` : **19 fichiers, 303 tests
+  réussis** ; `e2e/offline-scenario.mjs` : **25 vérifications sur 25** ; exports web et Android réussis ; scénario
+  navigateur des leurres contre un vrai PostgreSQL + PostgREST (hors dépôt) : 158 vérifications sur 158, dont
+  « créer un leurre hors-ligne → envoyé au retour du réseau, sans doublon ». Rien n'a été vérifié sur un appareil.
+- **Piège rencontré** : `npx expo export` réutilise le cache de Metro même quand `EXPO_PUBLIC_SUPABASE_URL` change.
+  Après un export sans la variable, l'export « faux serveur » gardait l'adresse réelle (l'app restait sur l'écran de
+  connexion, 3 vérifications sur 25). Ajouter `--clear` à la commande d'export du scénario navigateur.
 
 ## Objectif fixé par l'utilisateur
 
@@ -229,7 +236,7 @@ synchro, magasin, authentification, écrans) avec le mobile, mais pas la carte n
 node e2e/mock-supabase.mjs
 ```
 ```bash
-EXPO_PUBLIC_SUPABASE_URL=http://localhost:54321 EXPO_PUBLIC_SUPABASE_ANON_KEY=test-anon-key npx expo export -p web --output-dir /tmp/dist-e2e
+EXPO_PUBLIC_SUPABASE_URL=http://localhost:54321 EXPO_PUBLIC_SUPABASE_ANON_KEY=test-anon-key npx expo export -p web --clear --output-dir /tmp/dist-e2e
 ```
 ```bash
 node e2e/static-server.mjs /tmp/dist-e2e 8081

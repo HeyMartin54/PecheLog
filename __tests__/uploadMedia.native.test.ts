@@ -9,6 +9,7 @@ import { server } from './helpers/fakeSupabase';
 
 jest.mock('@/lib/supabase', () => require('./helpers/fakeSupabase'));
 
+import { uploadLureMedia } from '@/lib/uploadLureMedia';
 import { UploadError, contentTypeForPath, storageErrorStatus, uploadMediaFile } from '@/lib/uploadMedia';
 
 const createUploadTask = FileSystem.createUploadTask as unknown as jest.Mock;
@@ -55,6 +56,21 @@ describe('envoi natif : requête construite', () => {
     const first = await uploadMediaFile(LOCAL, 'user-1', 'catch-1', 'photo', 'media-1');
     const second = await uploadMediaFile(LOCAL, 'user-1', 'catch-1', 'photo', 'media-1');
     expect(second.storagePath).toBe(first.storagePath);
+  });
+
+  it('photo d\'un leurre : même envoi natif, mais vers le bucket public des leurres et le dossier de l\'utilisateur', async () => {
+    respondWith(200, '{"Key":"lure-media/x"}');
+
+    const { storagePath } = await uploadLureMedia('file:///cache/ImagePicker/leurre.png', 'user-1');
+
+    // Chemin accepté par la base : lures/<userId>/<horodatage>-<6 caractères>.jpg
+    expect(storagePath).toMatch(/^lures\/user-1\/\d+-[a-z0-9]{6}\.jpg$/);
+    const [url, fileUri, options] = createUploadTask.mock.calls[0];
+    // Jamais dans catch-media : ce bucket est privé et n'accepte que le dossier <userId>/…
+    expect(url).toBe(`https://fake.supabase.co/storage/v1/object/lure-media/${storagePath}`);
+    expect(fileUri).toBe('file:///cache/ImagePicker/leurre.png');
+    // Le type envoyé est celui du fichier choisi (ici PNG) : le bucket n'accepte que des images
+    expect(options.headers).toMatchObject({ Authorization: 'Bearer jwt', 'Content-Type': 'image/png' });
   });
 
   it('conserve l\'extension et le type d\'une vidéo iOS (.mov)', async () => {
