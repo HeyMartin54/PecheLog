@@ -358,3 +358,161 @@ describe('voyages : installation existante (avant le rangement par compte)', () 
     expect((await loadActiveTrip())?.id).toBe('trip_en_cours');
   });
 });
+
+describe('voyages : installation utilisée avec deux comptes (un voyage adopté est à l\'autre)', () => {
+  const OTHER = 'user-2';
+  const serverRow = (id: string, userId: string, overrides: Record<string, unknown> = {}) => ({
+    id, user_id: userId, started_at: '2026-05-01T08:00:00.000Z', ended_at: '2026-05-01T18:00:00.000Z',
+    lakes: [], companions: [], lures_selected: [], notes: null, ...overrides,
+  });
+  const dirtyFlag = () => AsyncStorage.getItem(`@pechelog_trips_dirty:${USER}`);
+
+  beforeEach(() => {
+    // Le serveur applique la politique « chacun ses voyages » (RLS de DATABASE.md)
+    server.ownerColumn = { trips: 'user_id' };
+  });
+
+  it('RÉGRESSION : le voyage d\'un autre compte ne bloque plus l\'envoi ; il quitte cet appareil et reste intact sur le serveur', async () => {
+    // L'autre compte a utilisé ce téléphone avant : son voyage est sur le serveur…
+    trips().push(serverRow('trip_autre', OTHER));
+    // … et dans les clés communes de l'ancienne version, attribuées au compte courant
+    await AsyncStorage.setItem(
+      '@pechelog_trip_history',
+      JSON.stringify([trip('trip_autre', { startedAt: '2026-05-01T08:00:00.000Z', endedAt: '2026-05-01T18:00:00.000Z' })]),
+    );
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '0');
+    await setTripStorageUser(USER);
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['trip_autre']);
+
+    goOffline();
+    await saveActiveTrip(trip('trip_moi'));
+    goOnline();
+
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    // Mon voyage est arrivé, à mon nom ; celui de l'autre n'a pas bougé
+    expect(trips().find((t) => t.id === 'trip_moi')).toMatchObject({ user_id: USER, ended_at: null });
+    expect(trips().find((t) => t.id === 'trip_autre')).toEqual(serverRow('trip_autre', OTHER));
+    // Ce n'était pas mon voyage : il n'est plus dans mon historique
+    expect(await loadTripHistory()).toEqual([]);
+    expect((await loadActiveTrip())?.id).toBe('trip_moi');
+    expect(await dirtyFlag()).toBe('0');
+
+    // … et la réconciliation avec le serveur fonctionne de nouveau
+    const state = await refreshTripsFromServer();
+    expect(state?.active?.id).toBe('trip_moi');
+    expect(state?.history).toEqual([]);
+  });
+
+  it('le voyage ACTIF adopté qui appartient à un autre compte est retiré lui aussi ; les miens partent', async () => {
+    trips().push(serverRow('trip_autre', OTHER, { ended_at: null }));
+    await AsyncStorage.setItem('@pechelog_active_trip', JSON.stringify(trip('trip_autre')));
+    await AsyncStorage.setItem(
+      '@pechelog_trip_history',
+      JSON.stringify([trip('trip_moi', { startedAt: '2026-04-01T08:00:00.000Z', endedAt: '2026-04-01T18:00:00.000Z' })]),
+    );
+    await AsyncStorage.setItem('@pechelog_trips_dirty', '1');
+    await setTripStorageUser(USER);
+
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+
+    expect(await loadActiveTrip()).toBeNull();
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['trip_moi']);
+    expect(trips().find((t) => t.id === 'trip_moi')?.user_id).toBe(USER);
+    expect(trips().find((t) => t.id === 'trip_autre')).toEqual(serverRow('trip_autre', OTHER, { ended_at: null }));
+  });
+
+  it('un refus pour une AUTRE raison ne retire rien : les autres voyages partent, l\'envoi reste en échec', async () => {
+    await setTripStorageUser(USER);
+    goOffline();
+    await saveActiveTrip(trip('trip_ancien', { startedAt: '2026-04-01T08:00:00.000Z' }));
+    await saveActiveTrip(trip('trip_actif'));
+    goOnline();
+    const refusal = {
+      data: null,
+      error: { message: 'new row for relation "trips" violates check constraint', code: '23514' },
+      status: 400,
+    };
+    // L'envoi groupé est refusé, puis — un par un — le voyage actif (envoyé en premier)
+    server.failures.push({ table: 'trips', op: 'upsert', result: refusal }, { table: 'trips', op: 'upsert', result: refusal });
+
+    expect(await syncLocalTripsToSupabase()).toBe(false);
+
+    expect(trips().map((t) => t.id)).toEqual(['trip_ancien']);
+    expect((await loadActiveTrip())?.id).toBe('trip_actif');
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['trip_ancien']);
+    expect(await dirtyFlag()).toBe('1');
+  });
+
+  it('une coupure réseau pendant l\'envoi un par un ne retire rien', async () => {
+    trips().push(serverRow('trip_autre', OTHER));
+    await setTripStorageUser(USER);
+    await AsyncStorage.setItem(
+      `@pechelog_trip_history:${USER}`,
+      JSON.stringify([trip('trip_autre', { startedAt: '2026-05-01T08:00:00.000Z', endedAt: '2026-05-01T18:00:00.000Z' })]),
+    );
+    goOffline();
+    await saveActiveTrip(trip('trip_moi'));
+    goOnline();
+    // Le serveur refuse l'envoi groupé, puis le réseau tombe
+    let upserts = 0;
+    server.onRequest = (table, op) => {
+      if (table === 'trips' && op === 'upsert' && ++upserts === 2) server.online = false;
+    };
+
+    expect(await syncLocalTripsToSupabase()).toBe(false);
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['trip_autre']);
+    expect((await loadActiveTrip())?.id).toBe('trip_moi');
+
+    // Au retour du réseau, tout rentre dans l'ordre
+    server.online = true;
+    server.onRequest = null;
+    expect(await syncLocalTripsToSupabase()).toBe(true);
+    expect(await loadTripHistory()).toEqual([]);
+    expect(trips().find((t) => t.id === 'trip_moi')?.user_id).toBe(USER);
+  });
+
+  it('la session passe à un autre compte pendant l\'envoi : le refus du serveur ne retire aucun voyage', async () => {
+    await setTripStorageUser(USER);
+    goOffline();
+    await saveActiveTrip(trip('trip_ancien', { startedAt: '2026-04-01T08:00:00.000Z' }));
+    await saveActiveTrip(trip('trip_actif'));
+    goOnline();
+    // Les lignes partent au nom de USER avec le jeton d'un autre : toutes refusées (42501)
+    server.onRequest = (table, op) => {
+      if (table === 'trips' && op === 'upsert') server.sessionUserId = OTHER;
+    };
+
+    expect(await syncLocalTripsToSupabase()).toBe(false);
+
+    expect((await loadActiveTrip())?.id).toBe('trip_actif');
+    expect((await loadTripHistory()).map((t) => t.id)).toEqual(['trip_ancien']);
+    expect(trips()).toEqual([]);
+    server.onRequest = null;
+    server.sessionUserId = USER;
+  });
+
+  it('un refus 42501 qui ne vient pas d\'un voyage d\'un autre compte (accès à la table refusé) ne retire rien', async () => {
+    await setTripStorageUser(USER);
+    goOffline();
+    await saveActiveTrip(trip('trip_actif'));
+    goOnline();
+    const denied = {
+      data: null,
+      error: { message: 'permission denied for table trips', code: '42501' },
+      status: 403,
+    };
+    // Envoi groupé, envoi un par un, puis la lecture de vérification : tout est refusé
+    server.failures.push(
+      { table: 'trips', op: 'upsert', result: denied },
+      { table: 'trips', op: 'upsert', result: denied },
+      { table: 'trips', op: 'select', result: denied },
+    );
+
+    expect(await syncLocalTripsToSupabase()).toBe(false);
+
+    expect(server.failures).toEqual([]);
+    expect((await loadActiveTrip())?.id).toBe('trip_actif');
+    expect(await dirtyFlag()).toBe('1');
+  });
+});

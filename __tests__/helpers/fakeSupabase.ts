@@ -7,6 +7,8 @@
 //  • pannes injectables pour une table / opération donnée ;
 //  • colonnes connues (facultatif) : une clé inconnue dans les données envoyées
 //    est refusée (PGRST204, HTTP 400), comme le fait PostgREST ;
+//  • lignes propres à chaque compte (facultatif, `ownerColumn`) : la politique
+//    RLS « USING (auth.uid() = user_id) WITH CHECK (idem) » de DATABASE.md ;
 //  • latence optionnelle, pour tester ce qui arrive PENDANT une requête.
 
 type Row = Record<string, unknown>;
@@ -28,6 +30,18 @@ export const server = {
   failures: [] as { table: string; op: Op; result: Result }[],
   /** Colonnes de chaque table (si renseigné : toute autre clé est refusée) */
   columns: {} as Record<string, string[]>,
+  /**
+   * Colonne qui porte le propriétaire des lignes d'une table, ex.
+   * `{ trips: 'user_id' }` (si renseigné pour la table) :
+   *  • un select ne retourne que les lignes de l'utilisateur de la session ;
+   *  • un upsert qui tombe sur une ligne d'un autre compte, ou qui écrit une
+   *    ligne au nom d'un autre, est refusé EN ENTIER (42501, HTTP 403) : c'est
+   *    ce que fait PostgreSQL pour INSERT … ON CONFLICT DO UPDATE ;
+   *  • un update / delete qui touche une ligne d'un autre compte est refusé de
+   *    même. (PostgreSQL, lui, ignorerait ces lignes sans rien dire : ici le
+   *    refus rend visible une requête qui vise les données d'un autre.)
+   */
+  ownerColumn: {} as Record<string, string>,
   /** Journal de toutes les requêtes reçues */
   log: [] as { table: string; op: Op; payload?: unknown }[],
   /** Appelé au début de chaque requête (pour agir « pendant » un envoi) */
@@ -40,6 +54,7 @@ export const server = {
     this.latencyMs = 0;
     this.failures = [];
     this.columns = {};
+    this.ownerColumn = {};
     this.log = [];
     this.onRequest = null;
   },
@@ -123,8 +138,32 @@ class Builder implements PromiseLike<Result> {
     }
 
     const rows = server.rows(this.table);
-    const matches = (r: Row) => this.filters.every((f) => f(r));
+    const ownerColumn = server.ownerColumn[this.table];
+    const foreign = (r: Row) => ownerColumn != null && r[ownerColumn] !== server.sessionUserId;
+    // Un select ne « voit » que les lignes de l'utilisateur (politique USING)
+    const matches = (r: Row) =>
+      this.filters.every((f) => f(r)) && !(this.op === 'select' && foreign(r));
     let affected: Row[] = [];
+
+    if (ownerColumn != null && this.op !== 'select') {
+      const incoming = (Array.isArray(this.payload) ? this.payload : [this.payload]) as Row[];
+      const conflict =
+        this.op === 'upsert' && incoming.some((raw) => rows.some((r) => r.id === raw.id && foreign(r)));
+      const refused =
+        this.op === 'insert' || this.op === 'upsert'
+          ? conflict || incoming.some((raw) => foreign(raw ?? {}))
+          : rows.some((r) => matches(r) && foreign(r));
+      if (refused) {
+        return {
+          data: null,
+          error: {
+            message: `new row violates row-level security policy${conflict ? ' (USING expression)' : ''} for table "${this.table}"`,
+            code: '42501',
+          },
+          status: 403,
+        };
+      }
+    }
 
     if (this.op === 'insert' || this.op === 'upsert') {
       const incoming = (Array.isArray(this.payload) ? this.payload : [this.payload]) as Row[];

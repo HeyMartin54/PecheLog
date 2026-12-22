@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { mayReachNetwork, withTimeout } from '@/lib/net';
-import { getSessionUserId, supabase } from '@/lib/supabase';
+import { isNetworkError, mayReachNetwork, withTimeout } from '@/lib/net';
+import { getSessionUserId, SESSION_MISSING_MESSAGE, supabase } from '@/lib/supabase';
 
 // ─── Voyages : local d'abord, serveur en arrière-plan ────────────────────────
 //
@@ -245,6 +245,97 @@ type PushOutcome = 'clean' | 'dirty' | 'failed';
 
 let pushing: Promise<boolean> | null = null;
 
+type PgError = { message?: string; code?: string } | null;
+
+/**
+ * Échec passager (réseau, délai, session à rafraîchir, serveur surchargé), par
+ * opposition à un REFUS du serveur : seul un refus dit quelque chose des
+ * données envoyées. (Même classement que pour les prises, lib/offlineSync.ts.)
+ */
+function isTransientFailure(error: PgError, status: number): boolean {
+  if ((error?.message ?? '').includes(SESSION_MISSING_MESSAGE)) return true;
+  if (status === 0 || status === 401 || status === 408 || status === 429 || status >= 500) return true;
+  if (error?.code === 'PGRST301' || error?.code === 'PGRST302' || error?.code === 'PGRST303') return true; // JWT
+  return isNetworkError(error);
+}
+
+/** Refus de la politique « chacun ses voyages » (RLS de la table trips). */
+const RLS_REFUSAL_CODE = '42501';
+
+/** Retire de l'appareil (voyage actif ou historique) un voyage qui n'est pas à ce compte. */
+async function forgetTrip(tripId: string, userId: string | null): Promise<void> {
+  // Relecture juste avant d'écrire : un changement local récent est conservé
+  if ((await readActive(userId))?.id === tripId) {
+    await AsyncStorage.removeItem(scopedKey(ACTIVE_TRIP_KEY, userId));
+  }
+  const history = await readHistory(userId);
+  if (history.some((t) => t.id === tripId)) {
+    await AsyncStorage.setItem(
+      scopedKey(TRIP_HISTORY_KEY, userId),
+      JSON.stringify(history.filter((t) => t.id !== tripId)),
+    );
+  }
+}
+
+/**
+ * L'envoi groupé a été refusé par le serveur : une seule ligne refusée fait
+ * échouer toute la requête, et plus AUCUN changement de voyage ne partait.
+ * On envoie donc les voyages un par un.
+ *
+ * Cas connu : un appareil utilisé avec deux comptes par une ancienne version.
+ * Les voyages y étaient communs ; ils ont tous été attribués au premier compte
+ * connu, y compris ceux que l'autre compte avait déjà envoyés sous son nom. Le
+ * serveur refuse d'y toucher (42501) : un tel voyage n'est pas à ce compte, il
+ * quitte SON rangement local. Il reste intact sur le serveur, où son
+ * propriétaire le retrouve en se connectant.
+ *
+ * Retourne les identifiants retirés, ou null si l'envoi n'a pas abouti.
+ */
+async function pushOneByOne(
+  rows: ReturnType<typeof tripToRow>[],
+  userId: string,
+  forUser: string | null,
+): Promise<string[] | null> {
+  const removed: string[] = [];
+  let refused = false;
+  for (const row of rows) {
+    const { error, status } = await withTimeout(
+      supabase.from('trips').upsert([row]),
+      REQUEST_TIMEOUT_MS,
+      'trips upsert',
+    );
+    if (!error) continue;
+    // Panne réseau ou de session : on ne sait rien de ce voyage, on réessaiera.
+    if (isTransientFailure(error, status)) return null;
+
+    if (error.code === RLS_REFUSAL_CODE) {
+      // Avant de retirer quoi que ce soit, deux vérifications. La session est
+      // toujours celle de ce compte (sinon le refus vient du changement de
+      // compte : TOUTES les lignes seraient refusées)…
+      if ((await getSessionUserId(REQUEST_TIMEOUT_MS)) !== userId) return null;
+      // … et ce voyage nous est invisible : il existe, sous un autre compte.
+      const check = await withTimeout(
+        supabase.from('trips').select('id').eq('id', row.id).maybeSingle(),
+        REQUEST_TIMEOUT_MS,
+        'trips check',
+      );
+      if (check.error && isTransientFailure(check.error, check.status)) return null;
+      if (!check.error && !check.data) {
+        console.warn('[TripStorage] voyage d\'un autre compte, retiré de cet appareil:', row.id);
+        await forgetTrip(row.id, forUser);
+        removed.push(row.id);
+        continue;
+      }
+    }
+
+    // Refusé pour une autre raison : le voyage reste où il est, les suivants
+    // partent quand même, et l'envoi sera retenté.
+    console.warn('[TripStorage] voyage refusé par le serveur:', row.id, error.message);
+    refused = true;
+  }
+  return refused ? null : removed;
+}
+
 async function doPush(): Promise<PushOutcome> {
   // Tout le passage travaille pour UN compte : celui connu au départ.
   const forUser = await currentOwner();
@@ -263,7 +354,7 @@ async function doPush(): Promise<PushOutcome> {
     readHistory(forUser),
     readDeletes(forUser),
   ]);
-  const snapshot = JSON.stringify([active, history, deletes]);
+  let snapshot = JSON.stringify([active, history, deletes]);
 
   // 1) Suppressions en attente
   if (deletes.length > 0) {
@@ -299,10 +390,22 @@ async function doPush(): Promise<PushOutcome> {
   // 3) Envoi (upsert : pousse aussi les ended_at posés hors-ligne)
   const rows = [...(active && pushActive ? [active] : []), ...history].map((t) => tripToRow(t, userId));
   if (rows.length > 0) {
-    const { error } = await withTimeout(supabase.from('trips').upsert(rows), REQUEST_TIMEOUT_MS, 'trips upsert');
+    const { error, status } = await withTimeout(
+      supabase.from('trips').upsert(rows),
+      REQUEST_TIMEOUT_MS,
+      'trips upsert',
+    );
     if (error) {
       console.warn('[TripStorage] envoi des voyages:', error.message);
-      return 'failed';
+      if (isTransientFailure(error, status)) return 'failed';
+      const removed = await pushOneByOne(rows, userId, forUser);
+      if (!removed) return 'failed';
+      // L'état local attendu ne contient plus les voyages retirés
+      snapshot = JSON.stringify([
+        active && removed.includes(active.id) ? null : active,
+        history.filter((t) => !removed.includes(t.id)),
+        deletes,
+      ]);
     }
   }
 
