@@ -438,6 +438,127 @@ describe('carte native : ouvrir un groupe de prises', () => {
     await pressText(r, 'Doré jaune');
     expect(mockPush).toHaveBeenCalledWith('/catch-detail?id=cccccccc-0000-4000-8000-000000000001');
   });
+
+  // ─── Durcissement : la carte refuse de zoomer autant que demandé ───────────
+  // (zoom maximal atteint, par exemple en vue satellite loin des villes)
+
+  /** Deux prises à ~22 m l'une de l'autre, seules sur leur lac. */
+  async function twoCatchesOnOneSpot() {
+    await saveCatchesCache(USER, [
+      cached('eeeeeeee-0000-4000-8000-000000000001', 'Doré jaune', 46.94120, -71.38710, 1),
+      cached('eeeeeeee-0000-4000-8000-000000000002', 'Brochet', 46.94100, -71.38690, 2),
+    ]);
+  }
+
+  /** Le temps passe (sans attendre) : un second appui n'est plus un double appui. */
+  function advanceClock() {
+    const now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now + 5000);
+  }
+
+  const tapGroup = async (r: ReactTestRenderer) => {
+    await act(async () => { markers(r)[0].props.onPress({ stopPropagation: () => undefined }); });
+  };
+
+  it('DURCISSEMENT : si la carte ne peut pas zoomer davantage, toucher le groupe une seconde fois fait défiler ses prises (avant : la même vue redemandée, sans fin)', async () => {
+    await twoCatchesOnOneSpot();
+    const r = await renderMap();
+    await flush(400);
+    // La carte est à son zoom maximal : la vue reste trop haute pour séparer les deux prises
+    await showRegion(46.9411, -71.387, 0.0058, 0.0042);
+    expect(markers(r)).toHaveLength(1);
+    mockMapApi.animateToRegion.mockClear();
+
+    await tapGroup(r);
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(1);
+    const [requested] = mockMapApi.animateToRegion.mock.calls[0];
+    expect(texts(r)).not.toContain('map.stackPosition');
+    // La carte recentre mais ne zoome pas : elle rapporte la même taille de vue
+    await showRegion(requested.latitude, requested.longitude, 0.0058, 0.0042);
+    expect(markers(r)).toHaveLength(1);
+
+    advanceClock();
+    await tapGroup(r);
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(1); // pas de seconde demande identique
+    expect(texts(r)).toContain('map.stackPosition');
+    expect(texts(r)).toContain('Brochet'); // la plus récente d'abord
+    await pressLabel(r, 'map.stackNext');
+    expect(texts(r)).toContain('Doré jaune');
+  });
+
+  it('DURCISSEMENT : même si la carte ne rapporte rien après la demande (caméra déjà en place)', async () => {
+    await twoCatchesOnOneSpot();
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(46.9411, -71.387, 0.0058, 0.0042);
+    mockMapApi.animateToRegion.mockClear();
+
+    await tapGroup(r);
+    advanceClock();
+    await tapGroup(r);
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(1);
+    expect(texts(r)).toContain('map.stackPosition');
+  });
+
+  it('un double appui rapide sur un groupe ne montre pas la fiche : la caméra est encore en route', async () => {
+    await twoCatchesOnOneSpot();
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(46.94, -71.39, 0.5, 0.4);
+    mockMapApi.animateToRegion.mockClear();
+
+    await tapGroup(r);
+    await tapGroup(r);
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(2);
+    expect(texts(r)).not.toContain('map.stackPosition');
+  });
+
+  it('un groupe qui s\'est ouvert, puis reformé en reculant, zoome de nouveau quand on le touche', async () => {
+    await twoCatchesOnOneSpot();
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(46.94, -71.39, 0.5, 0.4);
+    mockMapApi.animateToRegion.mockClear();
+
+    await tapGroup(r);
+    const [requested] = mockMapApi.animateToRegion.mock.calls[0];
+    // La carte arrive : vue rapprochée, une épingle par prise
+    await showRegion(requested.latitude, requested.longitude, requested.longitudeDelta * 1.3, requested.longitudeDelta);
+    expect(markers(r)).toHaveLength(2);
+
+    // Le pêcheur recule : le groupe se reforme ; il le touche de nouveau
+    await showRegion(46.94, -71.39, 0.5, 0.4);
+    expect(markers(r)).toHaveLength(1);
+    advanceClock();
+    await tapGroup(r);
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(2);
+    expect(texts(r)).not.toContain('map.stackPosition');
+  });
+
+  it('après la fiche d\'un groupe impossible à ouvrir, reculer puis toucher le groupe zoome de nouveau', async () => {
+    await twoCatchesOnOneSpot();
+    const r = await renderMap();
+    await flush(400);
+    await showRegion(46.9411, -71.387, 0.0058, 0.0042);
+    mockMapApi.animateToRegion.mockClear();
+    await tapGroup(r);
+    advanceClock();
+    await tapGroup(r);
+    expect(texts(r)).toContain('map.stackPosition');
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(1);
+
+    // Vue d'ensemble : le même groupe, vu de loin
+    await showRegion(46.94, -71.39, 0.5, 0.4);
+    expect(markers(r)).toHaveLength(1);
+    await tapGroup(r);
+
+    expect(mockMapApi.animateToRegion).toHaveBeenCalledTimes(2);
+    expect(texts(r)).not.toContain('map.stackPosition');
+  });
 });
 
 describe('carte native : seuls les marqueurs utiles sont montés', () => {

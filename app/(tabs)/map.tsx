@@ -109,6 +109,13 @@ const WEATHER_OPTIONS = ['☀️ Ensoleillé', '⛅ Nuageux', '🌧️ Pluie', '
 /** Hauteur (en degrés) de la vue « autour de moi » du bouton « Ma position ». */
 const LOCATE_ME_DELTA = 0.02;
 
+// Groupe touché de nouveau (voir openCluster) : en deçà de ce délai, c'est un
+// double appui pendant que la caméra se déplace (400 ms) ; et deux hauteurs de
+// vue qui diffèrent de moins de 5 % sont le même zoom (la hauteur en degrés
+// varie un peu quand la carte glisse).
+const SAME_GROUP_RETAP_MS = 1000;
+const SAME_ZOOM_TOLERANCE = 0.05;
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 
@@ -720,6 +727,11 @@ export default function MapScreen() {
     );
   }, [clusters, viewRegion, targetRegion]);
 
+  // Dernière vue demandée pour ouvrir un groupe, et hauteur de la vue au moment
+  // de l'appui. Oubliée dès que la carte rapporte une vue de taille différente
+  // (la demande a eu un effet, ou le pêcheur a zoomé lui-même).
+  const lastOpenRequestRef = useRef<{ key: string; latDelta: number; at: number } | null>(null);
+
   /** Appui sur un groupe : l'ouvrir. */
   const openCluster = useCallback((cluster: Cluster) => {
     setOpenPanel(null);
@@ -731,7 +743,26 @@ export default function MapScreen() {
     }
     setSelection(null);
     const region = clusterOpenRegion(cluster.catches);
-    if (region) moveCamera(region, 400);
+    if (region) {
+      // Durcissement : la même vue a déjà été demandée pour ce groupe et la carte
+      // n'a pas changé de zoom depuis (zoom maximal atteint, par exemple en vue
+      // satellite loin des villes). La redemander ne changerait rien, à chaque
+      // appui : on fait défiler les prises du groupe dans la fiche.
+      const key = `${region.latitude}:${region.longitude}:${region.latitudeDelta}:${region.longitudeDelta}`;
+      const previous = lastOpenRequestRef.current;
+      if (previous?.key !== key) {
+        lastOpenRequestRef.current = {
+          key,
+          latDelta: lastRegionRef.current?.latitudeDelta ?? Infinity,
+          at: Date.now(),
+        };
+      } else if (Date.now() - previous.at >= SAME_GROUP_RETAP_MS) {
+        setSelection({ ids: sortByRecent(cluster.catches).map((c) => c.id), index: 0 });
+        return;
+      }
+      // (appui répété avant ce délai : la caméra est encore en route, on redemande)
+      moveCamera(region, 400);
+    }
   }, [mapDeltas.lat, moveCamera]);
 
   // ─── Icônes de marqueurs (PNG générés hors-écran) ──────────────────────────
@@ -1118,6 +1149,12 @@ export default function MapScreen() {
         }}
         onRegionChangeComplete={(r) => {
           lastRegionRef.current = r;
+          // Le zoom a changé depuis le dernier groupe touché : le toucher de
+          // nouveau redemandera sa vue (au lieu de faire défiler ses prises).
+          const opened = lastOpenRequestRef.current;
+          if (opened && !(Math.abs(r.latitudeDelta / opened.latDelta - 1) <= SAME_ZOOM_TOLERANCE)) {
+            lastOpenRequestRef.current = null;
+          }
           setViewRegion(r);
           setTargetRegion(null);
           const lat = quantizeDelta(r.latitudeDelta);
