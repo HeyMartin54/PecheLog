@@ -604,6 +604,11 @@ les scripts — en respectant ces règles, quel que soit l'outil :
   par `insert into storage.buckets`. Supprimer une ligne de `storage.objects` par SQL est bloqué (API de stockage seulement).
 - Désigner un compte sans manipuler de courriel : comparer `md5(lower(email))` lu dans `auth.users` à l'empreinte
   calculée localement.
+- Vérification de bout en bout : l'adresse de l'API du projet (`qgkwbjnqzhcesxtucrvt.supabase.co`) est ouverte sur
+  l'environnement « PecheLog ». Avec la clé publique de `lib/supabase.ts`, un appel **anonyme** à une fonction
+  réservée répond `42501` (elle est connue de l'API et refusée) ; une fonction absente du cache de l'API répond
+  `PGRST202`. Une adresse `…/storage/v1/object/public/<bucket>/…` répond « Object not found » pour un bucket
+  public et « Bucket not found » pour un bucket privé.
 
 ### Relevé du projet réel (22 décembre 2026)
 
