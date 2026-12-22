@@ -218,6 +218,7 @@ const weatherServices = { down: false, requests: [] as string[] };
 function mockWeatherServices() {
   weatherServices.down = false;
   weatherServices.requests = [];
+  process.env.EXPO_PUBLIC_OPENWEATHER_API_KEY = 'test-key';
   global.fetch = jest.fn(async (input: string) => {
     const url = String(input);
     weatherServices.requests.push(url);
@@ -672,5 +673,106 @@ describe('détail : navigation après une opération qui a pris du temps', () =>
     await act(async () => { r.update(<CatchDetailScreen />); });
     await flush();
     expect(mockRouter.back).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─── Météo d'un autre moment ou d'un autre lieu ──────────────────────────────
+
+describe('détail : la météo affichée est celle du lieu et du moment de la prise, ou rien', () => {
+  const savedRow = () => server.rows('catches')[0] as Record<string, unknown>;
+  const NO_WEATHER = { temperature_c: null, wind_speed_kmh: null, wind_direction_deg: null, weather_conditions: null };
+
+  /** Choisit un moment dans les deux dialogues Android (calendrier puis horloge). */
+  async function pickMoment(r: ReactTestRenderer, moment: Date) {
+    await press(r, '🕐');
+    const day = new Date(moment);
+    day.setHours(0, 0, 0, 0);
+    let dialog = mockAndroidDialogs[mockAndroidDialogs.length - 1];
+    await act(async () => { dialog.onChange({ type: 'set' }, day); });
+    await flush();
+    dialog = mockAndroidDialogs[mockAndroidDialogs.length - 1];
+    expect(dialog.mode).toBe('time');
+    await act(async () => { dialog.onChange({ type: 'set' }, moment); });
+    await flush(60);
+  }
+
+  beforeEach(() => {
+    jest.requireActual('react-native').Platform.OS = 'android';
+    mockWeatherServices();
+  });
+
+  it('RÉGRESSION : heure ramenée à « il y a 10 minutes » et météo du moment introuvable → la météo de l\'ancien moment n\'est PAS enregistrée', async () => {
+    // Prise d'il y a 5 jours, avec la météo de ce jour-là
+    await seedSyncedCatch({ caught_at: new Date(Date.now() - 5 * 24 * 3_600_000).toISOString() });
+    const r = await renderDetail();
+    await press(r, 'detail.edit');
+    expect(textOf(r.root)).toContain('Ensoleillé');
+
+    weatherServices.down = true; // le signal tombe au moment de la correction
+    const recent = new Date(Date.now() - 10 * 60_000);
+    recent.setSeconds(0, 0);
+    await pickMoment(r, recent);
+
+    // La météo d'il y a 5 jours n'est plus affichée…
+    expect(textOf(r.root)).not.toContain('Ensoleillé');
+    await press(r, 'detail.save');
+    await flush();
+
+    // …ni enregistrée : la synchronisation la complétera
+    expect(savedRow().caught_at).toBe(recent.toISOString());
+    expect(savedRow()).toMatchObject(NO_WEATHER);
+  });
+
+  it('RÉGRESSION : point déplacé sur la carte et météo introuvable → la météo de l\'ancien lieu n\'est PAS enregistrée', async () => {
+    // Prise toute récente : la recherche porte sur la météo de maintenant
+    await seedSyncedCatch({ caught_at: new Date(Date.now() - 10 * 60_000).toISOString() });
+    const r = await renderDetail();
+    await press(r, 'detail.edit');
+
+    weatherServices.down = true;
+    await act(async () => { mockLocationPicker.props!.onCoordinateChange({ latitude: 48.9, longitude: -70.1 }); });
+    await flush(60);
+
+    expect(textOf(r.root)).not.toContain('Ensoleillé');
+    await press(r, 'detail.save');
+    await flush();
+    expect(savedRow()).toMatchObject({ latitude: 48.9, longitude: -70.1, ...NO_WEATHER });
+  });
+
+  it('même lieu et même moment, recherche en échec : la météo affichée est gardée (c\'est la bonne)', async () => {
+    const caughtAt = new Date(Date.now() - 10 * 60_000);
+    await seedSyncedCatch({ caught_at: caughtAt.toISOString() });
+    const r = await renderDetail();
+    await press(r, 'detail.edit');
+
+    weatherServices.down = true;
+    // « OK » deux fois sans rien changer (les dialogues rendent la même minute)
+    await pickMoment(r, caughtAt);
+    expect(weatherServices.requests.length).toBeGreaterThan(0);
+
+    await press(r, 'detail.save');
+    await flush();
+    expect(savedRow()).toMatchObject({ temperature_c: 18, weather_conditions: 'Ensoleillé' });
+  });
+
+  it('après un échec, une recherche qui aboutit pour le nouveau moment est appliquée', async () => {
+    await seedSyncedCatch({ caught_at: new Date(Date.now() - 5 * 24 * 3_600_000).toISOString() });
+    const r = await renderDetail();
+    await press(r, 'detail.edit');
+
+    weatherServices.down = true;
+    const recent = new Date(Date.now() - 10 * 60_000);
+    recent.setSeconds(0, 0);
+    await pickMoment(r, recent);
+    expect(textOf(r.root)).not.toContain('Ensoleillé');
+
+    // Le signal revient : le pêcheur valide de nouveau le même moment
+    weatherServices.down = false;
+    await pickMoment(r, recent);
+    await press(r, 'detail.save');
+    await flush();
+
+    // Météo de maintenant (faux OpenWeatherMap : 30 °C, ensoleillé)
+    expect(savedRow()).toMatchObject({ temperature_c: 30, weather_conditions: 'Ensoleillé' });
   });
 });

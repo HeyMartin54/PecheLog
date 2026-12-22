@@ -32,7 +32,7 @@ import { supabase } from '@/lib/supabase';
 import { uploadMediaFile } from '@/lib/uploadMedia';
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
 import { applyServerCatch, removeLocalCatch } from '@/lib/catchStore';
-import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/catchWeather';
+import { fetchWeatherForMoment, type FormWeather } from '@/lib/catchWeather';
 import { discardPendingCatch, requestWeatherBackfill } from '@/lib/offlineSync';
 import { requestSync } from '@/lib/syncEngine';
 import { generateUuid } from '@/lib/uuid';
@@ -60,6 +60,11 @@ function windDegToCompass(deg: number): string {
 
 function dtFmtDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Un lieu et un moment (à la minute, comme les sélecteurs) : voir refreshEditWeather. */
+function weatherKey(lat: number | null, lon: number | null, at: Date): string {
+  return `${lat},${lon},${Math.floor(at.getTime() / 60000)}`;
 }
 
 function dtFmtTime(d: Date): string {
@@ -129,6 +134,9 @@ export default function CatchDetailScreen() {
   const editParamConsumed = useRef(false);
   // Numéro de la dernière demande de météo (voir refreshEditWeather)
   const weatherSeq = useRef(0);
+  // Lieu et moment auxquels appartient la météo affichée en édition (null :
+  // aucune, elle a été effacée)
+  const weatherOwner = useRef<string | null>(null);
   // Identifiant de la copie en cours de création : le MÊME d'un essai à l'autre,
   // pour qu'un deuxième appui après une réponse perdue ne crée pas deux copies.
   const duplicateIdRef = useRef<string | null>(null);
@@ -350,6 +358,7 @@ export default function CatchDetailScreen() {
     setEditWindKmh(data.wind_speed_kmh ?? null);
     setEditWindDeg(data.wind_direction_deg ?? null);
     setEditConditions(data.weather_conditions ?? null);
+    weatherOwner.current = weatherKey(data.latitude ?? null, data.longitude ?? null, dt);
   }
 
   function handleEditToggle() {
@@ -395,17 +404,27 @@ export default function CatchDetailScreen() {
 
   /**
    * Heure ou lieu modifiés : la météo enregistrée doit rester celle du moment
-   * et du lieu de la prise. Si elle ne peut pas être obtenue, on l'efface (la
-   * synchronisation la complétera) plutôt que de garder celle d'un autre
-   * moment — l'ancienne version y mettait la météo de l'instant de la saisie.
+   * et du lieu de la prise. La météo affichée appartient à un lieu et à un
+   * moment (weatherOwner) : dès qu'une demande en concerne d'autres, elle est
+   * effacée AVANT la recherche, et n'est remise qu'en cas de succès. Si la
+   * recherche échoue ou est impossible, la prise est donc enregistrée sans
+   * météo (la synchronisation la complétera) — jamais avec celle d'un autre
+   * moment ou d'un autre lieu, que la synchronisation ne corrigerait pas.
    * Seule la réponse de la DERNIÈRE demande est appliquée.
    */
   const refreshEditWeather = async (lat: number, lon: number, at: Date = editDateTime) => {
     const seq = ++weatherSeq.current;
-    if (isPastMoment(at)) applyEditWeather(null);
+    const owner = weatherKey(lat, lon, at);
+    if (owner !== weatherOwner.current) {
+      applyEditWeather(null);
+      weatherOwner.current = null;
+    }
     const weather = await fetchWeatherForMoment(lat, lon, at);
     if (seq !== weatherSeq.current) return;
-    if (weather) applyEditWeather(weather);
+    if (weather) {
+      applyEditWeather(weather);
+      weatherOwner.current = owner;
+    }
   };
 
   const handleDateTimeCommit = async (dt: Date) => {
