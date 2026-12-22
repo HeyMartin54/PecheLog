@@ -89,7 +89,7 @@ function scheduleRetry(): void {
 }
 
 function emptyResult(status: EngineStatus): EngineResult {
-  return { status, synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, error: null };
+  return { status, synced: 0, mediaUploaded: 0, remaining: 0, blocked: 0, weatherLeft: 0, deletionsLeft: 0, error: null };
 }
 
 async function runOnce(reason: SyncReason): Promise<EngineResult> {

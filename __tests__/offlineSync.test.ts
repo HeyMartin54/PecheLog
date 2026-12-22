@@ -774,6 +774,135 @@ describe('synchronisation : météo rétroactive', () => {
     expect(catches()[0]).toMatchObject({ temperature_c: 17.5, wind_speed_kmh: 12 });
   });
 
+  describe('pannes du service météo', () => {
+    const BACKLOG_KEY = '@pechelog_weather_backlog_v1';
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const backlog = async (): Promise<{ id: string; notedAt?: number }[]> =>
+      JSON.parse((await AsyncStorage.getItem(BACKLOG_KEY)) ?? '[]');
+    const weatherOk = () => jest.fn(async () => ({ ok: true, json: async () => openMeteo }));
+
+    it('RÉGRESSION : la demande n\'est jamais abandonnée pour des pannes, même nombreuses', async () => {
+      // Au lac : « connecté » mais rien ne passe. Chaque passage échouait et, au
+      // 8e, la demande était supprimée : la prise restait sans météo pour toujours.
+      await enqueueCatch({ payload: payload(noWeather) });
+      const failures = [
+        () => Promise.reject(new Error('Network request failed')),
+        () => Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), // délai dépassé
+        async () => ({ ok: false, status: 503, json: async () => ({}) }),
+        async () => ({ ok: false, status: 429, json: async () => ({}) }),
+        async () => ({ ok: false, status: 408, json: async () => ({}) }),
+      ];
+      for (let pass = 0; pass < 12; pass++) {
+        global.fetch = jest.fn(failures[pass % failures.length]) as unknown as typeof fetch;
+        const result = await trySyncOfflineCatches(USER);
+        expect(result.weatherLeft).toBe(1);
+      }
+      expect(await backlog()).toHaveLength(1);
+
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+      expect(result.weatherLeft).toBe(0);
+      expect(await backlog()).toEqual([]);
+    });
+
+    it('RÉGRESSION : une écriture de la météo qui échoue sur le réseau ne fait pas non plus abandonner', async () => {
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      await enqueueCatch({ payload: payload(noWeather) });
+      for (let pass = 0; pass < 10; pass++) {
+        server.failures.push({
+          table: 'catches',
+          op: 'update',
+          result: { data: null, error: { message: 'TypeError: Network request failed', code: '' }, status: 0 },
+        });
+        await trySyncOfflineCatches(USER);
+      }
+      expect(catches()[0].temperature_c).toBeNull();
+      expect(await backlog()).toHaveLength(1);
+
+      await trySyncOfflineCatches(USER);
+
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5 });
+    });
+
+    it('une demande qui échoue passe en fin de liste : elle ne retient pas les autres', async () => {
+      const failing = await enqueueCatch({ payload: payload({ ...noWeather, latitude: 48.25, notes: 'A' }) });
+      const fine = await enqueueCatch({ payload: payload({ ...noWeather, latitude: 46.75, notes: 'B' }) });
+      const fetchMock = jest.fn(async (url: string) => {
+        if (url.includes('latitude=48.25')) throw new Error('Network request failed');
+        return { ok: true, json: async () => openMeteo };
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      // 1er passage : A échoue → on s'arrête là pour la météo
+      const first = await trySyncOfflineCatches(USER);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(first.weatherLeft).toBe(2);
+      expect((await backlog()).map((t) => t.id)).toEqual([fine.id, failing.id]);
+
+      // 2e passage : B passe en premier
+      const second = await trySyncOfflineCatches(USER);
+      expect(catches().find((r) => r.id === fine.id)).toMatchObject({ temperature_c: 17.5 });
+      expect(catches().find((r) => r.id === failing.id)).toMatchObject({ temperature_c: null });
+      expect(second.weatherLeft).toBe(1);
+      expect((await backlog()).map((t) => t.id)).toEqual([failing.id]);
+    });
+
+    it('une demande est abandonnée 30 jours après avoir été notée, pas avant', async () => {
+      const start = Date.parse('2026-06-02T12:00:00.000Z');
+      const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+      global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+      await enqueueCatch({ payload: payload(noWeather) });
+      await trySyncOfflineCatches(USER);
+      expect((await backlog())[0].notedAt).toBe(start);
+
+      // 29 jours plus tard : toujours tentée
+      now.mockReturnValue(start + 29 * DAY_MS);
+      const stillTried = jest.fn(() => Promise.reject(new Error('timeout')));
+      global.fetch = stillTried as unknown as typeof fetch;
+      await trySyncOfflineCatches(USER);
+      expect(stillTried).toHaveBeenCalledTimes(1);
+      expect(await backlog()).toHaveLength(1);
+
+      // 31 jours : abandonnée sans requête
+      now.mockReturnValue(start + 31 * DAY_MS);
+      const tooLate = weatherOk();
+      global.fetch = tooLate as unknown as typeof fetch;
+      const result = await trySyncOfflineCatches(USER);
+
+      expect(tooLate).not.toHaveBeenCalled();
+      expect(result.weatherLeft).toBe(0);
+      expect(await backlog()).toEqual([]);
+      expect(catches()[0].temperature_c).toBeNull();
+    });
+
+    it('MISE À JOUR : une demande écrite par la version précédente (compteur d\'essais, pas de date) est reprise et datée', async () => {
+      const start = Date.parse('2026-06-02T12:00:00.000Z');
+      const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+      const row = { ...payload(noWeather), id: '11111111-1111-4111-8111-111111111111' };
+      delete (row as { local_id?: unknown }).local_id;
+      catches().push(row);
+      await AsyncStorage.setItem(BACKLOG_KEY, JSON.stringify([
+        { id: row.id, userId: USER, latitude: row.latitude, longitude: row.longitude, caught_at: row.caught_at, tries: 7 },
+      ]));
+
+      // 8e échec : l'ancienne version supprimait la demande ici
+      global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+      const failed = await trySyncOfflineCatches(USER);
+      expect(failed.weatherLeft).toBe(1);
+      expect((await backlog())[0]).toMatchObject({ id: row.id, notedAt: start });
+
+      // Les 30 jours comptent à partir de ce premier passage
+      now.mockReturnValue(start + 20 * DAY_MS);
+      global.fetch = weatherOk() as unknown as typeof fetch;
+      await trySyncOfflineCatches(USER);
+
+      expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+      expect(await backlog()).toEqual([]);
+    });
+  });
+
   it('ne met pas de météo sur un « Site prometteur »', async () => {
     const fetchMock = jest.fn(async () => ({ ok: true, json: async () => openMeteo }));
     global.fetch = fetchMock as unknown as typeof fetch;
