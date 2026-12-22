@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
 import { applyServerCatch, getCatchById, removeLocalCatch } from '@/lib/catchStore';
-import { fetchWithTimeout, isNetworkError, mayReachNetwork } from '@/lib/net';
+import { isNetworkError, mayReachNetwork } from '@/lib/net';
 import {
   deleteLocalMedia,
   getLocalMediaState,
@@ -18,6 +18,7 @@ import {
 } from '@/lib/offlineQueue';
 import { SESSION_MISSING_MESSAGE, supabase } from '@/lib/supabase';
 import { UploadError, uploadMediaFile } from '@/lib/uploadMedia';
+import { fetchWeatherAtTime } from '@/lib/weatherHistory';
 
 // Ré-exports : les écrans importent tout ce qui touche à la file depuis ici.
 export {
@@ -148,96 +149,8 @@ async function bounded<T>(run: (signal: AbortSignal) => PromiseLike<T>): Promise
 }
 
 // ─── Météo historique (prises saisies sans réseau) ───────────────────────────
-
-function wmoCodeToCondition(code: number): string | null {
-  if (code === 0) return 'Ensoleillé';
-  if (code === 1) return 'Peu nuageux';
-  if (code === 2) return 'Partiellement nuageux';
-  if (code === 3) return 'Nuageux';
-  if (code === 45 || code === 48) return 'Brume';
-  if (code >= 51 && code <= 57) return 'Bruine';
-  if (code >= 61 && code <= 67) return 'Pluie';
-  if (code >= 71 && code <= 77) return 'Neige';
-  if (code >= 80 && code <= 82) return 'Averses';
-  if (code >= 85 && code <= 86) return 'Neige';
-  if (code >= 95) return 'Orage';
-  // Code inconnu : mieux vaut « pas d'information » qu'un tiret stocké comme donnée
-  return null;
-}
-
-type HistoricalWeather = {
-  temperature_c: number | null;
-  wind_speed_kmh: number | null;
-  wind_direction_deg: number | null;
-  weather_conditions: string | null;
-};
-
-type WeatherLookup =
-  | { status: 'ok'; weather: HistoricalWeather }
-  /** Le service a répondu : il n'a rien pour ce lieu / cette heure. */
-  | { status: 'nodata' }
-  /** Pas de réponse exploitable : à réessayer plus tard. */
-  | { status: 'unreachable' };
-
-async function fetchWeatherAtTime(latitude: number, longitude: number, isoDateTime: string): Promise<WeatherLookup> {
-  const catchDate = new Date(isoDateTime);
-  const catchTs = catchDate.getTime();
-  if (!Number.isFinite(catchTs)) return { status: 'nodata' };
-  const dateStr = catchDate.toISOString().split('T')[0];
-  const daysDiff = Math.floor((Date.now() - catchTs) / (1000 * 60 * 60 * 24));
-
-  const params = 'hourly=temperature_2m,windspeed_10m,winddirection_10m,weathercode&windspeed_unit=kmh&timezone=UTC';
-  const coords = `latitude=${latitude}&longitude=${longitude}`;
-  const url =
-    daysDiff <= 16
-      ? `https://api.open-meteo.com/v1/forecast?${coords}&past_days=${Math.min(Math.max(daysDiff, 0) + 1, 16)}&forecast_days=1&${params}`
-      : `https://archive-api.open-meteo.com/v1/archive?${coords}&start_date=${dateStr}&end_date=${dateStr}&${params}`;
-
-  let data: {
-    hourly?: {
-      time?: string[];
-      temperature_2m?: (number | null)[];
-      windspeed_10m?: (number | null)[];
-      winddirection_10m?: (number | null)[];
-      weathercode?: (number | null)[];
-    };
-  } | null;
-  try {
-    const res = await fetchWithTimeout(url, {}, 8000);
-    if (!res.ok) {
-      const retry = res.status === 408 || res.status === 429 || res.status >= 500;
-      return { status: retry ? 'unreachable' : 'nodata' };
-    }
-    data = await res.json();
-  } catch {
-    return { status: 'unreachable' };
-  }
-
-  const times: string[] = data?.hourly?.time ?? [];
-  if (times.length === 0) return { status: 'nodata' };
-
-  // timezone=UTC : les heures renvoyées sont en UTC, sans suffixe → on l'ajoute
-  // pour que la comparaison ne dépende pas du fuseau du téléphone.
-  let closestIdx = 0;
-  let minDiff = Infinity;
-  for (let i = 0; i < times.length; i++) {
-    const diff = Math.abs(Date.parse(`${times[i]}:00Z`) - catchTs);
-    if (diff < minDiff) { minDiff = diff; closestIdx = i; }
-  }
-
-  const wind = data?.hourly?.winddirection_10m?.[closestIdx];
-  const weather: HistoricalWeather = {
-    temperature_c: data?.hourly?.temperature_2m?.[closestIdx] ?? null,
-    wind_speed_kmh: data?.hourly?.windspeed_10m?.[closestIdx] ?? null,
-    // La colonne est INTEGER : une valeur décimale ferait échouer l'écriture
-    wind_direction_deg: typeof wind === 'number' ? Math.round(wind) : null,
-    weather_conditions: wmoCodeToCondition(data?.hourly?.weathercode?.[closestIdx] ?? -1),
-  };
-  if (weather.temperature_c == null && weather.wind_speed_kmh == null && weather.weather_conditions == null) {
-    return { status: 'nodata' };
-  }
-  return { status: 'ok', weather };
-}
+// La recherche elle-même vit dans lib/weatherHistory.ts : elle sert aussi aux
+// formulaires, quand le pêcheur change l'heure ou le lieu d'une prise.
 
 function needsWeather(row: CachedCatch): boolean {
   // « Site prometteur » : pas de poisson, donc pas de météo (choix du formulaire)
@@ -260,6 +173,25 @@ type WeatherTask = {
 
 const weatherBacklog = createStoredList<WeatherTask>(WEATHER_BACKLOG_KEY);
 
+/**
+ * Même prise, même moment, même lieu. Comparaison TOLÉRANTE (1 s, ~10 cm) : la
+ * même valeur n'a pas forcément la même écriture selon qu'elle vient de
+ * l'appareil ou du serveur (« …000Z » / « …+00:00 », décimales).
+ */
+function sameWeatherRequest(
+  a: { id: string; caught_at: string; latitude: number | null; longitude: number | null },
+  b: { id: string; caught_at: string; latitude: number | null; longitude: number | null },
+): boolean {
+  const near = (x: number | null, y: number | null) =>
+    typeof x === 'number' && typeof y === 'number' && Math.abs(x - y) < 1e-6;
+  return (
+    a.id === b.id &&
+    Math.abs(Date.parse(a.caught_at) - Date.parse(b.caught_at)) < 1000 &&
+    near(a.latitude, b.latitude) &&
+    near(a.longitude, b.longitude)
+  );
+}
+
 async function noteWeatherNeeded(row: CachedCatch, userId: string): Promise<void> {
   if (!needsWeather(row)) return;
   const task: WeatherTask = {
@@ -270,7 +202,22 @@ async function noteWeatherNeeded(row: CachedCatch, userId: string): Promise<void
     caught_at: row.caught_at,
     tries: 0,
   };
-  await weatherBacklog.update((list) => (list.some((t) => t.id === task.id) ? list : [...list, task]));
+  // Une demande plus récente REMPLACE l'ancienne : si l'heure ou le lieu de la
+  // prise ont changé entre-temps, c'est la météo du nouveau moment qu'il faut.
+  await weatherBacklog.update((list) => {
+    const previous = list.find((t) => t.id === task.id);
+    if (previous && sameWeatherRequest(previous, task)) return list; // on garde son compteur d'essais
+    return [...list.filter((t) => t.id !== task.id), task];
+  });
+}
+
+/**
+ * Demande que la météo d'une prise DÉJÀ sur le serveur soit complétée au
+ * prochain passage (ex. : heure ou lieu modifiés alors que la météo de ce
+ * moment n'a pas pu être obtenue). Sans effet si la prise a déjà une météo.
+ */
+export async function requestWeatherBackfill(row: CachedCatch, userId: string): Promise<void> {
+  await noteWeatherNeeded(row, userId);
 }
 
 /** 'done' : plus rien à faire pour cette prise. 'retry' : à retenter plus tard. */
@@ -282,6 +229,11 @@ async function enrichWeather(task: WeatherTask): Promise<'done' | 'retry'> {
   const lookup = await fetchWeatherAtTime(task.latitude, task.longitude, task.caught_at);
   if (lookup.status === 'unreachable') return 'retry';
   if (lookup.status === 'nodata') return 'done';
+
+  // La prise a pu être modifiée PENDANT la recherche (heure, lieu, météo) :
+  // ne jamais écrire la météo d'un moment ou d'un lieu qui ne sont plus les siens.
+  const current = getCatchById(task.id);
+  if (current && (!needsWeather(current) || !sameWeatherRequest(current, task))) return 'done';
 
   try {
     const { data, error, status } = await bounded((signal) =>
@@ -313,13 +265,15 @@ async function processWeatherBacklog(userId: string): Promise<void> {
       // Service injoignable : on s'arrête pour ce passage, on y reviendra.
       await weatherBacklog.update((list) =>
         list.flatMap((t) => {
-          if (t.id !== task.id) return [t];
+          if (!sameWeatherRequest(t, task)) return [t];
           return t.tries + 1 >= MAX_WEATHER_TRIES ? [] : [{ ...t, tries: t.tries + 1 }];
         }),
       );
       return;
     }
-    await weatherBacklog.update((list) => list.filter((t) => t.id !== task.id));
+    // Seule la demande traitée est retirée : une demande plus récente pour la
+    // même prise (heure modifiée entre-temps) reste à faire.
+    await weatherBacklog.update((list) => list.filter((t) => !sameWeatherRequest(t, task)));
   }
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -34,8 +34,9 @@ import { useSettings } from '@/contexts/SettingsContext';
 import { storeLength, storeWeight } from '@/lib/settingsStorage';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
 import { getPositionSafe } from '@/lib/locationSafe';
-import { fetchWithTimeout, isOnline } from '@/lib/net';
+import { isOnline } from '@/lib/net';
 import { getCatchStoreSnapshot } from '@/lib/catchStore';
+import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/catchWeather';
 import { enqueueCatch, persistMediaForOffline } from '@/lib/offlineSync';
 import { loadActiveTrip, saveLastCatchSettings, type Trip } from '@/lib/tripStorage';
 import { generateUuid } from '@/lib/uuid';
@@ -173,125 +174,9 @@ async function reverseGeocodeLakeName(
   }
 }
 
-type WeatherData = {
-  tempC: number | null;
-  windKmh: number | null;
-  windDeg: number | null;
-  conditions: string | null;
-  conditionsIcon: string;
-};
-
-function getWeatherConditionFr(main: string, cloudiness: number): { label: string; icon: string } {
-  switch (main) {
-    case 'Clear':
-      return { label: 'Ensoleillé', icon: '☀️' };
-    case 'Clouds':
-      if (cloudiness < 25) return { label: 'Peu nuageux', icon: '🌤' };
-      if (cloudiness < 75) return { label: 'Partiellement nuageux', icon: '⛅' };
-      return { label: 'Nuageux', icon: '☁️' };
-    case 'Rain':
-    case 'Drizzle':
-      return { label: 'Pluie', icon: '🌧' };
-    case 'Thunderstorm':
-      return { label: 'Orage', icon: '⛈' };
-    case 'Snow':
-      return { label: 'Neige', icon: '🌨' };
-    case 'Mist':
-    case 'Fog':
-    case 'Haze':
-      return { label: 'Brume', icon: '🌫' };
-    default:
-      return { label: main, icon: '🌡' };
-  }
-}
-
 function windDegToCompass(deg: number): string {
   const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
   return dirs[Math.round(deg / 45) % 8];
-}
-
-async function fetchWeatherForDatetime(
-  latitude: number,
-  longitude: number,
-  datetime: Date,
-): Promise<WeatherData | null> {
-  const diffMs = Date.now() - datetime.getTime();
-  const diffDays = diffMs / (1000 * 60 * 60 * 24);
-
-  if (diffMs < 60 * 60 * 1000) {
-    return fetchWeatherFromOpenWeather(latitude, longitude);
-  }
-
-  try {
-    const dateStr = datetime.toISOString().slice(0, 10);
-    const baseUrl = diffDays <= 92
-      ? `https://api.open-meteo.com/v1/forecast?past_days=${Math.ceil(diffDays)}&forecast_days=1`
-      : `https://archive-api.open-meteo.com/v1/archive?start_date=${dateStr}&end_date=${dateStr}`;
-
-    const url =
-      `${baseUrl}&latitude=${latitude}&longitude=${longitude}` +
-      `&hourly=temperature_2m,windspeed_10m,winddirection_10m,cloudcover&timezone=auto`;
-
-    const res = await fetchWithTimeout(url, {}, 8000);
-    if (!res.ok) throw new Error(`Open-Meteo ${res.status}`);
-
-    const data = await res.json();
-    const times: string[] = data.hourly?.time ?? [];
-    const targetHour = datetime.getHours();
-    const idx = times.findIndex(
-      (t) => t.startsWith(dateStr) && new Date(t).getHours() === targetHour,
-    );
-    if (idx === -1) throw new Error('Heure non trouvée dans Open-Meteo');
-
-    const tempC = data.hourly.temperature_2m?.[idx] ?? null;
-    const windKmh = data.hourly.windspeed_10m?.[idx] ?? null;
-    const windDeg = data.hourly.winddirection_10m?.[idx] ?? null;
-    const cloudiness: number = data.hourly.cloudcover?.[idx] ?? 50;
-    const weatherMain = cloudiness < 20 ? 'Clear' : cloudiness < 70 ? 'Clouds' : 'Overcast';
-    const { label, icon } = getWeatherConditionFr(weatherMain, cloudiness);
-
-    return { tempC, windKmh, windDeg, conditions: label, conditionsIcon: icon };
-  } catch (e) {
-    console.warn('[Weather] Open-Meteo historique échoué, fallback météo courante', e);
-    return fetchWeatherFromOpenWeather(latitude, longitude);
-  }
-}
-
-async function fetchWeatherFromOpenWeather(
-  latitude: number,
-  longitude: number,
-): Promise<WeatherData | null> {
-  const apiKey = process.env.EXPO_PUBLIC_OPENWEATHER_API_KEY;
-  if (!apiKey) {
-    console.warn('[Weather] EXPO_PUBLIC_OPENWEATHER_API_KEY manquante');
-    return null;
-  }
-
-  try {
-    const url = `https://api.openweathermap.org/data/2.5/weather?lat=${latitude}&lon=${longitude}&units=metric&appid=${apiKey}`;
-    const res = await fetchWithTimeout(url, {}, 8000);
-    if (!res.ok) {
-      console.warn('[Weather] Réponse non OK', res.status);
-      return null;
-    }
-
-    const data = await res.json();
-    const tempC = typeof data?.main?.temp === 'number' ? data.main.temp : null;
-    const windMs = typeof data?.wind?.speed === 'number' ? data.wind.speed : null;
-    const windKmh = windMs != null ? windMs * 3.6 : null;
-    const windDeg = typeof data?.wind?.deg === 'number' ? data.wind.deg : null;
-
-    const weatherMain: string = data?.weather?.[0]?.main ?? '';
-    const cloudiness: number = typeof data?.clouds?.all === 'number' ? data.clouds.all : 50;
-    const { label, icon } = weatherMain
-      ? getWeatherConditionFr(weatherMain, cloudiness)
-      : { label: null, icon: '🌡' };
-
-    return { tempC, windKmh, windDeg, conditions: label, conditionsIcon: icon };
-  } catch (error) {
-    console.warn('[Weather] Erreur lors du fetch météo', error);
-    return null;
-  }
 }
 
 function fmtDate(d: Date): string {
@@ -317,11 +202,18 @@ export default function LogCatchScreen() {
   }>();
 
   const navigateAfterSave = () => {
-    if (returnTo === 'trip') {
-      router.replace('/(tabs)/trip');
-    } else {
+    // Le formulaire est toujours ouvert PAR-DESSUS l'écran d'où l'on vient
+    // (accueil ou onglet Voyage) : y revenir, c'est simplement fermer le
+    // formulaire. L'ancien `replace('/(tabs)/trip')` ne revenait pas en arrière :
+    // il empilait un NOUVEL exemplaire de tous les onglets à chaque prise
+    // enregistrée depuis un voyage (carte comprise), sans jamais libérer les
+    // précédents.
+    if (router.canGoBack()) {
       router.back();
+      return;
     }
+    // Ouverture directe du formulaire (lien profond) : rien derrière lui.
+    router.replace(returnTo === 'trip' ? '/(tabs)/trip' : '/(tabs)');
   };
 
   const [activeTrip, setActiveTrip] = useState<Trip | null>(null);
@@ -365,6 +257,39 @@ export default function LogCatchScreen() {
   const [notes, setNotes] = useState('');
 
   const [saving, setSaving] = useState(false);
+  // Garde synchrone : deux appuis rapprochés sur « Enregistrer » ne doivent pas
+  // créer deux prises (l'état `saving` n'est visible qu'au rendu suivant).
+  const savingRef = useRef(false);
+
+  // Chaque demande de météo reçoit un numéro : seule la réponse de la DERNIÈRE
+  // demande est appliquée. Sans cela, une réponse lente (météo « de maintenant »
+  // demandée à l'ouverture) pouvait écraser celle de l'heure choisie ensuite.
+  const weatherSeq = useRef(0);
+  // Moment de la prise tel qu'il est à l'instant (lu par la capture automatique,
+  // qui se termine parfois après que le pêcheur a changé l'heure).
+  const catchMomentRef = useRef<Date>(new Date());
+  const applyWeather = (weather: FormWeather | null) => {
+    setTemperatureC(weather?.tempC ?? null);
+    setWindSpeedKmh(weather?.windKmh ?? null);
+    setWindDirectionDeg(weather?.windDeg ?? null);
+    setWeatherConditions(weather?.conditions ?? null);
+    setWeatherConditionsIcon(weather?.conditionsIcon ?? '🌡');
+  };
+  /** Met la météo du formulaire en accord avec le lieu et le moment de la prise. */
+  const refreshWeather = async (latitude: number, longitude: number, at: Date) => {
+    const seq = ++weatherSeq.current;
+    const past = isPastMoment(at);
+    // Prise datée dans le passé : la météo affichée (celle de maintenant) n'est
+    // plus la bonne → on l'efface tout de suite. Si celle de l'époque n'arrive
+    // pas (pas de réseau), la prise part sans météo et la synchronisation la
+    // complétera ; avec la météo d'un autre moment, elle ne le serait jamais.
+    if (past) applyWeather(null);
+    // Enrichissement facultatif : aucune tentative sans internet utilisable
+    if (!(await isOnline())) return;
+    const weather = await fetchWeatherForMoment(latitude, longitude, at);
+    if (seq !== weatherSeq.current) return;
+    if (weather) applyWeather(weather);
+  };
 
   const [manualLocation, setManualLocation] = useState<{ latitude: number; longitude: number } | null>(null);
   const [showLocationPicker, setShowLocationPicker] = useState(false);
@@ -414,25 +339,18 @@ export default function LogCatchScreen() {
         }
 
         // Hors-ligne : on saute la météo/geocoding (la sync les complétera plus tard)
-        const online = await isOnline();
-        const [lake, weather] = await Promise.all([
-          LAKE_NAME_FEATURE && online
+        const [lake] = await Promise.all([
+          LAKE_NAME_FEATURE && (await isOnline())
             ? reverseGeocodeLakeName(loc.coords.latitude, loc.coords.longitude)
             : Promise.resolve(null),
-          online
-            ? fetchWeatherFromOpenWeather(loc.coords.latitude, loc.coords.longitude)
-            : Promise.resolve(null),
+          // Météo du MOMENT de la prise : l'heure a pu être changée pendant la
+          // recherche GPS, et une réponse dépassée par une demande plus récente
+          // est ignorée.
+          refreshWeather(loc.coords.latitude, loc.coords.longitude, catchMomentRef.current),
         ]);
 
         if (!isMounted) return;
         if (LAKE_NAME_FEATURE) setLakeName(lake);
-        if (weather) {
-          setTemperatureC(weather.tempC);
-          setWindSpeedKmh(weather.windKmh);
-          setWindDirectionDeg(weather.windDeg);
-          setWeatherConditions(weather.conditions);
-          setWeatherConditionsIcon(weather.conditionsIcon);
-        }
       } catch (error) {
         console.warn('[AutoFields] Erreur lors de la capture auto', error);
       } finally {
@@ -475,6 +393,7 @@ export default function LogCatchScreen() {
 
   // Date et heure de la prise
   const [catchDateTime, setCatchDateTime] = useState<Date>(() => new Date());
+  catchMomentRef.current = catchDateTime;
   const [showDateTimePicker, setShowDateTimePicker] = useState(false);
   const [datePickerMode, setDatePickerMode] = useState<'date' | 'time'>('date');
   // Web : états string intermédiaires pour les TextInput
@@ -505,20 +424,13 @@ export default function LogCatchScreen() {
     if (!pickerCoord) return;
     setShowLocationPicker(false);
     setManualLocation(pickerCoord);
-    const [lake, weather] = await Promise.all([
+    const [lake] = await Promise.all([
       LAKE_NAME_FEATURE
         ? reverseGeocodeLakeName(pickerCoord.latitude, pickerCoord.longitude)
         : Promise.resolve(null),
-      fetchWeatherForDatetime(pickerCoord.latitude, pickerCoord.longitude, catchDateTime),
+      refreshWeather(pickerCoord.latitude, pickerCoord.longitude, catchDateTime),
     ]);
     if (LAKE_NAME_FEATURE) setLakeName(lake);
-    if (weather) {
-      setTemperatureC(weather.tempC);
-      setWindSpeedKmh(weather.windKmh);
-      setWindDirectionDeg(weather.windDeg);
-      setWeatherConditions(weather.conditions);
-      setWeatherConditionsIcon(weather.conditionsIcon);
-    }
   };
 
   const handleResetLocation = () => {
@@ -557,20 +469,23 @@ export default function LogCatchScreen() {
     setWebDate(fmtDate(dt));
     setWebTime(fmtTime(dt));
     if (!effectiveCoords) return;
-    const weather = await fetchWeatherForDatetime(effectiveCoords.latitude, effectiveCoords.longitude, dt);
-    if (weather) {
-      setTemperatureC(weather.tempC);
-      setWindSpeedKmh(weather.windKmh);
-      setWindDirectionDeg(weather.windDeg);
-      setWeatherConditions(weather.conditions);
-      setWeatherConditionsIcon(weather.conditionsIcon);
-    }
+    await refreshWeather(effectiveCoords.latitude, effectiveCoords.longitude, dt);
   };
 
-  const handlePickerChange = (_: any, selected?: Date) => {
+  const handlePickerChange = (event: { type?: string } | undefined, selected?: Date) => {
     if (Platform.OS === 'android') {
       setShowDateTimePicker(false);
-      if (!selected) return;
+      // Sur Android, une fermeture sans choix (Annuler, retour) appelle quand
+      // même onChange AVEC la valeur de départ : tester `selected` ne suffit pas.
+      if (event?.type === 'dismissed' || !selected) {
+        if (datePickerMode === 'time') {
+          // La date vient d'être choisie à l'étape précédente : on la garde,
+          // avec l'heure inchangée, et la météo suit.
+          handleDateTimeCommit(catchDateTime);
+          setDatePickerMode('date');
+        }
+        return;
+      }
       if (datePickerMode === 'date') {
         const merged = new Date(selected);
         merged.setHours(catchDateTime.getHours(), catchDateTime.getMinutes(), 0, 0);
@@ -682,6 +597,8 @@ export default function LogCatchScreen() {
       local_id: null,
     };
 
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       // ── Enregistrement LOCAL : c'est lui, la sauvegarde ──────────────────
@@ -696,6 +613,7 @@ export default function LogCatchScreen() {
       // le formulaire — la saisie reste à l'écran pour un nouvel essai.
       console.warn('[LogCatch] Enregistrement local impossible', error);
       Alert.alert(t('common.error'), t('log.saveFailed'));
+      savingRef.current = false;
       setSaving(false);
       return;
     }

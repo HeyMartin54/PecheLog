@@ -25,11 +25,15 @@ import LureFormModal from '@/components/LureFormModal';
 import LurePicker from '@/components/LurePicker';
 import ShareCatchCard from '@/components/ShareCatchCard';
 import { buildCatchShareMessage, shareCatchText } from '@/lib/shareCatch';
-import { fetchWithTimeout, withTimeout } from '@/lib/net';
+import { withTimeout } from '@/lib/net';
 import { supabase } from '@/lib/supabase';
 import { uploadMediaFile } from '@/lib/uploadMedia';
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
 import { applyServerCatch, removeLocalCatch } from '@/lib/catchStore';
+import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/catchWeather';
+import { discardPendingCatch, requestWeatherBackfill } from '@/lib/offlineSync';
+import { requestSync } from '@/lib/syncEngine';
+import { generateUuid } from '@/lib/uuid';
 import { getQueueItem, removeQueueItem, resolveMediaUri } from '@/lib/offlineQueue';
 import { useCatches } from '@/lib/hooks/useCatches';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
@@ -52,92 +56,12 @@ function windDegToCompass(deg: number): string {
   return dirs[Math.round(deg / 45) % 8];
 }
 
-type WeatherData = {
-  tempC: number | null;
-  windKmh: number | null;
-  windDeg: number | null;
-  conditions: string | null;
-  conditionsIcon: string;
-};
-
-function getWeatherConditionFr(main: string, cloudiness: number): { label: string; icon: string } {
-  switch (main) {
-    case 'Clear': return { label: 'Ensoleillé', icon: '☀️' };
-    case 'Clouds':
-      if (cloudiness < 25) return { label: 'Peu nuageux', icon: '🌤' };
-      if (cloudiness < 75) return { label: 'Partiellement nuageux', icon: '⛅' };
-      return { label: 'Nuageux', icon: '☁️' };
-    case 'Rain':
-    case 'Drizzle': return { label: 'Pluie', icon: '🌧' };
-    case 'Thunderstorm': return { label: 'Orage', icon: '⛈' };
-    case 'Snow': return { label: 'Neige', icon: '🌨' };
-    case 'Mist':
-    case 'Fog':
-    case 'Haze': return { label: 'Brume', icon: '🌫' };
-    default: return { label: main, icon: '🌡' };
-  }
-}
-
-async function fetchWeatherFromOpenWeather(lat: number, lon: number): Promise<WeatherData | null> {
-  const apiKey = process.env.EXPO_PUBLIC_OPENWEATHER_API_KEY;
-  if (!apiKey) return null;
-  try {
-    const res = await fetchWithTimeout(
-      `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&units=metric&appid=${apiKey}`,
-      {},
-      8000,
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const tempC = typeof data?.main?.temp === 'number' ? data.main.temp : null;
-    const windMs = typeof data?.wind?.speed === 'number' ? data.wind.speed : null;
-    const windKmh = windMs != null ? windMs * 3.6 : null;
-    const windDeg = typeof data?.wind?.deg === 'number' ? data.wind.deg : null;
-    const weatherMain: string = data?.weather?.[0]?.main ?? '';
-    const cloudiness: number = typeof data?.clouds?.all === 'number' ? data.clouds.all : 50;
-    const { label, icon } = weatherMain ? getWeatherConditionFr(weatherMain, cloudiness) : { label: null, icon: '🌡' };
-    return { tempC, windKmh, windDeg, conditions: label, conditionsIcon: icon };
-  } catch { return null; }
-}
-
 function dtFmtDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function dtFmtTime(d: Date): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
-async function fetchWeatherForDatetime(lat: number, lon: number, datetime: Date): Promise<WeatherData | null> {
-  const diffMs = Date.now() - datetime.getTime();
-  const diffDays = diffMs / (1000 * 60 * 60 * 24);
-
-  if (diffMs < 60 * 60 * 1000) return fetchWeatherFromOpenWeather(lat, lon);
-
-  try {
-    const dateStr = datetime.toISOString().slice(0, 10);
-    const baseUrl = diffDays <= 92
-      ? `https://api.open-meteo.com/v1/forecast?past_days=${Math.ceil(diffDays)}&forecast_days=1`
-      : `https://archive-api.open-meteo.com/v1/archive?start_date=${dateStr}&end_date=${dateStr}`;
-    const url = `${baseUrl}&latitude=${lat}&longitude=${lon}&hourly=temperature_2m,windspeed_10m,winddirection_10m,cloudcover&timezone=auto`;
-    const res = await fetchWithTimeout(url, {}, 8000);
-    if (!res.ok) throw new Error(`Open-Meteo ${res.status}`);
-    const data = await res.json();
-    const times: string[] = data.hourly?.time ?? [];
-    const targetHour = datetime.getHours();
-    const idx = times.findIndex((t) => t.startsWith(dateStr) && new Date(t).getHours() === targetHour);
-    if (idx === -1) throw new Error('Heure non trouvée');
-    const tempC = data.hourly.temperature_2m?.[idx] ?? null;
-    const windKmh = data.hourly.windspeed_10m?.[idx] ?? null;
-    const windDeg = data.hourly.winddirection_10m?.[idx] ?? null;
-    const cloudiness: number = data.hourly.cloudcover?.[idx] ?? 50;
-    const weatherMain = cloudiness < 20 ? 'Clear' : cloudiness < 70 ? 'Clouds' : 'Overcast';
-    const { label, icon } = getWeatherConditionFr(weatherMain, cloudiness);
-    return { tempC, windKmh, windDeg, conditions: label, conditionsIcon: icon };
-  } catch (e) {
-    console.warn('[Weather] Open-Meteo historique échoué, fallback courant', e);
-    return fetchWeatherFromOpenWeather(lat, lon);
-  }
 }
 
 type CatchDetail = {
@@ -194,6 +118,11 @@ export default function CatchDetailScreen() {
   const [deleting, setDeleting] = useState(false);
   const [duplicating, setDuplicating] = useState(false);
   const editParamConsumed = useRef(false);
+  // Numéro de la dernière demande de météo (voir refreshEditWeather)
+  const weatherSeq = useRef(0);
+  // Identifiant de la copie en cours de création : le MÊME d'un essai à l'autre,
+  // pour qu'un deuxième appui après une réponse perdue ne crée pas deux copies.
+  const duplicateIdRef = useRef<string | null>(null);
   const editingRef = useRef(false);
   editingRef.current = editing;
   const leavingRef = useRef(false);
@@ -386,6 +315,8 @@ export default function CatchDetailScreen() {
 
   function handleEditToggle() {
     if (editing && catch_) {
+      // Abandon : une réponse météo encore en route ne doit plus rien modifier
+      weatherSeq.current += 1;
       populateForm(catch_);
       setNewMedia([]);
     }
@@ -416,34 +347,49 @@ export default function CatchDetailScreen() {
     }
   };
 
+  const applyEditWeather = (weather: FormWeather | null) => {
+    setEditTempC(weather?.tempC ?? null);
+    setEditWindKmh(weather?.windKmh ?? null);
+    setEditWindDeg(weather?.windDeg ?? null);
+    setEditConditions(weather?.conditions ?? null);
+  };
+
+  /**
+   * Heure ou lieu modifiés : la météo enregistrée doit rester celle du moment
+   * et du lieu de la prise. Si elle ne peut pas être obtenue, on l'efface (la
+   * synchronisation la complétera) plutôt que de garder celle d'un autre
+   * moment — l'ancienne version y mettait la météo de l'instant de la saisie.
+   * Seule la réponse de la DERNIÈRE demande est appliquée.
+   */
+  const refreshEditWeather = async (lat: number, lon: number, at: Date = editDateTime) => {
+    const seq = ++weatherSeq.current;
+    if (isPastMoment(at)) applyEditWeather(null);
+    const weather = await fetchWeatherForMoment(lat, lon, at);
+    if (seq !== weatherSeq.current) return;
+    if (weather) applyEditWeather(weather);
+  };
+
   const handleDateTimeCommit = async (dt: Date) => {
     setEditDateTime(dt);
     setWebDate(dtFmtDate(dt));
     setWebTime(dtFmtTime(dt));
     if (latitude == null || longitude == null) return;
-    const weather = await fetchWeatherForDatetime(latitude, longitude, dt);
-    if (weather) {
-      setEditTempC(weather.tempC);
-      setEditWindKmh(weather.windKmh);
-      setEditWindDeg(weather.windDeg);
-      setEditConditions(weather.conditions);
-    }
+    await refreshEditWeather(latitude, longitude, dt);
   };
 
-  const refreshEditWeather = async (lat: number, lon: number) => {
-    const w = await fetchWeatherForDatetime(lat, lon, editDateTime);
-    if (w) {
-      setEditTempC(w.tempC);
-      setEditWindKmh(w.windKmh);
-      setEditWindDeg(w.windDeg);
-      setEditConditions(w.conditions);
-    }
-  };
-
-  const handlePickerChange = (_: any, selected?: Date) => {
+  const handlePickerChange = (event: { type?: string } | undefined, selected?: Date) => {
     if (Platform.OS === 'android') {
       setShowDateTimePicker(false);
-      if (!selected) return;
+      // Sur Android, une fermeture sans choix (Annuler, retour) appelle quand
+      // même onChange AVEC la valeur de départ : tester `selected` ne suffit pas.
+      if (event?.type === 'dismissed' || !selected) {
+        if (datePickerMode === 'time') {
+          // La date vient d'être choisie à l'étape précédente : on la garde
+          handleDateTimeCommit(editDateTime);
+          setDatePickerMode('date');
+        }
+        return;
+      }
       if (datePickerMode === 'date') {
         const merged = new Date(selected);
         merged.setHours(editDateTime.getHours(), editDateTime.getMinutes(), 0, 0);
@@ -527,7 +473,8 @@ export default function CatchDetailScreen() {
         caught_at: editDateTime.toISOString(),
         temperature_c: editTempC,
         wind_speed_kmh: editWindKmh,
-        wind_direction_deg: editWindDeg,
+        // La colonne est INTEGER : une valeur décimale ferait échouer l'écriture
+        wind_direction_deg: editWindDeg != null ? Math.round(editWindDeg) : null,
         weather_conditions: editConditions,
       };
 
@@ -544,23 +491,42 @@ export default function CatchDetailScreen() {
       const updated = { ...catch_, ...updates };
       setCatch(updated);
       // Répercuter tout de suite sur l'accueil, la carte et les stats
-      applyServerCatch({ ...(stored ?? {}), ...updated } as unknown as CachedCatch);
+      const merged = { ...(stored ?? {}), ...updated } as unknown as CachedCatch;
+      applyServerCatch(merged);
 
-      // Upload des nouveaux médias ajoutés en mode édition
+      // Météo effacée (heure ou lieu changés sans pouvoir obtenir celle du
+      // moment) : la synchronisation la complétera dès que possible.
+      if (user?.id) {
+        requestWeatherBackfill(merged, user.id)
+          .then(() => requestSync('queue'))
+          .catch(() => undefined);
+      }
+
+      // Envoi des nouveaux médias ajoutés en mode édition. Un envoi en échec
+      // n'est JAMAIS abandonné en silence : le média reste dans la liste, le
+      // mode édition reste ouvert et l'utilisateur est prévenu (avant, la photo
+      // disparaissait de l'écran sans un mot et n'était jamais envoyée).
+      const failed: typeof newMedia = [];
       for (const item of newMedia) {
         try {
           const { storagePath } = await uploadMediaFile(item.uri, user!.id, catch_.id, item.type);
-          const { data: inserted } = await supabase
+          const { data: inserted, error: mediaError } = await supabase
             .from('catch_media')
             .insert({ catch_id: catch_.id, media_type: item.type, storage_path: storagePath, uploaded: true })
             .select()
             .single();
-          if (inserted) setMediaItems((prev) => [...prev, inserted as CatchMedia]);
+          if (mediaError || !inserted) throw mediaError ?? new Error('catch_media : aucune ligne créée');
+          setMediaItems((prev) => [...prev, inserted as CatchMedia]);
         } catch (mediaErr) {
           console.warn('[CatchDetail] Erreur upload media', mediaErr);
+          failed.push(item);
         }
       }
-      setNewMedia([]);
+      setNewMedia(failed);
+      if (failed.length > 0) {
+        Alert.alert(t('detail.mediaFailedTitle'), t('detail.mediaFailedBody', { n: failed.length }));
+        return;
+      }
       setEditing(false);
     } finally {
       setSaving(false);
@@ -573,7 +539,9 @@ export default function CatchDetailScreen() {
     try {
       // Copie tous les champs sauf l'id (et hors médias) → nouvelle prise éditable.
       // caught_at est conservé pour que l'utilisateur ajuste légèrement l'heure.
+      const newId = duplicateIdRef.current ?? (duplicateIdRef.current = generateUuid());
       const copy = {
+        id: newId,
         user_id: user.id,
         species: catch_.species,
         lure: catch_.lure,
@@ -594,16 +562,27 @@ export default function CatchDetailScreen() {
         caught_at: catch_.caught_at,
       };
 
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('catches')
         .insert(copy)
         .select(CATCH_SELECT_ALL)
         .single();
 
+      if (error && (error as { code?: string }).code === '23505') {
+        // « Déjà là » : un essai précédent avait abouti sans que la réponse
+        // nous parvienne. On récupère cette copie au lieu d'en créer une autre.
+        ({ data, error } = await supabase
+          .from('catches')
+          .select(CATCH_SELECT_ALL)
+          .eq('id', newId)
+          .single());
+      }
+
       if (error || !data) {
         Alert.alert(t('common.error'), t('detail.duplicateError'));
         return;
       }
+      duplicateIdRef.current = null;
 
       // La copie est connue localement avant même d'ouvrir son écran
       const created = data as unknown as CachedCatch;
@@ -670,7 +649,11 @@ export default function CatchDetailScreen() {
       // Prise jamais synchronisée : elle n'existe que dans la file locale
       if (isPending) {
         leavingRef.current = true;
-        await removeQueueItem(catch_!.id, { deleteMedia: true });
+        // Pas un simple retrait de la file : si un envoi est en cours ou a déjà
+        // été tenté, la prise est peut-être sur le serveur — elle y sera
+        // supprimée aussi (sinon elle réapparaissait plus tard).
+        if (knownUserId) await discardPendingCatch(catch_!.id, knownUserId);
+        else await removeQueueItem(catch_!.id, { deleteMedia: true });
         router.back();
         return;
       }
@@ -681,6 +664,9 @@ export default function CatchDetailScreen() {
         Alert.alert(t('common.error'), t('detail.deleteError'));
       } else {
         leavingRef.current = true;
+        // Des photos de cette prise attendaient peut-être encore leur envoi :
+        // elles n'ont plus de destination (elles finiraient en « refusées »).
+        await removeQueueItem(catch_!.id, { deleteMedia: true }).catch(() => undefined);
         removeLocalCatch(catch_!.id);
         router.back();
       }

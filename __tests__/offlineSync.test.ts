@@ -25,9 +25,10 @@ jest.mock('@/lib/uploadMedia', () => {
   };
 });
 
-import { getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
+import type { CachedCatch } from '@/lib/catchCache';
+import { applyServerCatch, getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
 import { enqueueCatch, getQueue, getQueueSummary, updateQueueItem } from '@/lib/offlineQueue';
-import { discardPendingCatch, trySyncOfflineCatches } from '@/lib/offlineSync';
+import { discardPendingCatch, requestWeatherBackfill, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
 import { UploadError } from '@/lib/uploadMedia';
 
@@ -626,6 +627,66 @@ describe('synchronisation : météo rétroactive', () => {
     // … une seule fois : plus aucune requête ensuite
     fetchMock.mockClear();
     await trySyncOfflineCatches(USER);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('prise modifiée sans météo (heure changée) : la demande de complément REMPLACE l\'ancienne', async () => {
+    // 1) prise envoyée sans météo, service météo injoignable : une demande reste due
+    global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+    const item = await enqueueCatch({ payload: payload(noWeather) });
+    await trySyncOfflineCatches(USER);
+    expect(catches()[0].temperature_c).toBeNull();
+
+    // 2) l'utilisateur corrige l'heure de la prise (13 h au lieu de 12 h)
+    const edited = { ...(catches()[0] as unknown as CachedCatch), caught_at: '2026-06-01T13:00:00.000Z' };
+    server.rows('catches')[0].caught_at = edited.caught_at;
+    applyServerCatch(edited, USER);
+    await requestWeatherBackfill(edited, USER);
+
+    // 3) le service répond : c'est la météo de 13 h qui est écrite, pas celle de 12 h
+    global.fetch = jest.fn(async () => ({ ok: true, json: async () => openMeteo })) as unknown as typeof fetch;
+    await trySyncOfflineCatches(USER);
+
+    expect(catches()[0]).toMatchObject({ id: item.id, temperature_c: 19, weather_conditions: 'Pluie' });
+  });
+
+  it('RÉGRESSION : une météo déjà présente n\'est jamais écrasée par le complément', async () => {
+    global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+    await enqueueCatch({ payload: payload(noWeather) });
+    await trySyncOfflineCatches(USER);
+
+    // Pendant la recherche météo, l'utilisateur enregistre la prise avec SA météo
+    const fetchMock = jest.fn(async () => {
+      const withWeather = {
+        ...(catches()[0] as unknown as CachedCatch),
+        temperature_c: 25, wind_speed_kmh: 3, wind_direction_deg: 10, weather_conditions: 'Ensoleillé',
+      };
+      Object.assign(server.rows('catches')[0], withWeather);
+      applyServerCatch(withWeather, USER);
+      return { ok: true, json: async () => openMeteo };
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await trySyncOfflineCatches(USER);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(catches()[0]).toMatchObject({ temperature_c: 25, weather_conditions: 'Ensoleillé' });
+
+    // … et la demande est close : plus aucune requête ensuite
+    fetchMock.mockClear();
+    await trySyncOfflineCatches(USER);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('requestWeatherBackfill ne fait rien pour une prise qui a déjà sa météo', async () => {
+    const fetchMock = jest.fn(async () => ({ ok: true, json: async () => openMeteo }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await enqueueCatch({ payload: payload() });
+    await trySyncOfflineCatches(USER);
+    fetchMock.mockClear();
+
+    await requestWeatherBackfill(catches()[0] as unknown as CachedCatch, USER);
+    await trySyncOfflineCatches(USER);
+
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
