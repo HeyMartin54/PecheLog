@@ -12,6 +12,7 @@ jest.mock('@/lib/uploadMedia', () => ({
 
 import { getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
 import { enqueueCatch, getQueue } from '@/lib/offlineQueue';
+import { discardPendingCatch } from '@/lib/offlineSync';
 import {
   getSyncEngineState,
   setSyncIdentity,
@@ -207,6 +208,31 @@ describe('moteur de synchronisation : déclencheurs', () => {
 
     expect(catches()).toHaveLength(2);
     expect(await getQueue()).toEqual([]);
+  });
+});
+
+describe('moteur de synchronisation : suppression d\'une prise en attente', () => {
+  it('RÉGRESSION : la suppression est répercutée sur le serveur sans attendre un autre déclencheur', async () => {
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await advance(1000);
+    // Prise en attente dont l'envoi a abouti sans que l'app le sache
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    const item = await enqueueCatch({ payload: payload() });
+    await advance(1000);
+    catches().push({ ...item.payload });
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    server.online = false; // le réseau revient, mais rien ne passe encore
+    await advance(1000);
+    server.online = true;
+    const passesBefore = server.count('catches', 'insert');
+
+    await discardPendingCatch(item.id, USER); // depuis l'écran de détail : aucun appel au moteur
+    await advance(1000);
+
+    expect(server.count('catches', 'delete')).toBe(1);
+    expect(catches()).toHaveLength(0);
+    expect(server.count('catches', 'insert')).toBe(passesBefore); // rien n'a été renvoyé
   });
 });
 

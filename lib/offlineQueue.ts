@@ -96,8 +96,10 @@ function withQueueLock<T>(fn: () => Promise<T>): Promise<T> {
 /**
  * 'enqueue' : une nouvelle prise attend d'être envoyée (→ lancer une synchro).
  * 'update'  : la file a changé pour une autre raison (envoi réussi, retrait…).
+ * 'sync'    : un travail attend le serveur sans être dans la file — une prise en
+ *             attente supprimée, à supprimer aussi là-bas (→ lancer une synchro).
  */
-export type QueueEvent = 'enqueue' | 'update';
+export type QueueEvent = 'enqueue' | 'update' | 'sync';
 
 const listeners = new Set<(event: QueueEvent) => void>();
 
@@ -111,6 +113,15 @@ function notify(event: QueueEvent): void {
   listeners.forEach((l) => {
     try { l(event); } catch (e) { console.warn('[Queue] listener error', e); }
   });
+}
+
+/**
+ * Demande un passage de synchronisation pour un travail qui n'est pas dans la
+ * file. Passe par les abonnés de la file : la synchronisation
+ * (lib/offlineSync.ts) ne peut pas importer le moteur, qui l'importe déjà.
+ */
+export function requestQueueSync(): void {
+  notify('sync');
 }
 
 // ─── Lecture / écriture brutes ───────────────────────────────────────────────

@@ -230,7 +230,8 @@ export function startSyncEngine(): () => void {
 
   unsubscribers.push(
     subscribeQueue((event) => {
-      if (event === 'enqueue') requestSync('queue');
+      // 'sync' : une suppression à répercuter sur le serveur (rien dans la file)
+      if (event === 'enqueue' || event === 'sync') requestSync('queue');
     }),
   );
 

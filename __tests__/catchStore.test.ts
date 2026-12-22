@@ -280,6 +280,58 @@ describe('magasin des prises : mises à jour locales', () => {
     expect((await loadCatchesCache(USER))?.map((c) => c.id)).toEqual(['b']);
   });
 
+  it('RÉGRESSION : une prise dont la suppression reste à répercuter ne revient pas au rafraîchissement', async () => {
+    // Prise en attente supprimée par l'utilisateur, mais déjà arrivée sur le
+    // serveur (réponse perdue) : tant que la suppression n'y a pas été rejouée,
+    // le serveur la renvoie — elle réapparaissait comme une prise ordinaire.
+    serverRows().push({ ...row('supprimee', '2026-07-02T10:00:00Z'), user_id: USER });
+    serverRows().push({ ...row('gardee', '2026-07-01T10:00:00Z'), user_id: USER });
+    await AsyncStorage.setItem(
+      '@pechelog_deleted_pending_v1',
+      JSON.stringify([{ id: 'supprimee', userId: USER, at: Date.now() }]),
+    );
+    await setCatchStoreUser(USER);
+
+    expect(await refreshCatches({ force: true })).toBe(true);
+
+    expect(ids()).toEqual(['gardee']);
+    expect((await loadCatchesCache(USER))?.map((c) => c.id)).toEqual(['gardee']);
+  });
+
+  it('la suppression notée pour un AUTRE compte ne masque rien', async () => {
+    serverRows().push({ ...row('a', '2026-07-02T10:00:00Z'), user_id: USER });
+    await AsyncStorage.setItem(
+      '@pechelog_deleted_pending_v1',
+      JSON.stringify([{ id: 'a', userId: 'user-2', at: Date.now() }]),
+    );
+    await setCatchStoreUser(USER);
+
+    await refreshCatches({ force: true });
+
+    expect(ids()).toEqual(['a']);
+  });
+
+  it('RÉGRESSION : une réponse serveur partie AVANT une suppression ne fait pas réapparaître la prise', async () => {
+    await saveCatchesCache(USER, [row('a', '2026-06-01T10:00:00Z'), row('b', '2026-06-02T10:00:00Z')]);
+    serverRows().push({ ...row('a', '2026-06-01T10:00:00Z'), user_id: USER });
+    serverRows().push({ ...row('b', '2026-06-02T10:00:00Z'), user_id: USER });
+    await setCatchStoreUser(USER);
+    server.latencyMs = 20;
+
+    const refresh = refreshCatches({ force: true }); // la requête part…
+    await new Promise((r) => setTimeout(r, 5));
+    removeLocalCatch('a'); // … la prise est supprimée pendant qu'elle est en vol
+    await refresh; // … et la réponse, calculée avant la suppression, la contient encore
+
+    expect(ids()).toEqual(['b']);
+    expect((await loadCatchesCache(USER))?.map((c) => c.id)).toEqual(['b']);
+
+    // Un rafraîchissement parti APRÈS fait foi, comme avant
+    await new Promise((r) => setTimeout(r, 5));
+    await refreshCatches({ force: true });
+    expect(ids()).toEqual(['b', 'a']);
+  });
+
   it('les champs locaux (« en attente ») ne sont jamais écrits dans le cache serveur', async () => {
     await setCatchStoreUser(USER);
     applyServerCatch({ ...row('a', '2026-06-01T10:00:00Z'), pending: true, sync_error: 'x', pending_media: 2 });

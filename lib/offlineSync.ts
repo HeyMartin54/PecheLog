@@ -1,7 +1,11 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
 import { applyServerCatch, getCatchById, removeLocalCatch } from '@/lib/catchStore';
+import {
+  DELETED_PENDING_TTL_MS,
+  forgetDeletedPending,
+  noteDeletedPending,
+  readDeletedPending,
+} from '@/lib/deletedPending';
 import { isNetworkError, mayReachNetwork } from '@/lib/net';
 import {
   deleteLocalMedia,
@@ -10,12 +14,14 @@ import {
   getQueueItem,
   queueItemToCatch,
   removeQueueItem,
+  requestQueueSync,
   resolveMediaUri,
   summarizeQueue,
   updateQueueItem,
   type QueueItem,
   type QueuedMedia,
 } from '@/lib/offlineQueue';
+import { createStoredList } from '@/lib/storedList';
 import { SESSION_MISSING_MESSAGE, supabase } from '@/lib/supabase';
 import { UploadError, uploadMediaFile } from '@/lib/uploadMedia';
 import { fetchWeatherAtTime } from '@/lib/weatherHistory';
@@ -93,9 +99,6 @@ const WEATHER_BACKLOG_KEY = '@pechelog_weather_backlog_v1';
  */
 const WEATHER_TASK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const WEATHER_BATCH = 25;
-/** Prises en attente supprimées par l'utilisateur alors qu'un envoi avait pu partir. */
-const DELETED_PENDING_KEY = '@pechelog_deleted_pending_v1';
-const DELETED_PENDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 type StepOutcome = 'ok' | 'network' | 'blocked';
 
@@ -118,37 +121,6 @@ function describe(error: unknown): string {
   if (!e) return 'Erreur inconnue';
   const text = e.message ?? String(error);
   return e.code ? `${text} (${e.code})` : text;
-}
-
-// ─── Petites listes persistées (lecture-écriture sérialisée) ─────────────────
-
-function createStoredList<T>(key: string) {
-  let chain: Promise<unknown> = Promise.resolve();
-
-  const read = async (): Promise<T[]> => {
-    try {
-      const raw = await AsyncStorage.getItem(key);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? (parsed as T[]) : [];
-    } catch {
-      return [];
-    }
-  };
-
-  /** Relit puis réécrit sous verrou. Ne lève jamais (meilleur effort). */
-  const update = (fn: (list: T[]) => T[]): Promise<void> => {
-    const run = chain.then(async () => {
-      const list = await read();
-      const next = fn(list);
-      if (next === list) return; // rien n'a changé : pas d'écriture
-      if (next.length === 0) await AsyncStorage.removeItem(key);
-      else await AsyncStorage.setItem(key, JSON.stringify(next));
-    });
-    chain = run.catch(() => undefined);
-    return run.catch((e) => { console.warn(`[Sync] Écriture de ${key} impossible`, e); });
-  };
-
-  return { read, update };
 }
 
 /** Requête bornée : annulée au bout de INSERT_TIMEOUT_MS. */
@@ -307,37 +279,31 @@ async function processWeatherBacklog(userId: string): Promise<void> {
 }
 
 // ─── Prises en attente supprimées par l'utilisateur ──────────────────────────
-
-type DeletedPending = { id: string; userId: string; at: number };
-
-const deletedPending = createStoredList<DeletedPending>(DELETED_PENDING_KEY);
+// (La liste des suppressions à rejouer vit dans lib/deletedPending.ts.)
 
 /**
  * Supprime une prise EN ATTENTE à la demande de l'utilisateur.
  *
- * Si un envoi a déjà été tenté (ou est en cours), la ligne existe peut-être
- * sur le serveur sans que l'app le sache : on note son identifiant pour la
- * supprimer aussi là-bas au prochain passage. Sans cela, la prise supprimée
- * réapparaissait plus tard comme une prise synchronisée.
+ * La ligne existe peut-être sur le serveur sans que l'app le sache : envoi en
+ * cours, réponse perdue, ou app tuée pendant le tout premier envoi (la file ne
+ * garde alors AUCUNE trace d'un essai). Son identifiant est donc TOUJOURS noté
+ * pour être supprimé aussi là-bas — une suppression rejouable sans risque : si
+ * la ligne n'a jamais existé, elle ne coûte qu'une requête sans effet. Sans
+ * cela, la prise supprimée réapparaissait plus tard comme une prise synchronisée.
  */
 export async function discardPendingCatch(id: string, userId: string): Promise<void> {
-  const item = await getQueueItem(id);
-  const maybeSent =
-    running != null ||
-    (item != null && (item.catchSynced || item.attempts > 0 || item.lastAttemptAt != null));
-  if (maybeSent) {
-    await deletedPending.update((list) =>
-      list.some((d) => d.id === id) ? list : [...list, { id, userId, at: Date.now() }],
-    );
-  }
+  await noteDeletedPending(id, userId);
   await removeQueueItem(id, { deleteMedia: true });
   removeLocalCatch(id);
+  // Rien n'a été AJOUTÉ à la file : sans cette demande, aucun passage ne serait
+  // lancé pour répercuter la suppression.
+  requestQueueSync();
 }
 
 /** Supprime sur le serveur les prises que l'utilisateur a supprimées en attente. */
 async function processDeletedPending(userId: string): Promise<void> {
   const now = Date.now();
-  const mine = (await deletedPending.read()).filter((d) => d.userId === userId);
+  const mine = (await readDeletedPending()).filter((d) => d.userId === userId);
   for (const entry of mine) {
     if (now - entry.at <= DELETED_PENDING_TTL_MS) {
       let transient = false;
@@ -352,7 +318,7 @@ async function processDeletedPending(userId: string): Promise<void> {
       if (transient) return; // réseau indisponible : au prochain passage
     }
     removeLocalCatch(entry.id);
-    await deletedPending.update((list) => list.filter((d) => d.id !== entry.id));
+    await forgetDeletedPending(entry.id);
   }
 }
 
@@ -555,7 +521,7 @@ let running: Promise<SyncResult> | null = null;
 
 /** Ce qu'il reste à faire pour cet utilisateur en dehors de la file des prises. */
 async function countSecondaryWork(userId: string): Promise<Pick<SyncResult, 'weatherLeft' | 'deletionsLeft'>> {
-  const [weather, deleted] = await Promise.all([weatherBacklog.read(), deletedPending.read()]);
+  const [weather, deleted] = await Promise.all([weatherBacklog.read(), readDeletedPending()]);
   return {
     weatherLeft: weather.filter((t) => t.userId === userId).length,
     deletionsLeft: deleted.filter((d) => d.userId === userId).length,

@@ -26,8 +26,14 @@ jest.mock('@/lib/uploadMedia', () => {
 });
 
 import type { CachedCatch } from '@/lib/catchCache';
-import { applyServerCatch, getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
-import { enqueueCatch, getQueue, getQueueSummary, updateQueueItem } from '@/lib/offlineQueue';
+import {
+  applyServerCatch,
+  getCatchStoreSnapshot,
+  refreshCatches,
+  resetCatchStoreForTests,
+  setCatchStoreUser,
+} from '@/lib/catchStore';
+import { enqueueCatch, getQueue, getQueueSummary, subscribeQueue, updateQueueItem } from '@/lib/offlineQueue';
 import { discardPendingCatch, requestWeatherBackfill, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
 import { UploadError } from '@/lib/uploadMedia';
@@ -330,14 +336,96 @@ describe('synchronisation : suppression d\'une prise en attente', () => {
     expect(server.count('catches', 'delete')).toBe(1);
   });
 
-  it('supprimer une prise jamais envoyée ne déclenche aucune requête', async () => {
+  it('RÉGRESSION : app tuée pendant le PREMIER envoi (aucun essai noté) : la suppression est quand même répercutée', async () => {
+    // L'envoi était parti quand l'app a été tuée : la ligne est sur le serveur,
+    // mais la file ne garde aucune trace d'un essai. Avant, rien n'était noté :
+    // la prise supprimée revenait pour de bon au rafraîchissement suivant.
+    const item = await enqueueCatch({ payload: payload() });
+    catches().push({ ...item.payload });
+    net.__setState({ isConnected: false, isInternetReachable: false }); // relance sans réseau
+    await discardPendingCatch(item.id, USER);
+    expect(await getQueue()).toEqual([]);
+
+    const offline = await trySyncOfflineCatches(USER);
+    expect(offline.deletionsLeft).toBe(1);
+    expect(server.log).toEqual([]);
+
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    const online = await trySyncOfflineCatches(USER);
+
+    expect(catches()).toHaveLength(0);
+    expect(online.deletionsLeft).toBe(0);
+  });
+
+  it('supprimer une prise jamais envoyée coûte UNE suppression sans effet, puis plus rien', async () => {
     const item = await enqueueCatch({ payload: payload() });
     await discardPendingCatch(item.id, USER);
 
     const result = await trySyncOfflineCatches(USER);
 
-    expect(result.status).toBe('empty');
+    expect(result).toMatchObject({ status: 'empty', remaining: 0, deletionsLeft: 0 });
+    expect(server.log.map((l) => `${l.table}.${l.op}`)).toEqual(['catches.delete']);
+
+    await trySyncOfflineCatches(USER);
+    expect(server.log).toHaveLength(1);
+  });
+
+  it('RÉGRESSION : une suppression qui échoue sur le réseau reste due et est rejouée', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    catches().push({ ...item.payload });
+    await discardPendingCatch(item.id, USER);
+    server.failures.push({
+      table: 'catches',
+      op: 'delete',
+      result: { data: null, error: { message: 'TypeError: Network request failed', code: '' }, status: 0 },
+    });
+
+    const failed = await trySyncOfflineCatches(USER);
+    expect(failed.deletionsLeft).toBe(1); // le moteur programmera un nouveau passage
+    expect(catches()).toHaveLength(1);
+
+    const retried = await trySyncOfflineCatches(USER);
+    expect(retried.deletionsLeft).toBe(0);
+    expect(catches()).toHaveLength(0);
+  });
+
+  it('RÉGRESSION : la prise supprimée ne réapparaît pas si le magasin se rafraîchit avant la suppression distante', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    server.online = false;
+    await trySyncOfflineCatches(USER); // l'envoi « échoue »…
+    server.online = true;
+    catches().push({ ...item.payload }); // … mais le serveur l'avait reçu
+    await discardPendingCatch(item.id, USER);
+
+    // Retour sur la liste : l'écran demande un rafraîchissement avant tout passage
+    await refreshCatches({ force: true });
+
+    expect(getCatchStoreSnapshot().catches).toEqual([]);
+  });
+
+  it('supprimer une prise en attente demande un passage de synchronisation (événement de la file)', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    const events: string[] = [];
+    const unsubscribe = subscribeQueue((event) => { events.push(event); });
+
+    await discardPendingCatch(item.id, USER);
+    unsubscribe();
+
+    expect(events).toContain('sync');
+  });
+
+  it('une suppression notée depuis plus de 30 jours est oubliée sans requête', async () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    await AsyncStorage.setItem(
+      '@pechelog_deleted_pending_v1',
+      JSON.stringify([{ id: 'vieille', userId: USER, at: Date.now() - 31 * DAY_MS }]),
+    );
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result.deletionsLeft).toBe(0);
     expect(server.log).toEqual([]);
+    expect(await AsyncStorage.getItem('@pechelog_deleted_pending_v1')).toBeNull();
   });
 });
 
