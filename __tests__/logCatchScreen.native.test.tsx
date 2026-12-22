@@ -843,6 +843,43 @@ describe('formulaire de prise : date, heure et météo', () => {
     expect(Math.abs(Date.parse(item.payload.caught_at) - shown.getTime())).toBeLessThan(1000);
   });
 
+  it('RÉGRESSION Android : date et heure confirmées SANS les changer, hors-ligne → la météo affichée reste (c\'est la bonne)', async () => {
+    // Les sélecteurs rendent l'heure sans les secondes. Comparée à la
+    // milliseconde, cette « même » heure passait pour un autre moment : la météo
+    // affichée était effacée, et sans réseau la prise partait sans météo.
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm(); // en ligne : la météo du moment est affichée
+    net.__setState({ isConnected: false, isInternetReachable: false });
+
+    await press(r, '📅');
+    await confirmDialog('date', new Date(dialog('date').value)); // OK, même jour
+    await confirmDialog('time', new Date(dialog('time').value)); // OK, même heure
+    await flush(60);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ temperature_c: 30, weather_conditions: 'Ensoleillé' });
+  });
+
+  it('RÉGRESSION Android : même jour confirmé puis « Annuler » à l\'horloge, hors-ligne → la météo affichée reste', async () => {
+    mockAuth.user = { id: USER };
+    mockAuth.sessionStatus = 'active';
+    const r = await renderForm();
+    net.__setState({ isConnected: false, isInternetReachable: false });
+
+    await press(r, '📅');
+    await confirmDialog('date', new Date(dialog('date').value));
+    await cancelDialog('time');
+    await flush(60);
+
+    await press(r, 'log.save');
+    await flush();
+    const [item] = await getQueue();
+    expect(item.payload).toMatchObject({ temperature_c: 30, weather_conditions: 'Ensoleillé' });
+  });
+
   it('Android : date choisie puis « Annuler » à l\'étape de l\'heure → la date choisie est gardée', async () => {
     const r = await renderForm();
     const initial = new Date();

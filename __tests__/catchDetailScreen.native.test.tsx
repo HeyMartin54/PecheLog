@@ -342,6 +342,70 @@ describe('détail : photos pas encore envoyées', () => {
     expect(textOf(r.root)).not.toContain('detail.mediaWaiting');
   });
 
+  /** Prise avec une photo, écran ouvert hors-ligne, puis synchronisation lancée avec un envoi de photo qui traîne. */
+  async function openWithSlowUpload() {
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    fs.__addFile(PHOTO);
+    const item = await enqueueCatch({ payload: payload({ id: CATCH_ID }), media: [{ uri: PHOTO, type: 'photo' }] });
+    const r = await renderDetail();
+    let finishUpload: () => void = () => undefined;
+    mockUpload.mockImplementation(
+      (...args: Parameters<typeof uploadOk>) =>
+        new Promise((resolve) => { finishUpload = () => resolve(uploadOk(...args)); }),
+    );
+    return { item, r, finish: () => finishUpload() };
+  }
+  const serverUrl = (mediaId: string) =>
+    `https://fake.supabase.co/storage/v1/object/public/catch-media/${USER}/${CATCH_ID}/${mediaId}.jpg`;
+
+  it('RÉGRESSION : envoi terminé alors que l\'OS dit encore « pas d\'internet » → la vignette reste à l\'écran, puis la version du serveur la remplace', async () => {
+    // Au retour du réseau, l'OS annonce « connecté, internet pas encore validé »
+    // pendant quelques secondes. L'écran ne relit alors pas le serveur ; avant,
+    // la vignette locale était retirée dès la fin de l'envoi : plus AUCUNE photo.
+    const { item, r, finish } = await openWithSlowUpload();
+    net.__setState({ isConnected: true, isInternetReachable: false });
+    let syncDone: Promise<unknown> = Promise.resolve();
+    await act(async () => { syncDone = trySyncOfflineCatches(USER); });
+    await flush(80);
+    expect(imageUris(r)).toEqual([PHOTO]);
+
+    await act(async () => { finish(); await syncDone; });
+    await flush(80);
+
+    expect(await getQueue()).toEqual([]);
+    expect(server.rows('catch_media')).toHaveLength(1);
+    expect(imageUris(r)).toEqual([PHOTO]); // toujours là…
+    expect(textOf(r.root)).not.toContain('detail.mediaWaiting'); // … et plus « en attente » : elle est partie
+
+    // L'OS valide enfin l'accès : la liste du serveur est relue, une seule photo
+    await act(async () => { net.__setState({ isConnected: true, isInternetReachable: true }); });
+    await flush(80);
+    expect(imageUris(r)).toEqual([serverUrl(item.media[0].id)]);
+  });
+
+  it('RÉGRESSION : la liste du serveur ne peut pas être relue après l\'envoi (signal faible) → la vignette reste à l\'écran', async () => {
+    const { r, finish } = await openWithSlowUpload();
+    net.__setState({ isConnected: true, isInternetReachable: true });
+    let syncDone: Promise<unknown> = Promise.resolve();
+    await act(async () => { syncDone = trySyncOfflineCatches(USER); });
+    await flush(80);
+    expect(imageUris(r)).toEqual([PHOTO]);
+
+    // Les relectures de catch_media qui suivent l'envoi échouent toutes
+    const lost = { data: null, error: { message: 'Network request failed', code: '' }, status: 0 };
+    server.failures.push(
+      { table: 'catch_media', op: 'select', result: lost },
+      { table: 'catch_media', op: 'select', result: lost },
+      { table: 'catch_media', op: 'select', result: lost },
+    );
+    await act(async () => { finish(); await syncDone; });
+    await flush(80);
+
+    expect(await getQueue()).toEqual([]);
+    expect(imageUris(r)).toEqual([PHOTO]);
+    expect(textOf(r.root)).not.toContain('detail.mediaWaiting');
+  });
+
   it('RÉGRESSION : à l\'ouverture d\'une prise déjà synchronisée, une photo encore en attente est affichée', async () => {
     await seedSyncedCatch();
     fs.__addFile(PHOTO);
@@ -575,6 +639,19 @@ describe('détail : date et heure en mode édition', () => {
 // ─── Navigation après une attente ────────────────────────────────────────────
 
 describe('détail : navigation après une opération qui a pris du temps', () => {
+  /**
+   * Signal faible : le serveur exécute la requête, mais sa réponse n'arrive que
+   * lorsque le test la relâche. (Un délai réel ne suffisait pas : au premier
+   * lancement, cache de transformation vide, l'écran mettait plus longtemps que
+   * ce délai à traiter l'appui, et la réponse arrivait « avant » le départ.)
+   */
+  function holdResponse(table: string, op: string) {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    server.onResponse = (t, o) => (t === table && o === op ? gate : undefined);
+    return () => release();
+  }
+
   it('suppression, cas normal : retour à l\'écran précédent, une seule fois', async () => {
     await seedSyncedCatch();
     const r = await renderDetail();
@@ -594,7 +671,7 @@ describe('détail : navigation après une opération qui a pris du temps', () =>
     await press(r, 'detail.delete');
 
     // Signal faible : la réponse du serveur tarde
-    server.latencyMs = 150;
+    const answer = holdResponse('catches', 'delete');
     const confirm = button(r, 'detail.confirmYes');
     await act(async () => { void confirm.props.onPress(); });
 
@@ -602,13 +679,37 @@ describe('détail : navigation après une opération qui a pris du temps', () =>
     mockFocus.current = false;
     await act(async () => { renderer?.unmount(); });
     renderer = null;
-    await flush(300);
+    answer();
+    await flush(100);
 
     // Le travail est fait…
     expect(server.rows('catches')).toHaveLength(0);
     expect(getCatchById(CATCH_ID)).toBeNull();
     // …sans toucher à la navigation (l'écran du dessus n'est plus celui-ci)
     expect(mockRouter.back).not.toHaveBeenCalled();
+  });
+
+  it('RÉGRESSION : suppression terminée pendant qu\'un autre écran est PAR-DESSUS → cet écran se ferme à son retour devant (avant : il restait affiché, modifiable, pour une prise supprimée)', async () => {
+    await seedSyncedCatch();
+    const r = await renderDetail();
+    await press(r, 'detail.delete');
+    const answer = holdResponse('catches', 'delete');
+    const confirm = button(r, 'detail.confirmYes');
+    await act(async () => { void confirm.props.onPress(); });
+
+    // La copie de la prise s'ouvre par-dessus ; cet écran reste monté dessous
+    mockFocus.current = false;
+    await act(async () => { r.update(<CatchDetailScreen />); });
+    await act(async () => { answer(); });
+    await flush(100);
+    expect(server.rows('catches')).toHaveLength(0);
+    expect(mockRouter.back).not.toHaveBeenCalled(); // on ne ferme pas l'écran du dessus
+
+    // Retour sur cet écran : la prise n'existe plus, il se ferme
+    mockFocus.current = true;
+    await act(async () => { r.update(<CatchDetailScreen />); });
+    await flush();
+    expect(mockRouter.back).toHaveBeenCalledTimes(1);
   });
 
   it('RÉGRESSION : même garde pour une prise en attente retirée de la file', async () => {
@@ -645,11 +746,12 @@ describe('détail : navigation après une opération qui a pris du temps', () =>
     await seedSyncedCatch();
     const r = await renderDetail();
 
-    server.latencyMs = 150;
+    const answer = holdResponse('catches', 'insert');
     const duplicate = button(r, 'detail.duplicate');
     await act(async () => { void duplicate.props.onPress(); });
     mockFocus.current = false;
-    await flush(300);
+    await act(async () => { answer(); });
+    await flush(100);
 
     expect(server.rows('catches')).toHaveLength(2);
     const copy = server.rows('catches').find((c) => c.id !== CATCH_ID)!;

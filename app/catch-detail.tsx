@@ -27,7 +27,7 @@ import LurePicker from '@/components/LurePicker';
 import ShareCatchCard from '@/components/ShareCatchCard';
 import { buildCatchShareMessage, shareCatchText } from '@/lib/shareCatch';
 import { withTimeout } from '@/lib/net';
-import { pickAndroidDateTime } from '@/lib/androidDateTimePicker';
+import { dismissAndroidPickers, pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 import { supabase } from '@/lib/supabase';
 import { uploadMediaFile } from '@/lib/uploadMedia';
 import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
@@ -168,7 +168,7 @@ export default function CatchDetailScreen() {
   // Fichiers locaux de la file d'attente pour cette prise : pas encore envoyés,
   // ou refusés par le serveur (la prise elle-même peut déjà être synchronisée)
   const [pendingMedia, setPendingMedia] = useState<
-    { id: string; uri: string; type: 'photo' | 'video'; refused: boolean }[]
+    { id: string; uri: string; type: 'photo' | 'video'; refused: boolean; sent?: boolean }[]
   >([]);
   // Augmente quand les médias en file changent → la liste du serveur est relue
   const [mediaVersion, setMediaVersion] = useState(0);
@@ -269,13 +269,24 @@ export default function CatchDetailScreen() {
         if (signature === known) return;
         const firstRead = known === undefined;
         known = signature;
-        const local: { id: string; uri: string; type: 'photo' | 'video'; refused: boolean }[] = [];
+        const local: { id: string; uri: string; type: 'photo' | 'video'; refused: boolean; sent?: boolean }[] = [];
         for (const m of item?.media ?? []) {
           if (m.uploaded) continue; // envoyé : c'est la version du serveur qui s'affiche
           const uri = resolveMediaUri(m.uri);
           if (uri) local.push({ id: m.id, uri, type: m.type, refused: m.blocked === true });
         }
-        setPendingMedia(local);
+        // Une vignette DÉJÀ à l'écran dont le fichier vient d'être envoyé reste
+        // affichée (sans mention) jusqu'à ce que la liste du serveur la
+        // contienne : c'est alors la version du serveur qui la remplace (même
+        // identifiant, voir `localMedia`). Sinon la photo disparaissait entre la
+        // fin de l'envoi et la relecture du serveur — qui peut tarder, ou
+        // échouer, sur un signal faible.
+        setPendingMedia((shown) => [
+          ...local,
+          ...shown
+            .filter((p) => !local.some((l) => l.id === p.id))
+            .map((p) => ({ ...p, refused: false, sent: true })),
+        ]);
         if (!firstRead) setMediaVersion((v) => v + 1);
       });
     };
@@ -457,6 +468,11 @@ export default function CatchDetailScreen() {
     if (!picked || !editingRef.current) return;
     handleDateTimeCommit(picked);
   };
+  // Écran fermé alors que le dialogue de date est ouvert : le fermer aussi
+  // (le composant <DateTimePicker> le faisait en se démontant).
+  useEffect(() => () => {
+    if (Platform.OS === 'android') dismissAndroidPickers();
+  }, []);
 
   const pickMediaFile = async (useCamera: boolean) => {
     let result: ImagePicker.ImagePickerResult;
@@ -731,8 +747,13 @@ export default function CatchDetailScreen() {
         await removeQueueItem(catch_!.id, { deleteMedia: true }).catch(() => undefined);
         removeLocalCatch(catch_!.id);
         // Écran quitté pendant la requête : la suppression est faite, on ne
-        // touche pas à la navigation.
+        // touche pas à la navigation. Si un autre écran est seulement ouvert
+        // PAR-DESSUS (la copie d'une prise), celui-ci doit quand même se fermer
+        // quand il reviendra devant : on rend la main à l'effet « la prise a
+        // disparu du magasin » (sinon il restait affiché, modifiable, pour une
+        // prise qui n'existe plus).
         if (navigation.isFocused()) router.back();
+        else leavingRef.current = false;
       }
     } finally {
       setDeleting(false);
@@ -1025,11 +1046,13 @@ export default function CatchDetailScreen() {
                       <Text style={styles.videoIcon}>▶</Text>
                     </View>
                   )}
-                  <View style={[styles.mediaStateBadge, item.refused && styles.mediaStateBadgeRefused]}>
-                    <Text style={styles.mediaStateText} numberOfLines={1}>
-                      {t(item.refused ? 'detail.mediaRefused' : 'detail.mediaWaiting')}
-                    </Text>
-                  </View>
+                  {!item.sent && (
+                    <View style={[styles.mediaStateBadge, item.refused && styles.mediaStateBadgeRefused]}>
+                      <Text style={styles.mediaStateText} numberOfLines={1}>
+                        {t(item.refused ? 'detail.mediaRefused' : 'detail.mediaWaiting')}
+                      </Text>
+                    </View>
+                  )}
                 </View>
               ))}
               {mediaItems.map((item) => {

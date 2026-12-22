@@ -34,7 +34,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { storeLength, storeWeight } from '@/lib/settingsStorage';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
-import { pickAndroidDateTime } from '@/lib/androidDateTimePicker';
+import { dismissAndroidPickers, pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 import { getPositionSafe, watchFirstPosition } from '@/lib/locationSafe';
 import { fetchWithTimeout, isOnline } from '@/lib/net';
 import { getCatchStoreSnapshot } from '@/lib/catchStore';
@@ -299,7 +299,10 @@ export default function LogCatchScreen() {
   /** Met la météo du formulaire en accord avec le lieu et le moment de la prise. */
   const refreshWeather = async (latitude: number, longitude: number, at: Date) => {
     const seq = ++weatherSeq.current;
-    const wanted = `${latitude},${longitude},${at.getTime()}`;
+    // (À la minute : les sélecteurs de date rendent l'heure sans les secondes.
+    // Comparer à la milliseconde faisait passer « OK sans rien changer » pour
+    // un autre moment, et effaçait une météo qui était la bonne.)
+    const wanted = `${latitude},${longitude},${Math.floor(at.getTime() / 60_000)}`;
     // La météo affichée est celle d'un AUTRE lieu ou d'un AUTRE moment : elle
     // n'est plus la bonne → on l'efface tout de suite, dans les deux sens
     // (heure reculée, ou ramenée d'hier à maintenant). Si la nouvelle n'arrive
@@ -321,6 +324,11 @@ export default function LogCatchScreen() {
   };
 
   const [manualLocation, setManualLocation] = useState<{ latitude: number; longitude: number } | null>(null);
+  // Même valeur, lisible TOUT DE SUITE (l'état n'est visible qu'au rendu
+  // suivant) : une position GPS tardive arrivée entre l'appui sur « Confirmer »
+  // et ce rendu demandait la météo de la position GPS pour une prise placée à
+  // la main.
+  const manualLocationRef = useRef<{ latitude: number; longitude: number } | null>(null);
   const [showLocationPicker, setShowLocationPicker] = useState(false);
   const [pickerCoord, setPickerCoord] = useState<{ latitude: number; longitude: number } | null>(null);
 
@@ -352,7 +360,7 @@ export default function LogCatchScreen() {
       // recherche GPS, et une réponse dépassée par une demande plus récente
       // est ignorée. Prise déjà placée à la main (pendant la recherche) : son
       // lieu n'est pas cette position, sa météo non plus.
-      manualLocation
+      manualLocationRef.current
         ? Promise.resolve()
         : refreshWeather(loc.coords.latitude, loc.coords.longitude, catchMomentRef.current),
     ]);
@@ -489,6 +497,7 @@ export default function LogCatchScreen() {
   const handleConfirmLocation = async () => {
     if (!pickerCoord) return;
     setShowLocationPicker(false);
+    manualLocationRef.current = pickerCoord;
     setManualLocation(pickerCoord);
     const [lake] = await Promise.all([
       LAKE_NAME_FEATURE
@@ -500,6 +509,7 @@ export default function LogCatchScreen() {
   };
 
   const handleResetLocation = () => {
+    manualLocationRef.current = null;
     setManualLocation(null);
     // Le lieu de la prise change : la météo du point placé à la main ne doit
     // pas rester.
@@ -565,6 +575,13 @@ export default function LogCatchScreen() {
   //  - Annuler à l'horloge : le jour choisi est gardé, heure inchangée.
   // Aucun état « occupé » : la promesse d'un second appel fait pendant qu'un
   // dialogue est ouvert peut ne jamais revenir (lib/androidDateTimePicker.ts).
+  // Formulaire fermé alors que le dialogue est ouvert (enregistrement en cours
+  // qui se termine, retour) : le dialogue est fermé aussi, sinon il restait
+  // affiché par-dessus l'écran précédent.
+  useEffect(() => () => {
+    if (Platform.OS === 'android') dismissAndroidPickers();
+  }, []);
+
   const handlePickAndroidDateTime = () => {
     pickAndroidDateTime(catchMomentRef.current, { maximumDate: new Date() })
       .then((picked) => (picked ? handleDateTimeCommitRef.current(picked) : undefined))
