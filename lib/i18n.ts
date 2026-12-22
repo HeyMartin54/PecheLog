@@ -445,6 +445,15 @@ const fr: Dict = {
   'settings.discardBody': '{n} élément(s) non synchronisé(s) seront supprimés définitivement de cet appareil.',
   'settings.logoutPendingTitle': 'Prises non synchronisées',
   'settings.logoutPendingBody': "{n} élément(s) n'ont pas encore été envoyés. Ils resteront sur cet appareil et repartiront quand tu te reconnecteras avec ce compte. Se déconnecter quand même ?",
+  'settings.logoutTitle': 'Se déconnecter ?',
+  'settings.logoutBody': 'Tes données resteront sur cet appareil et réapparaîtront à ta prochaine connexion avec ce compte.',
+  'settings.logoutOfflineWarning': "Attention : sans réseau, tu ne pourras pas te reconnecter. Tes prises, ta carte et la saisie resteront inaccessibles jusqu'au retour du signal.",
+  'settings.syncSessionRetry': "Le serveur ne répond pas pour l'instant — nouvel essai automatique. Tes prises restent en sécurité sur l'appareil.",
+  'settings.syncMediaSent': '{n} photo(s) / vidéo(s) envoyée(s) — tout est à jour',
+  'sync.mediaBanner1': "1 photo ou vidéo en attente d'envoi",
+  'sync.mediaBannerN': "{n} photos ou vidéos en attente d'envoi",
+  'sync.blockedBanner': '{n} élément(s) refusé(s) par le serveur',
+  'sync.blockedAction': 'Voir',
 };
 
 const en: Dict = {
@@ -885,6 +894,15 @@ const en: Dict = {
   'settings.discardBody': '{n} unsynced item(s) will be permanently deleted from this device.',
   'settings.logoutPendingTitle': 'Unsynced catches',
   'settings.logoutPendingBody': '{n} item(s) have not been sent yet. They will stay on this device and be sent when you sign back in with this account. Sign out anyway?',
+  'settings.logoutTitle': 'Sign out?',
+  'settings.logoutBody': 'Your data will stay on this device and reappear the next time you sign in with this account.',
+  'settings.logoutOfflineWarning': 'Warning: without a network you will not be able to sign back in. Your catches, your map and catch entry will be unavailable until signal returns.',
+  'settings.syncSessionRetry': 'The server is not answering right now — will retry automatically. Your catches are safe on the device.',
+  'settings.syncMediaSent': '{n} photo(s) / video(s) sent — everything is up to date',
+  'sync.mediaBanner1': '1 photo or video waiting to upload',
+  'sync.mediaBannerN': '{n} photos or videos waiting to upload',
+  'sync.blockedBanner': '{n} item(s) rejected by the server',
+  'sync.blockedAction': 'View',
 };
 
 const dictionaries: Record<Language, Dict> = { fr, en };

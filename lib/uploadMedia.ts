@@ -17,9 +17,25 @@ import { SUPABASE_ANON_KEY, SUPABASE_URL, supabase } from '@/lib/supabase';
 // WEB : Blob via supabase-js (fonctionne dans un navigateur).
 
 const BUCKET = 'catch-media';
-const UPLOAD_TIMEOUT_MS = 120_000;
 
-/** Erreur d'envoi. `transient` = réessayer plus tard ; sinon le fichier est refusé. */
+// Délais d'un envoi natif. Un délai fixe (2 min) rendait impossible l'envoi
+// d'une vidéo, ou d'une photo avec une barre de signal : l'envoi était annulé
+// alors qu'il progressait, puis recommencé de zéro à chaque essai. On annule
+// donc seulement un envoi qui N'AVANCE PLUS.
+/** Jamais annulé avant ce délai, même si le système ne rapporte aucune progression. */
+const MIN_UPLOAD_MS = 120_000;
+/** Passé ce délai : annulé si plus aucun octet n'est parti depuis STALL_MS. */
+const STALL_MS = 60_000;
+/** Garde-fou absolu (un envoi ne peut pas retenir la synchronisation indéfiniment). */
+const MAX_UPLOAD_MS = 30 * 60_000;
+const WATCHDOG_INTERVAL_MS = 5_000;
+
+/**
+ * Erreur d'envoi.
+ *  - `status`    : code RÉEL de la réponse (voir storageErrorStatus) ; 0 = aucune
+ *                  réponse (panne réseau, timeout, session indisponible).
+ *  - `transient` : true = réessayer plus tard ; false = le serveur refuse ce fichier.
+ */
 export class UploadError extends Error {
   status: number;
   transient: boolean;
@@ -47,6 +63,37 @@ export function contentTypeForPath(path: string, fallback: string): string {
   return CONTENT_TYPES[ext] ?? fallback;
 }
 
+type StorageErrorBody = { statusCode?: string | number; error?: string; message?: string } | null;
+
+function parseStorageBody(body: string): StorageErrorBody {
+  try {
+    const parsed = JSON.parse(body) as StorageErrorBody;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null; // corps vide ou non JSON (proxy, page d'erreur…)
+  }
+}
+
+/**
+ * Code réel d'une réponse du Storage.
+ *
+ * Le Storage de Supabase renvoie presque toutes ses erreurs en HTTP 400 et met
+ * le vrai code dans le corps : {"statusCode":"403","error":"Unauthorized",…}.
+ * Se fier au seul code HTTP faisait passer un jeton expiré (403) ou un service
+ * momentanément indisponible (503) pour un refus définitif du fichier.
+ */
+export function storageErrorStatus(httpStatus: number, body: string): number {
+  const code = Number(parseStorageBody(body)?.statusCode);
+  if (Number.isInteger(code) && code >= 100 && code <= 599) return code;
+  return httpStatus;
+}
+
+function storageErrorMessage(httpStatus: number, body: string): string {
+  const parsed = parseStorageBody(body);
+  const text = parsed?.message || parsed?.error || body.slice(0, 200);
+  return `Storage ${storageErrorStatus(httpStatus, body)}: ${text}`.trim();
+}
+
 /** Le Storage répond « Duplicate » si l'objet existe déjà : envoi déjà réussi. */
 function isDuplicate(status: number, body: string): boolean {
   if (status === 409) return true;
@@ -55,33 +102,64 @@ function isDuplicate(status: number, body: string): boolean {
 }
 
 function isTransientStatus(status: number): boolean {
-  // 0 = pas de réponse ; 401/403 = jeton expiré (sera rafraîchi) ; 408/429/5xx = réessayer
-  return status === 0 || status === 401 || status === 403 || status === 408 || status === 429 || status >= 500;
+  // 0 = pas de réponse ; 401/403 = jeton expiré ou droits (la synchronisation
+  // compte ces refus et finit par signaler le fichier) ; 408/423/429/5xx = réessayer
+  return (
+    status === 0 || status === 401 || status === 403 || status === 408 ||
+    status === 423 || status === 429 || status >= 500
+  );
 }
 
 async function uploadNative(localUri: string, storagePath: string, contentType: string): Promise<void> {
-  const { data } = await withTimeout(supabase.auth.getSession(), 20_000, 'getSession');
-  const token = data.session?.access_token;
+  let token: string | undefined;
+  try {
+    const { data } = await withTimeout(supabase.auth.getSession(), 20_000, 'getSession');
+    token = data.session?.access_token;
+  } catch (e) {
+    throw new UploadError(`Session indisponible : ${String((e as Error)?.message ?? e)}`, 0, true);
+  }
   if (!token) throw new UploadError('Session absente', 0, true);
 
-  const url = `${SUPABASE_URL}/storage/v1/object/${BUCKET}/${storagePath}`;
-  const task = FileSystem.createUploadTask(url, localUri, {
-    httpMethod: 'POST',
-    uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      apikey: SUPABASE_ANON_KEY,
-      'Content-Type': contentType,
-      'cache-control': 'max-age=3600',
-      'x-upsert': 'false',
-    },
-  });
+  const startedAt = Date.now();
+  let lastProgressAt = startedAt;
+  let lastBytes = 0;
 
+  const url = `${SUPABASE_URL}/storage/v1/object/${BUCKET}/${storagePath}`;
+  const task = FileSystem.createUploadTask(
+    url,
+    localUri,
+    {
+      httpMethod: 'POST',
+      uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: SUPABASE_ANON_KEY,
+        'Content-Type': contentType,
+        'cache-control': 'max-age=3600',
+        'x-upsert': 'false',
+      },
+    },
+    (progress) => {
+      const sent = progress?.totalBytesSent ?? 0;
+      if (sent > lastBytes) {
+        lastBytes = sent;
+        lastProgressAt = Date.now();
+      }
+    },
+  );
+
+  // Surveillance : on n'annule qu'un envoi qui n'avance plus.
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    task.cancelAsync().catch(() => undefined);
-  }, UPLOAD_TIMEOUT_MS);
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    const elapsed = now - startedAt;
+    const stalled = elapsed >= MIN_UPLOAD_MS && now - lastProgressAt >= STALL_MS;
+    if (stalled || elapsed >= MAX_UPLOAD_MS) {
+      timedOut = true;
+      clearInterval(watchdog);
+      task.cancelAsync().catch(() => undefined);
+    }
+  }, WATCHDOG_INTERVAL_MS);
 
   let result: FileSystem.FileSystemUploadResult | null | undefined;
   try {
@@ -89,17 +167,16 @@ async function uploadNative(localUri: string, storagePath: string, contentType: 
   } catch (e) {
     throw new UploadError(timedOut ? 'Timeout envoi média' : String((e as Error)?.message ?? e), 0, true);
   } finally {
-    clearTimeout(timer);
+    clearInterval(watchdog);
   }
 
   if (!result) throw new UploadError(timedOut ? 'Timeout envoi média' : 'Envoi annulé', 0, true);
   if (result.status >= 200 && result.status < 300) return;
-  if (isDuplicate(result.status, result.body ?? '')) return;
-  throw new UploadError(
-    `Storage ${result.status}: ${(result.body ?? '').slice(0, 200)}`,
-    result.status,
-    isTransientStatus(result.status),
-  );
+
+  const body = result.body ?? '';
+  const status = storageErrorStatus(result.status, body);
+  if (isDuplicate(status, body)) return;
+  throw new UploadError(storageErrorMessage(result.status, body), status, isTransientStatus(status));
 }
 
 async function uploadWeb(sourceUri: string, storagePath: string, contentType: string): Promise<void> {

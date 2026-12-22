@@ -6,6 +6,7 @@ import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'rea
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { getCatchStoreSnapshot, subscribeCatchStore } from '@/lib/catchStore';
+import { useQueueSummary } from '@/lib/hooks/useQueueSummary';
 import { getSyncEngineState, subscribeSyncEngine, syncNow } from '@/lib/syncEngine';
 import { colors, radius, spacing } from '@/lib/theme';
 
@@ -14,17 +15,26 @@ import { colors, radius, spacing } from '@/lib/theme';
  *  - Session expirée  → invitation à se reconnecter (les données locales restent
  *    utilisables sans cela).
  *  - Prises en attente → nombre + appui pour synchroniser tout de suite.
+ *  - Photos en attente → une prise déjà envoyée n'est plus « en attente », mais
+ *    ses photos peuvent l'être encore : sans cette ligne, rien ne le montrait.
+ *  - Éléments refusés par le serveur → renvoi vers Réglages.
  */
 export default function SyncStatusBanner() {
   const router = useRouter();
-  const { sessionStatus } = useAuth();
+  const { sessionStatus, user, cachedUserId } = useAuth();
   const { t } = useSettings();
   const store = useSyncExternalStore(subscribeCatchStore, getCatchStoreSnapshot, getCatchStoreSnapshot);
   const engine = useSyncExternalStore(subscribeSyncEngine, getSyncEngineState, getSyncEngineState);
+  const summary = useQueueSummary(user?.id ?? cachedUserId);
 
   const pending = store.pendingCount;
   const expired = sessionStatus === 'expired';
-  if (!expired && pending === 0) return null;
+  const mediaWaiting = Math.max(0, summary.pendingMedia - summary.blockedMedia);
+  const showMedia = pending === 0 && mediaWaiting > 0;
+  const blocked = summary.blocked;
+  if (!expired && pending === 0 && !showMedia && blocked === 0) return null;
+
+  const sendNow = () => { syncNow().catch(() => undefined); };
 
   return (
     <View style={styles.wrapper}>
@@ -44,7 +54,7 @@ export default function SyncStatusBanner() {
       {pending > 0 && (
         <TouchableOpacity
           style={styles.banner}
-          onPress={() => { syncNow().catch(() => undefined); }}
+          onPress={sendNow}
           disabled={engine.running}
           activeOpacity={0.85}
           accessibilityRole="button"
@@ -59,6 +69,41 @@ export default function SyncStatusBanner() {
             {pending === 1 ? t('sync.pendingBanner1') : t('sync.pendingBannerN', { n: pending })}
           </Text>
           {!engine.running && <Text style={styles.action}>{t('sync.syncNowShort')}</Text>}
+        </TouchableOpacity>
+      )}
+
+      {showMedia && (
+        <TouchableOpacity
+          style={styles.banner}
+          onPress={sendNow}
+          disabled={engine.running}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          testID="sync-media-banner"
+        >
+          {engine.running ? (
+            <ActivityIndicator size="small" color={colors.accent} />
+          ) : (
+            <Ionicons name="images-outline" size={16} color={colors.accent} />
+          )}
+          <Text style={styles.text}>
+            {mediaWaiting === 1 ? t('sync.mediaBanner1') : t('sync.mediaBannerN', { n: mediaWaiting })}
+          </Text>
+          {!engine.running && <Text style={styles.action}>{t('sync.syncNowShort')}</Text>}
+        </TouchableOpacity>
+      )}
+
+      {blocked > 0 && (
+        <TouchableOpacity
+          style={[styles.banner, styles.bannerWarning]}
+          onPress={() => router.navigate('/(tabs)/settings')}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          testID="sync-blocked-banner"
+        >
+          <Ionicons name="alert-circle-outline" size={16} color={colors.warning} />
+          <Text style={[styles.text, { color: colors.warning }]}>{t('sync.blockedBanner', { n: blocked })}</Text>
+          <Text style={styles.action}>{t('sync.blockedAction')}</Text>
         </TouchableOpacity>
       )}
     </View>

@@ -143,6 +143,24 @@ describe('moteur de synchronisation : déclencheurs', () => {
     expect(await getQueue()).toEqual([]);
   });
 
+  it('RÉGRESSION : réessaie aussi après une erreur LOCALE (stockage) pendant un passage', async () => {
+    server.online = false;
+    setSyncIdentity(USER, USER);
+    startSyncEngine();
+    await enqueueCatch({ payload: payload() });
+    // L'écriture de l'échec dans la file échoue une fois (stockage saturé)
+    jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk full'));
+    await advance(2000);
+    expect(getSyncEngineState().lastResult).toMatchObject({ status: 'interrupted', remaining: 1 });
+
+    // Avant : « 0 restant » était rapporté, donc aucun réessai n'était programmé
+    server.online = true;
+    await advance(16_000);
+
+    expect(catches()).toHaveLength(1);
+    expect(await getQueue()).toEqual([]);
+  });
+
   it('espace les réessais (15 s, 30 s, 1 min…) au lieu de marteler le serveur', async () => {
     server.online = false;
     setSyncIdentity(USER, USER);

@@ -9,7 +9,7 @@ import { server } from './helpers/fakeSupabase';
 
 jest.mock('@/lib/supabase', () => require('./helpers/fakeSupabase'));
 
-import { UploadError, contentTypeForPath, uploadMediaFile } from '@/lib/uploadMedia';
+import { UploadError, contentTypeForPath, storageErrorStatus, uploadMediaFile } from '@/lib/uploadMedia';
 
 const createUploadTask = FileSystem.createUploadTask as unknown as jest.Mock;
 const LOCAL = 'file:///documents/offline_media/11111111-1111-4111-8111-111111111111.jpg';
@@ -93,6 +93,37 @@ describe('envoi natif : interprétation des réponses', () => {
     expect(error.transient).toBe(false);
   });
 
+  // Le Storage de Supabase répond presque toutes ses erreurs en HTTP 400 et met
+  // le vrai code dans le corps. Se fier au seul code HTTP faisait passer un
+  // jeton expiré pour un refus définitif — et la photo était abandonnée.
+  it.each([
+    ['403', 'jwt expired'],
+    ['423', 'resource locked'],
+    ['503', 'database unavailable'],
+  ])('RÉGRESSION : HTTP 400 dont le corps dit %s (%s) → à réessayer', async (statusCode, message) => {
+    respondWith(400, JSON.stringify({ statusCode, error: 'x', message }));
+    const error = await uploadMediaFile(LOCAL, 'u', 'c', 'photo', 'm').catch((e) => e);
+    expect(error).toBeInstanceOf(UploadError);
+    expect(error.transient).toBe(true);
+    expect(error.status).toBe(Number(statusCode));
+    expect(error.message).toContain(message);
+  });
+
+  it('HTTP 400 dont le corps dit 413 (fichier trop volumineux) → refus, avec le motif', async () => {
+    respondWith(400, '{"statusCode":"413","error":"Payload too large","message":"The object exceeded the maximum allowed size"}');
+    const error = await uploadMediaFile(LOCAL, 'u', 'c', 'video', 'm').catch((e) => e);
+    expect(error).toBeInstanceOf(UploadError);
+    expect(error.transient).toBe(false);
+    expect(error.status).toBe(413);
+    expect(error.message).toContain('maximum allowed size');
+  });
+
+  it('un corps non JSON (proxy, page d\'erreur) : on se fie au code HTTP', () => {
+    expect(storageErrorStatus(502, '<html>Bad gateway</html>')).toBe(502);
+    expect(storageErrorStatus(400, '')).toBe(400);
+    expect(storageErrorStatus(400, '{"statusCode":"n/a"}')).toBe(400);
+  });
+
   it('coupure réseau pendant l\'envoi → à réessayer', async () => {
     createUploadTask.mockImplementation(() => ({
       uploadAsync: async () => { throw new Error('Network request failed'); },
@@ -111,7 +142,7 @@ describe('envoi natif : interprétation des réponses', () => {
     expect(createUploadTask).not.toHaveBeenCalled();
   });
 
-  it('un envoi qui ne finit pas est ANNULÉ après 2 minutes (il ne peut plus bloquer la synchro)', async () => {
+  it('un envoi qui n\'avance pas du tout est ANNULÉ après 2 minutes (il ne peut plus bloquer la synchro)', async () => {
     jest.useFakeTimers();
     try {
       let finish: (value: undefined) => void = () => undefined;
@@ -131,6 +162,39 @@ describe('envoi natif : interprétation des réponses', () => {
       expect(error).toBeInstanceOf(UploadError);
       expect(error.transient).toBe(true);
       expect(error.message).toContain('Timeout');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('RÉGRESSION : un envoi lent mais qui AVANCE n\'est pas annulé ; il l\'est une minute après le dernier octet', async () => {
+    jest.useFakeTimers();
+    try {
+      let finish: (value: undefined) => void = () => undefined;
+      let onProgress: (p: { totalBytesSent: number; totalBytesExpectedToSend: number }) => void = () => undefined;
+      const cancelAsync = jest.fn(async () => { finish(undefined); });
+      createUploadTask.mockImplementation((_url: string, _uri: string, _options: unknown, callback: typeof onProgress) => {
+        onProgress = callback;
+        return { uploadAsync: () => new Promise<undefined>((resolve) => { finish = resolve; }), cancelAsync };
+      });
+
+      const pending = uploadMediaFile(LOCAL, 'u', 'c', 'video', 'm').catch((e) => e);
+
+      // Vidéo de 30 Mo sur un réseau faible : 5 minutes, un peu de données toutes les 20 s
+      for (let step = 1; step <= 15; step++) {
+        await jest.advanceTimersByTimeAsync(20_000);
+        onProgress({ totalBytesSent: step * 1_000_000, totalBytesExpectedToSend: 30_000_000 });
+      }
+      expect(cancelAsync).not.toHaveBeenCalled(); // avant : annulé à 2 min, à chaque essai
+
+      // Puis plus un octet : annulé 60 s après le dernier
+      await jest.advanceTimersByTimeAsync(55_000);
+      expect(cancelAsync).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(cancelAsync).toHaveBeenCalledTimes(1);
+
+      const error = await pending;
+      expect(error).toBeInstanceOf(UploadError);
+      expect(error.transient).toBe(true);
     } finally {
       jest.useRealTimers();
     }

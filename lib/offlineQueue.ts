@@ -31,6 +31,17 @@ export type QueuedMedia = {
   uri: string;
   type: MediaType;
   uploaded: boolean;
+  /**
+   * Nombre de RÉPONSES « non autorisé » du serveur pour ce fichier. Les pannes
+   * réseau et les timeouts ne sont PAS comptés : ils ne disent rien du fichier.
+   */
+  refusals?: number;
+  /**
+   * Le serveur refuse CE fichier (trop gros, format, droits) : il reste dans la
+   * file et sur l'appareil, visible dans Réglages, réessayé sur demande.
+   */
+  blocked?: boolean;
+  lastError?: string | null;
 };
 
 export type QueueItem = {
@@ -59,9 +70,11 @@ export type QueueSummary = {
   total: number;
   /** Prises pas encore confirmées par le serveur. */
   pendingCatches: number;
-  /** Photos / vidéos pas encore envoyées. */
+  /** Photos / vidéos pas encore envoyées (refusées comprises). */
   pendingMedia: number;
-  /** Prises refusées par le serveur (intervention requise). */
+  /** Photos / vidéos refusées par le serveur (parmi pendingMedia). */
+  blockedMedia: number;
+  /** Éléments sans plus rien d'envoyable automatiquement (intervention requise). */
   blocked: number;
   /** Éléments d'un autre compte présents sur l'appareil (ignorés). */
   otherUsers: number;
@@ -110,7 +123,17 @@ function normalizeMedia(raw: unknown): { media: QueuedMedia[]; changed: boolean 
     if (!m || typeof m.uri !== 'string' || m.uri.length === 0) { changed = true; continue; }
     const id = isUuid(m.id) ? m.id : generateUuid();
     if (id !== m.id || typeof m.uploaded !== 'boolean') changed = true;
-    media.push({ id, uri: m.uri, type: m.type === 'video' ? 'video' : 'photo', uploaded: m.uploaded === true });
+    const entry: QueuedMedia = {
+      id,
+      uri: m.uri,
+      type: m.type === 'video' ? 'video' : 'photo',
+      uploaded: m.uploaded === true,
+    };
+    // Suivi d'envoi : à conserver d'une lecture à l'autre
+    if (typeof m.refusals === 'number' && m.refusals > 0) entry.refusals = m.refusals;
+    if (m.blocked === true) entry.blocked = true;
+    if (typeof m.lastError === 'string') entry.lastError = m.lastError;
+    media.push(entry);
   }
   return { media, changed };
 }
@@ -317,6 +340,7 @@ export function summarizeQueue(items: QueueItem[], userId: string | null): Queue
     total: mine.length,
     pendingCatches: mine.filter((i) => !i.catchSynced).length,
     pendingMedia: mine.reduce((n, i) => n + i.media.filter((m) => !m.uploaded).length, 0),
+    blockedMedia: mine.reduce((n, i) => n + i.media.filter((m) => !m.uploaded && m.blocked).length, 0),
     blocked: mine.filter((i) => i.blocked).length,
     otherUsers: items.length - mine.length,
     lastError: errors[0]?.lastError ?? null,
@@ -369,8 +393,26 @@ export function queueItemToCatch(item: QueueItem): CachedCatch {
 
 // ─── Médias locaux ───────────────────────────────────────────────────────────
 
-const OFFLINE_MEDIA_DIR = (FileSystem.documentDirectory ?? '') + 'offline_media/';
+const MEDIA_DIR_NAME = 'offline_media/';
+const OFFLINE_MEDIA_DIR = (FileSystem.documentDirectory ?? '') + MEDIA_DIR_NAME;
 const KNOWN_MEDIA_EXT = new Set(['jpg', 'jpeg', 'png', 'heic', 'webp', 'mp4', 'mov', 'm4v']);
+
+/**
+ * Emplacement ACTUEL d'une copie faite par ce module.
+ *
+ * Le chemin enregistré dans la file est absolu. Or sur iOS le dossier de
+ * l'application change de nom à chaque mise à jour : un chemin enregistré avant
+ * la mise à jour ne mène plus nulle part, alors que le fichier est toujours là.
+ * On le retrouve donc par son NOM, dans le dossier offline_media d'aujourd'hui.
+ * (Sans effet sur un fichier resté à son emplacement d'origine.)
+ */
+function currentMediaUri(uri: string): string {
+  if (!FileSystem.documentDirectory) return uri;
+  const marker = `/${MEDIA_DIR_NAME}`;
+  const index = uri.lastIndexOf(marker);
+  if (index === -1) return uri;
+  return OFFLINE_MEDIA_DIR + uri.slice(index + marker.length);
+}
 
 /**
  * Web : les médias choisis sont des data-URI de plusieurs Mo, impossibles à
@@ -382,7 +424,7 @@ const MEMORY_SCHEME = 'mem://';
 
 /** Retourne l'URI réellement lisible d'un média en file (null si introuvable). */
 export function resolveMediaUri(uri: string): string | null {
-  if (!uri.startsWith(MEMORY_SCHEME)) return uri;
+  if (!uri.startsWith(MEMORY_SCHEME)) return currentMediaUri(uri);
   return webMemoryMedia.get(uri.slice(MEMORY_SCHEME.length)) ?? null;
 }
 
@@ -434,15 +476,26 @@ export async function persistMediaForOffline(media: MediaItem[]): Promise<MediaI
   return persisted;
 }
 
+/**
+ * 'present' : le fichier est là. 'missing' : le système confirme qu'il n'existe
+ * plus. 'unknown' : la vérification elle-même a échoué — on ne sait pas, et il
+ * ne faut donc surtout pas conclure que la photo est perdue.
+ */
+export type LocalMediaState = 'present' | 'missing' | 'unknown';
+
+export async function getLocalMediaState(uri: string): Promise<LocalMediaState> {
+  if (uri.startsWith(MEMORY_SCHEME)) return resolveMediaUri(uri) != null ? 'present' : 'missing';
+  if (Platform.OS === 'web') return 'present';
+  try {
+    return (await FileSystem.getInfoAsync(currentMediaUri(uri))).exists ? 'present' : 'missing';
+  } catch {
+    return 'unknown';
+  }
+}
+
 /** Le fichier local d'un média existe-t-il encore ? */
 export async function localMediaExists(uri: string): Promise<boolean> {
-  if (uri.startsWith(MEMORY_SCHEME)) return resolveMediaUri(uri) != null;
-  if (Platform.OS === 'web') return true;
-  try {
-    return (await FileSystem.getInfoAsync(uri)).exists;
-  } catch {
-    return false;
-  }
+  return (await getLocalMediaState(uri)) === 'present';
 }
 
 /** Supprime la copie locale d'un média (seulement celles créées par ce module). */
@@ -451,8 +504,10 @@ export async function deleteLocalMedia(uri: string): Promise<void> {
     webMemoryMedia.delete(uri.slice(MEMORY_SCHEME.length));
     return;
   }
-  if (Platform.OS === 'web' || !uri.startsWith(OFFLINE_MEDIA_DIR)) return;
+  if (Platform.OS === 'web') return;
+  const current = currentMediaUri(uri);
+  if (!current.startsWith(OFFLINE_MEDIA_DIR)) return;
   try {
-    await FileSystem.deleteAsync(uri, { idempotent: true });
+    await FileSystem.deleteAsync(current, { idempotent: true });
   } catch { /* rien */ }
 }

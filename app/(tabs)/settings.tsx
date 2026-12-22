@@ -16,6 +16,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
+import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import {
   getQueue,
   getQueueSummary,
@@ -27,7 +28,7 @@ import { getSyncEngineState, subscribeSyncEngine, syncNow } from '@/lib/syncEngi
 import { colors, radius, spacing, typography } from '@/lib/theme';
 
 const EMPTY_SUMMARY: QueueSummary = {
-  total: 0, pendingCatches: 0, pendingMedia: 0, blocked: 0, otherUsers: 0, lastError: null,
+  total: 0, pendingCatches: 0, pendingMedia: 0, blockedMedia: 0, blocked: 0, otherUsers: 0, lastError: null,
 };
 
 /** Confirmation compatible web (Alert.alert n'y affiche rien). */
@@ -82,6 +83,7 @@ export default function SettingsScreen() {
   const knownUserId = user?.id ?? cachedUserId;
   const { settings, updateSettings, t, locale } = useSettings();
   const insets = useSafeAreaInsets();
+  const isConnected = useNetworkStatus();
   const [loggingOut, setLoggingOut] = useState(false);
 
   // ── File d'attente : état RÉEL, mis à jour en direct ──
@@ -106,10 +108,17 @@ export default function SettingsScreen() {
     const result = await syncNow();
     await refreshSummary();
     if (result.status === 'offline') setSyncMessage(t('settings.syncOffline'));
-    else if (result.status === 'no-session') setSyncMessage(t('settings.syncNoSession'));
+    else if (result.status === 'no-session') {
+      // « Session perdue » (il faut se reconnecter) n'est PAS « session pas encore
+      // rétablie » (signal faible : elle reviendra seule). Dire « reconnecte-toi »
+      // dans le second cas poussait à se déconnecter — et donc à perdre l'accès
+      // aux données locales tant que le réseau n'est pas revenu.
+      setSyncMessage(t(sessionStatus === 'expired' ? 'settings.syncNoSession' : 'settings.syncSessionRetry'));
+    }
     else if (result.remaining - result.blocked > 0) setSyncMessage(t('settings.syncPartial', { n: result.remaining }));
     else if (result.blocked > 0) setSyncMessage(t('settings.syncBlocked', { n: result.blocked }));
-    else if (result.synced + result.mediaUploaded > 0) setSyncMessage(t('settings.syncSent', { n: result.synced }));
+    else if (result.synced > 0) setSyncMessage(t('settings.syncSent', { n: result.synced }));
+    else if (result.mediaUploaded > 0) setSyncMessage(t('settings.syncMediaSent', { n: result.mediaUploaded }));
     else setSyncMessage(t('settings.syncDone'));
   };
 
@@ -133,16 +142,21 @@ export default function SettingsScreen() {
   const handleLogout = async () => {
     if (loggingOut) return;
 
-    // Des prises ne sont pas encore sur le serveur : prévenir avant de sortir.
-    if (summary.total > 0) {
-      const ok = await confirmAction(
-        t('settings.logoutPendingTitle'),
-        t('settings.logoutPendingBody', { n: summary.total }),
-        t('settings.logout'),
-        t('common.cancel'),
-      );
-      if (!ok) return;
-    }
+    // Toujours confirmer : se déconnecter efface l'identité locale, et sans
+    // réseau il est impossible de se reconnecter (plus de carte, plus de saisie
+    // jusqu'au retour du signal). Un appui accidentel au bord du lac coûtait cher.
+    const cannotSignBackIn = isConnected === false || sessionStatus === 'restoring';
+    const lines: string[] = [];
+    if (summary.total > 0) lines.push(t('settings.logoutPendingBody', { n: summary.total }));
+    else lines.push(t('settings.logoutBody'));
+    if (cannotSignBackIn) lines.push(t('settings.logoutOfflineWarning'));
+    const ok = await confirmAction(
+      summary.total > 0 ? t('settings.logoutPendingTitle') : t('settings.logoutTitle'),
+      lines.join('\n\n'),
+      t('settings.logout'),
+      t('common.cancel'),
+    );
+    if (!ok) return;
 
     setLoggingOut(true);
     const error = await signOut();

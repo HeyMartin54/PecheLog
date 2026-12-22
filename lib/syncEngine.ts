@@ -138,9 +138,17 @@ function run(reason: SyncReason): Promise<EngineResult> {
   setState({ running: true });
 
   const promise = runOnce(reason)
-    .catch((e): EngineResult => {
+    .catch(async (e): Promise<EngineResult> => {
+      // Ce qui attendait attend toujours : le rapporter, sinon aucun réessai
+      // ne serait programmé après une erreur locale.
       console.warn('[SyncEngine] Passage en erreur', e);
-      return { ...emptyResult('interrupted'), error: String((e as Error)?.message ?? e) };
+      const summary = await getQueueSummary(sessionUserId ?? knownUserId);
+      return {
+        ...emptyResult('interrupted'),
+        remaining: summary.total,
+        blocked: summary.blocked,
+        error: String((e as Error)?.message ?? e),
+      };
     })
     .then((result) => {
       runPromise = null;

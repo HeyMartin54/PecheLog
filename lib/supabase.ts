@@ -61,7 +61,8 @@ const authStorage = Platform.OS === 'web' ? webAuthStorage : AsyncStorage;
 
 const AUTH_TIMEOUT_MS = 15_000;
 const DATA_TIMEOUT_MS = 20_000;
-const UPLOAD_TIMEOUT_MS = 120_000;
+// Web uniquement (le natif envoie par expo-file-system, avec sa propre surveillance).
+const UPLOAD_TIMEOUT_MS = 600_000;
 
 /** Erreur levée par la garde : aucune session utilisateur pour cette requête. */
 export const SESSION_MISSING_MESSAGE = 'SESSION_MISSING';

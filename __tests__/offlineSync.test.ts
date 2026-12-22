@@ -26,8 +26,8 @@ jest.mock('@/lib/uploadMedia', () => {
 });
 
 import { getCatchStoreSnapshot, resetCatchStoreForTests, setCatchStoreUser } from '@/lib/catchStore';
-import { enqueueCatch, getQueue, updateQueueItem } from '@/lib/offlineQueue';
-import { trySyncOfflineCatches } from '@/lib/offlineSync';
+import { enqueueCatch, getQueue, getQueueSummary, updateQueueItem } from '@/lib/offlineQueue';
+import { discardPendingCatch, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
 import { UploadError } from '@/lib/uploadMedia';
 
@@ -65,6 +65,10 @@ function payload(overrides: Partial<CatchPayload> = {}): CatchPayload {
 }
 
 const catches = () => server.rows('catches');
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const uploadOk = async (_uri: string, userId: string, catchId: string, _type: string, mediaId: string) => ({
+  storagePath: `${userId}/${catchId}/${mediaId}.jpg`,
+});
 
 beforeEach(async () => {
   await AsyncStorage.clear();
@@ -287,6 +291,70 @@ describe('synchronisation : pannes', () => {
   });
 });
 
+describe('synchronisation : suppression d\'une prise en attente', () => {
+  it('RÉGRESSION : une prise supprimée PENDANT son envoi ne revient pas', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    let deleted = false;
+    server.onRequest = async (table, op) => {
+      if (table === 'catches' && op === 'insert' && !deleted) {
+        deleted = true;
+        await discardPendingCatch(item.id, USER); // l'utilisateur appuie sur « Supprimer »
+      }
+    };
+
+    const result = await trySyncOfflineCatches(USER);
+    await sleep(0);
+
+    expect(result.synced).toBe(0);
+    expect(catches()).toHaveLength(0); // retirée aussi du serveur, où l'envoi venait d'aboutir
+    expect(getCatchStoreSnapshot().catches).toEqual([]);
+    expect(await getQueue()).toEqual([]);
+  });
+
+  it('une réponse perdue puis une suppression : la ligne est retirée du serveur au passage suivant', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    server.online = false;
+    await trySyncOfflineCatches(USER); // l'envoi « échoue »…
+    catches().push({ ...item.payload }); // … mais le serveur l'avait reçu
+    await discardPendingCatch(item.id, USER);
+    expect(await getQueue()).toEqual([]);
+
+    server.online = true;
+    await trySyncOfflineCatches(USER);
+
+    expect(catches()).toHaveLength(0);
+    expect(server.count('catches', 'delete')).toBe(1);
+    // une seule fois : plus rien à faire ensuite
+    await trySyncOfflineCatches(USER);
+    expect(server.count('catches', 'delete')).toBe(1);
+  });
+
+  it('supprimer une prise jamais envoyée ne déclenche aucune requête', async () => {
+    const item = await enqueueCatch({ payload: payload() });
+    await discardPendingCatch(item.id, USER);
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result.status).toBe('empty');
+    expect(server.log).toEqual([]);
+  });
+});
+
+describe('synchronisation : erreur locale', () => {
+  it('RÉGRESSION : après une erreur de stockage, le résultat dit ce qui reste (le moteur réessaiera)', async () => {
+    await enqueueCatch({ payload: payload() });
+    server.online = false; // l'échec d'envoi doit être noté dans la file → écriture
+    // (…Once : le stockage simulé est partagé par tous les tests)
+    jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk full'));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'interrupted', remaining: 1, blocked: 0 });
+    expect(result.error).toContain('disk full');
+    expect(await getQueue()).toHaveLength(1); // rien de perdu
+  });
+});
+
 describe('synchronisation : photos et vidéos', () => {
   const PHOTO_1 = 'file:///documents/offline_media/p1.jpg';
   const PHOTO_2 = 'file:///documents/offline_media/p2.jpg';
@@ -351,14 +419,147 @@ describe('synchronisation : photos et vidéos', () => {
     expect(mockUpload).not.toHaveBeenCalled();
   });
 
-  it('abandonne un fichier refusé définitivement par le serveur', async () => {
+  it('RÉGRESSION : un fichier refusé par le serveur est CONSERVÉ et signalé, jamais supprimé en silence', async () => {
     fs.__addFile(PHOTO_1);
-    await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
-    mockUpload.mockRejectedValue(new UploadError('Payload too large', 413, false));
+    fs.__addFile(PHOTO_2);
+    await enqueueCatch({
+      payload: payload(),
+      media: [{ uri: PHOTO_1, type: 'video' }, { uri: PHOTO_2, type: 'photo' }],
+    });
+    mockUpload
+      .mockRejectedValueOnce(new UploadError('Storage 413: The object exceeded the maximum allowed size', 413, false))
+      .mockImplementation(uploadOk);
 
     const result = await trySyncOfflineCatches(USER);
-    expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0 });
-    expect(server.rows('catch_media')).toHaveLength(0);
+
+    // La photo suivante part malgré le refus de la vidéo
+    expect(result).toMatchObject({ status: 'done', synced: 1, mediaUploaded: 1, remaining: 1, blocked: 1 });
+    expect(result.error).toContain('413');
+    const [left] = await getQueue();
+    expect(left.blocked).toBe(true);
+    const waiting = left.media.filter((m) => !m.uploaded);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ uri: PHOTO_1, blocked: true });
+    expect(waiting[0].lastError).toContain('413');
+    expect(fs.__hasFile(PHOTO_1)).toBe(true); // le fichier est toujours sur l'appareil
+    expect(await getQueueSummary(USER)).toMatchObject({ blocked: 1, pendingMedia: 1, blockedMedia: 1 });
+
+    // Passage automatique : on n'insiste pas sur un fichier refusé
+    mockUpload.mockClear();
+    await trySyncOfflineCatches(USER);
+    expect(mockUpload).not.toHaveBeenCalled();
+
+    // « Synchroniser maintenant » : nouvel essai, qui peut réussir
+    const manual = await trySyncOfflineCatches(USER, { includeBlocked: true });
+    expect(manual).toMatchObject({ status: 'done', mediaUploaded: 1, remaining: 0, blocked: 0 });
+    expect(server.rows('catch_media')).toHaveLength(2);
+  });
+
+  it('RÉGRESSION : les prises partent AVANT les photos — une photo qui ne passe pas ne les retient plus', async () => {
+    fs.__addFile(PHOTO_1);
+    const a = await enqueueCatch({ payload: payload({ notes: 'A' }), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    await sleep(2);
+    const b = await enqueueCatch({ payload: payload({ notes: 'B' }) });
+    await sleep(2);
+    const c = await enqueueCatch({ payload: payload({ notes: 'C' }) });
+    mockUpload.mockRejectedValue(new UploadError('Timeout envoi média', 0, true));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'interrupted', synced: 3, mediaUploaded: 0, remaining: 1, blocked: 0 });
+    expect(catches().map((r) => r.id).sort()).toEqual([a.id, b.id, c.id].sort());
+  });
+
+  it('RÉGRESSION : une photo n\'est jamais mise de côté pour des pannes réseau, même nombreuses', async () => {
+    fs.__addFile(PHOTO_1);
+    await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+
+    // Une barre de signal : 5 passages où la prise elle-même ne passe pas
+    server.online = false;
+    for (let i = 0; i < 5; i++) await trySyncOfflineCatches(USER);
+    expect((await getQueue())[0].attempts).toBe(5);
+
+    // Le signal revient mal : la prise passe, la photo échoue 8 fois de suite
+    server.online = true;
+    mockUpload.mockRejectedValue(new UploadError('Timeout envoi média', 0, true));
+    for (let i = 0; i < 8; i++) {
+      const attempt = await trySyncOfflineCatches(USER);
+      expect(attempt).toMatchObject({ status: 'interrupted', remaining: 1, blocked: 0 });
+    }
+    const [left] = await getQueue();
+    expect(left.blocked).toBe(false);
+    expect(left.media[0].blocked).toBeUndefined();
+    expect(fs.__hasFile(PHOTO_1)).toBe(true);
+
+    // … et elle part d'elle-même, par un passage AUTOMATIQUE, quand le réseau le permet
+    mockUpload.mockImplementation(uploadOk);
+    const ok = await trySyncOfflineCatches(USER);
+    expect(ok).toMatchObject({ status: 'done', mediaUploaded: 1, remaining: 0 });
+    expect(server.rows('catch_media')).toHaveLength(1);
+  });
+
+  it('des réponses « non autorisé » répétées finissent par être signalées', async () => {
+    fs.__addFile(PHOTO_1);
+    await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    mockUpload.mockRejectedValue(new UploadError('Storage 403: new row violates row-level security policy', 403, true));
+
+    // Les premières fois : sans doute un jeton à rafraîchir → on réessaie
+    for (let i = 0; i < 4; i++) {
+      expect(await trySyncOfflineCatches(USER)).toMatchObject({ status: 'interrupted', blocked: 0 });
+    }
+    // Toujours refusé : ce n'est plus une panne, on le montre à l'utilisateur
+    const fifth = await trySyncOfflineCatches(USER);
+    expect(fifth).toMatchObject({ status: 'done', remaining: 1, blocked: 1 });
+    expect(fs.__hasFile(PHOTO_1)).toBe(true);
+  });
+
+  it('un fichier qui ne passe pas ne retient pas les photos des autres prises', async () => {
+    fs.__addFile(PHOTO_1);
+    fs.__addFile(PHOTO_2);
+    const a = await enqueueCatch({ payload: payload({ notes: 'A' }), media: [{ uri: PHOTO_1, type: 'video' }] });
+    await sleep(2);
+    const b = await enqueueCatch({ payload: payload({ notes: 'B' }), media: [{ uri: PHOTO_2, type: 'photo' }] });
+    // La vidéo de A est trop lourde pour le signal du moment ; la photo de B passerait
+    mockUpload.mockImplementation(async (uri: string, u: string, c: string, t: string, m: string) => {
+      if (uri === PHOTO_1) throw new UploadError('Timeout envoi média', 0, true);
+      return uploadOk(uri, u, c, t, m);
+    });
+
+    const first = await trySyncOfflineCatches(USER);
+    expect(first).toMatchObject({ status: 'interrupted', synced: 2, mediaUploaded: 0 });
+
+    // Passage suivant : B d'abord, puisque A vient d'échouer
+    const second = await trySyncOfflineCatches(USER);
+    expect(second.mediaUploaded).toBe(1);
+    expect(server.rows('catch_media').map((r) => r.catch_id)).toEqual([b.id]);
+    expect((await getQueue()).map((i) => i.id)).toEqual([a.id]);
+  });
+
+  it('iOS : retrouve une photo dont le dossier de l\'app a changé de nom (mise à jour de l\'app)', async () => {
+    // Chemin enregistré AVANT la mise à jour ; le fichier, lui, est dans le dossier actuel
+    const OLD = 'file:///var/mobile/Containers/Data/Application/ANCIEN-UUID/Documents/offline_media/p9.jpg';
+    const CURRENT = 'file:///documents/offline_media/p9.jpg';
+    fs.__addFile(CURRENT);
+    await enqueueCatch({ payload: payload(), media: [{ uri: OLD, type: 'photo' }] });
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result).toMatchObject({ status: 'done', mediaUploaded: 1, remaining: 0 });
+    expect(mockUpload.mock.calls[0][0]).toBe(CURRENT);
+    expect(fs.__hasFile(CURRENT)).toBe(false); // copie locale nettoyée après l'envoi
+  });
+
+  it('une vérification de fichier qui échoue ne fait PAS perdre la photo', async () => {
+    fs.__addFile(PHOTO_1);
+    await enqueueCatch({ payload: payload(), media: [{ uri: PHOTO_1, type: 'photo' }] });
+    (FileSystem.getInfoAsync as jest.Mock).mockRejectedValueOnce(new Error('EIO'));
+
+    const first = await trySyncOfflineCatches(USER);
+    expect(first).toMatchObject({ synced: 1, mediaUploaded: 0, remaining: 1, blocked: 0 });
+    expect(mockUpload).not.toHaveBeenCalled();
+
+    const second = await trySyncOfflineCatches(USER);
+    expect(second).toMatchObject({ status: 'done', mediaUploaded: 1, remaining: 0 });
   });
 
   it('un média dont la ligne catch_media existe déjà est reconnu comme envoyé', async () => {
@@ -406,6 +607,39 @@ describe('synchronisation : météo rétroactive', () => {
 
     expect(result).toMatchObject({ status: 'done', synced: 1, remaining: 0 });
     expect(catches()[0].temperature_c).toBeNull();
+  });
+
+  it('RÉGRESSION : la météo manquante est complétée à un passage ULTÉRIEUR, même file vide', async () => {
+    global.fetch = jest.fn(() => Promise.reject(new Error('timeout'))) as unknown as typeof fetch;
+    await enqueueCatch({ payload: payload(noWeather) });
+    await trySyncOfflineCatches(USER);
+    expect(catches()[0].temperature_c).toBeNull();
+    expect(await getQueue()).toEqual([]); // la prise est partie ; seule la météo reste due
+
+    const fetchMock = jest.fn(async () => ({ ok: true, json: async () => openMeteo }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const later = await trySyncOfflineCatches(USER);
+
+    expect(later.status).toBe('empty');
+    expect(catches()[0]).toMatchObject({ temperature_c: 17.5, weather_conditions: 'Nuageux' });
+
+    // … une seule fois : plus aucune requête ensuite
+    fetchMock.mockClear();
+    await trySyncOfflineCatches(USER);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('RÉGRESSION : la météo est complétée même si une photo interrompt le passage', async () => {
+    const PHOTO = 'file:///documents/offline_media/w1.jpg';
+    fs.__addFile(PHOTO);
+    global.fetch = jest.fn(async () => ({ ok: true, json: async () => openMeteo })) as unknown as typeof fetch;
+    await enqueueCatch({ payload: payload(noWeather), media: [{ uri: PHOTO, type: 'photo' }] });
+    mockUpload.mockRejectedValue(new UploadError('Timeout envoi média', 0, true));
+
+    const result = await trySyncOfflineCatches(USER);
+
+    expect(result.status).toBe('interrupted');
+    expect(catches()[0]).toMatchObject({ temperature_c: 17.5, wind_speed_kmh: 12 });
   });
 
   it('ne met pas de météo sur un « Site prometteur »', async () => {
