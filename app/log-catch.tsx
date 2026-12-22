@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -17,14 +17,10 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import LocationPickerMap from '@/components/LocationPickerMap';
 import StaticMapView from '@/components/StaticMapView';
-import LureFormModal from '@/components/LureFormModal';
 import LurePicker from '@/components/LurePicker';
-import {
-  createUserLure,
-  loadLuresWithCache,
-  setCachedLures,
-  type UserLure,
-} from '@/lib/lureStorage';
+import { useLureBox } from '@/lib/hooks/useLureBox';
+import { formatLureSpecs } from '@/lib/lureSpecs';
+import type { UserLure } from '@/lib/lureStorage';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
@@ -347,8 +343,9 @@ export default function LogCatchScreen() {
   const [selectedSpecies, setSelectedSpecies] = useState<string | null>(null);
   const [selectedLure, setSelectedLure] = useState<UserLure | null>(null);
   const [showLurePicker, setShowLurePicker] = useState(false);
-  const [showLureForm, setShowLureForm] = useState(false);
-  const [userLures, setUserLures] = useState<UserLure[]>([]);
+  // Ma boîte à leurres : lue du cache (disponible hors-ligne), partagée avec les autres écrans.
+  const { lures: userLures } = useLureBox();
+  const lurePrefillDone = useRef(false);
 
   const [depthMeters, setDepthMeters] = useState<string>('');
   const [sonarDepthMeters] = useState<number | null>(null); // TODO: brancher sur useSonar quand dispo
@@ -465,24 +462,14 @@ export default function LogCatchScreen() {
     });
   }, [activeSpecies, prefillSpecies]);
 
+  // Pré-sélection du leurre (prise lancée depuis un voyage) dès que la boîte est
+  // disponible — une seule fois, pour ne pas écraser un choix fait ensuite.
   useEffect(() => {
-    const loadPreferences = async () => {
-      if (!user?.id) return;
-      try {
-        const lures = await loadLuresWithCache(user.id);
-        setUserLures(lures);
-
-        if (prefillLure) {
-          const lureObj = lures.find((l) => l.name === prefillLure);
-          if (lureObj) setSelectedLure(lureObj);
-        }
-      } catch (error) {
-        console.warn('[LogCatch] Erreur chargement leurres', error);
-      }
-    };
-
-    loadPreferences();
-  }, [user?.id]);
+    if (lurePrefillDone.current || !prefillLure || userLures.length === 0) return;
+    lurePrefillDone.current = true;
+    const lureObj = userLures.find((l) => l.name === prefillLure);
+    if (lureObj) setSelectedLure(lureObj);
+  }, [prefillLure, userLures]);
 
   // Date et heure de la prise
   const [catchDateTime, setCatchDateTime] = useState<Date>(() => new Date());
@@ -495,6 +482,11 @@ export default function LogCatchScreen() {
   // "Site prometteur" : aucun poisson — masque météo, leurre, grosseur, photos
   const isSitePrometteur = selectedSpecies === 'Site prometteur';
 
+  // Caractéristiques du leurre choisi (« 8–15 pi · 3–5 km/h · Doré jaune »), lues
+  // dans la boîte à jour plutôt que dans la copie prise au moment du choix.
+  const selectedLureSpecs = selectedLure
+    ? formatLureSpecs((userLures.find((l) => l.id === selectedLure.id) ?? selectedLure).catalog, t)
+    : null;
 
   const handleOpenLocationPicker = () => {
     const initial = effectiveCoords;
@@ -945,7 +937,11 @@ export default function LogCatchScreen() {
                   <Text style={styles.lureButtonEmoji}>🪝</Text>
                   <View style={styles.lureButtonInfo}>
                     <AutoFieldText style={styles.lureButtonName}>{selectedLure.name}</AutoFieldText>
-                    {(selectedLure.size || selectedLure.color) ? (
+                    {selectedLureSpecs ? (
+                      // Rappel des caractéristiques : profondeur · vitesse · espèces visées.
+                      // <Text> (et non AutoFieldText) pour que la ligne passe sur 2 lignes au lieu d'être coupée.
+                      <Text style={styles.lureButtonSpecs} numberOfLines={2}>{selectedLureSpecs}</Text>
+                    ) : (selectedLure.size || selectedLure.color) ? (
                       <AutoFieldText style={styles.lureButtonBrand}>
                         {[selectedLure.size, selectedLure.color].filter(Boolean).join(' · ')}
                       </AutoFieldText>
@@ -963,28 +959,12 @@ export default function LogCatchScreen() {
                 </>
               )}
             </TouchableOpacity>
+            {/* Le sélecteur gère aussi « Créer un nouveau leurre » : le leurre créé revient par onSelect. */}
             <LurePicker
               visible={showLurePicker}
               selectedLureName={selectedLure?.name ?? null}
-              userLures={userLures}
               onSelect={(lure) => { setSelectedLure(lure); setShowLurePicker(false); }}
-              onCreateNew={() => { setShowLurePicker(false); setShowLureForm(true); }}
               onClose={() => setShowLurePicker(false)}
-            />
-            <LureFormModal
-              visible={showLureForm}
-              onSave={async (data) => {
-                if (!user?.id) return;
-                setShowLureForm(false);
-                const created = await createUserLure(user.id, data);
-                if (created) {
-                  const updated = [...userLures, created].sort((a, b) => a.name.localeCompare(b.name));
-                  setUserLures(updated);
-                  await setCachedLures(user.id, updated);
-                  setSelectedLure(created);
-                }
-              }}
-              onClose={() => setShowLureForm(false)}
             />
           </View>
         )}
@@ -1839,6 +1819,11 @@ const styles = StyleSheet.create({
   lureButtonBrand: {
     fontSize: 12,
     color: colors.textMuted,
+    marginTop: 1,
+  },
+  lureButtonSpecs: {
+    fontSize: 12,
+    color: colors.accent,
     marginTop: 1,
   },
   lureButtonPlaceholder: {

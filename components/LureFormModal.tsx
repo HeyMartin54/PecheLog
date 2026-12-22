@@ -1,6 +1,7 @@
 import * as ImagePicker from 'expo-image-picker';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Image,
   KeyboardAvoidingView,
@@ -8,239 +9,789 @@ import {
   Platform,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { colors, radius, spacing, typography } from '@/lib/theme';
-import { useSettings } from '@/contexts/SettingsContext';
-import type { UserLure } from '@/lib/lureStorage';
 
-type LureFormData = {
+import LureSpecsView from '@/components/LureSpecsView';
+import { useSettings } from '@/contexts/SettingsContext';
+import { confirmAction, notify } from '@/lib/dialogs';
+import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
+import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
+import { catalogPhotoUrl, lurePhotoUrl, searchCatalog } from '@/lib/lureCatalog';
+import {
+  cleanText,
+  composeLureName,
+  feetToMeters,
+  formatLureSpecs,
+  formatNumber,
+  LURE_CATEGORIES,
+  LURE_LIMITS,
+  metersToFeet,
+  normalizeLureText,
+  parseDecimalInput,
+  validateLureDraft,
+  type CatalogLure,
+  type LureDraft,
+} from '@/lib/lureSpecs';
+import type { UserLure } from '@/lib/lureStorage';
+import { colors, radius, spacing, typography } from '@/lib/theme';
+
+// ─── Formulaire de leurre ─────────────────────────────────────────────────────
+// Un seul formulaire, quatre situations :
+//   A. création                        → fiche complète, publiée au catalogue commun
+//   B. leurre lié à une fiche que je gère (créateur / admin) → fiche + partie privée
+//   C. leurre lié à la fiche d'un autre → fiche en lecture seule + partie privée
+//   D. ancien leurre privé             → champs d'origine, avec l'option « Publier »
+// Si le catalogue n'est pas installé côté serveur (`catalogEnabled = false`), la
+// création retombe sur l'ancien formulaire (leurre privé).
+
+const SPECIES_WITHOUT_FISH = 'Site prometteur';
+const LABEL_MAX = 120;
+const NOTES_MAX = 1000;
+
+/** Fond translucide de la couleur d'une espèce (couleurs au format #RRGGBB). */
+const tint = (color: string): string =>
+  /^#[0-9a-f]{6}$/i.test(color) ? `${color}22` : colors.surface2;
+
+type FormState = {
+  /** Nom dans ma boîte (texte enregistré dans les prises). */
   name: string;
+  brand: string;
+  model: string;
   size: string;
   color: string;
+  category: string | null;
+  /** Saisie en pieds. */
+  depthMin: string;
+  depthMax: string;
+  /** Saisie en km/h. */
+  speedMin: string;
+  speedMax: string;
+  species: string[];
+  usageNotes: string;
   notes: string;
+};
+
+const EMPTY_FORM: FormState = {
+  name: '',
+  brand: '',
+  model: '',
+  size: '',
+  color: '',
+  category: null,
+  depthMin: '',
+  depthMax: '',
+  speedMin: '',
+  speedMax: '',
+  species: [],
+  usageNotes: '',
+  notes: '',
 };
 
 type Props = {
   visible: boolean;
+  /** Leurre à modifier. Absent = création. */
   lure?: UserLure;
-  onSave: (data: {
-    name: string;
-    size: string | null;
-    color: string | null;
-    notes: string | null;
-    localPhotoUri: string | null | undefined;
-  }) => void;
+  /** L'utilisateur peut modifier la fiche du catalogue liée (créateur ou administrateur). */
+  canEditCatalog?: boolean;
+  /** false = catalogue non installé côté serveur → ancien formulaire (leurre privé). */
+  catalogEnabled?: boolean;
+  /** Ouvre un leurre privé directement en mode « Publier ». */
+  startPublishing?: boolean;
+  /** Création : texte proposé comme modèle (ex. ce qui vient d'être cherché). */
+  initialModel?: string;
+  /**
+   * Enregistre. Retourner `false` garde le formulaire ouvert (ex. refus du
+   * serveur) pour que la saisie ne soit pas perdue.
+   */
+  onSave: (draft: LureDraft, options: { publish: boolean }) => Promise<boolean> | boolean;
+  /** Création : l'utilisateur choisit une fiche existante au lieu d'en créer une. */
+  onUseExisting?: (catalogLure: CatalogLure) => Promise<boolean> | boolean;
   onDelete?: () => void;
   onClose: () => void;
 };
 
-export default function LureFormModal({ visible, lure, onSave, onDelete, onClose }: Props) {
+function buildInitialForm(lure: UserLure | undefined, initialModel: string | undefined): FormState {
+  if (!lure) return { ...EMPTY_FORM, model: initialModel ?? '' };
+  const c = lure.catalog ?? null;
+  const feet = (m: number | null | undefined) => (m != null ? formatNumber(metersToFeet(m)) : '');
+  const plain = (v: number | null | undefined) => (v != null ? formatNumber(v) : '');
+  return {
+    name: lure.name,
+    brand: c?.brand ?? '',
+    // Leurre privé : son nom actuel sert de point de départ pour le modèle.
+    model: c?.model ?? (lure.catalog_lure_id ? '' : lure.name),
+    size: c?.size_label ?? lure.size ?? '',
+    color: c?.color_name ?? lure.color ?? '',
+    category: c?.category ?? null,
+    depthMin: feet(c?.depth_min_m),
+    depthMax: feet(c?.depth_max_m),
+    speedMin: plain(c?.speed_min_kmh),
+    speedMax: plain(c?.speed_max_kmh),
+    species: c?.target_species ?? [],
+    usageNotes: c?.usage_notes ?? '',
+    notes: lure.notes ?? '',
+  };
+}
+
+export default function LureFormModal({
+  visible,
+  lure,
+  canEditCatalog = false,
+  catalogEnabled = true,
+  startPublishing = false,
+  initialModel,
+  onSave,
+  onUseExisting,
+  onDelete,
+  onClose,
+}: Props) {
   const insets = useSafeAreaInsets();
   const { t } = useSettings();
-  const isEditing = !!lure;
+  const { activeSpecies } = useActiveSpecies();
+  const { getColor } = useSpeciesColors();
 
-  const [form, setForm] = useState<LureFormData>({ name: '', size: '', color: '', notes: '' });
-  const [localPhotoUri, setLocalPhotoUri] = useState<string | null | undefined>(undefined);
+  const isCreate = !lure;
+  const isLinked = !!lure?.catalog_lure_id;
+  const isPrivateEdit = !!lure && !isLinked;
+  const linkedCatalog = isLinked ? (lure?.catalog ?? null) : null;
 
+  const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  /** undefined = photo inchangée · null = retirée · texte = nouvelle photo locale. */
+  const [photoUri, setPhotoUri] = useState<string | null | undefined>(undefined);
+  const [nameTouched, setNameTouched] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [similar, setSimilar] = useState<CatalogLure[]>([]);
+
+  const initialForm = useRef<FormState>(EMPTY_FORM);
+  const wasVisible = useRef(false);
+  const similarTicket = useRef(0);
+
+  // (Ré)initialise le formulaire à l'OUVERTURE seulement : la liste des leurres
+  // peut être rafraîchie en arrière-plan sans effacer ce qui est en cours de saisie.
   useEffect(() => {
-    if (visible) {
-      setForm({
-        name: lure?.name ?? '',
-        size: lure?.size ?? '',
-        color: lure?.color ?? '',
-        notes: lure?.notes ?? '',
-      });
-      setLocalPhotoUri(lure?.photo_url ?? null);
+    if (visible && !wasVisible.current) {
+      const init = buildInitialForm(lure, initialModel);
+      initialForm.current = init;
+      setForm(init);
+      setPhotoUri(undefined);
+      setNameTouched(!!lure);
+      setPublishing(!!lure && !lure.catalog_lure_id && startPublishing && catalogEnabled);
+      setSaving(false);
+      setSimilar([]);
     }
-  }, [visible, lure]);
+    wasVisible.current = visible;
+  }, [visible, lure, initialModel, startPublishing, catalogEnabled]);
 
-  const handleSave = () => {
-    const name = form.name.trim();
-    if (!name) {
-      Alert.alert(t('lureForm.nameRequired'), t('lureForm.nameRequiredBody'));
-      return;
-    }
-    onSave({
-      name,
-      size: form.size.trim() || null,
-      color: form.color.trim() || null,
-      notes: form.notes.trim() || null,
-      localPhotoUri,
-    });
-  };
+  /** La partie « fiche du catalogue » est-elle saisie dans ce formulaire ? */
+  const showCatalogFields =
+    (isCreate && catalogEnabled) ||
+    (isLinked && canEditCatalog && !!linkedCatalog) ||
+    (isPrivateEdit && publishing);
+  /** Fiche d'un autre utilisateur : affichée, non modifiable. */
+  const showReadOnlyCatalog = isLinked && !showCatalogFields && !!linkedCatalog;
+  const autoName = isCreate && showCatalogFields && !nameTouched;
 
-  const handleDelete = () => {
-    Alert.alert(
-      t('lureForm.delete'),
-      t('lureForm.deleteConfirm', { name: lure?.name ?? '' }),
-      [
-        { text: t('common.cancel'), style: 'cancel' },
-        { text: t('common.delete'), style: 'destructive', onPress: onDelete },
-      ],
-    );
-  };
+  const catalogName = composeLureName(form.brand, form.model, form.size, form.color);
+
+  // ── Photo ─────────────────────────────────────────────────────────────────
+  const storedPhotoUrl = lurePhotoUrl(lure);
+  const shownPhotoUri = photoUri === undefined ? storedPhotoUrl : photoUri;
+  // Fiche d'un autre : sa photo de référence ne se retire pas, seule la mienne.
+  const canRemovePhoto =
+    typeof photoUri === 'string' ||
+    (photoUri === undefined && (showReadOnlyCatalog ? !!lure?.photo_url : !!storedPhotoUrl));
 
   const pickPhoto = async (useCamera: boolean) => {
-    let result: ImagePicker.ImagePickerResult;
     const options: ImagePicker.ImagePickerOptions = {
       mediaTypes: ['images'],
       allowsEditing: true,
       aspect: [1, 1],
-      quality: 0.8,
+      quality: 0.6,
     };
-
-    if (useCamera) {
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert(t('detail.permDenied'), t('detail.cameraPerm'));
-        return;
+    try {
+      let result: ImagePicker.ImagePickerResult;
+      if (useCamera) {
+        const { status } = await ImagePicker.requestCameraPermissionsAsync();
+        if (status !== 'granted') {
+          notify(t('detail.permDenied'), t('detail.cameraPerm'));
+          return;
+        }
+        result = await ImagePicker.launchCameraAsync(options);
+      } else {
+        result = await ImagePicker.launchImageLibraryAsync(options);
       }
-      result = await ImagePicker.launchCameraAsync(options);
-    } else {
-      result = await ImagePicker.launchImageLibraryAsync(options);
-    }
-
-    if (!result.canceled && result.assets[0]) {
-      setLocalPhotoUri(result.assets[0].uri);
+      if (!result.canceled && result.assets[0]) setPhotoUri(result.assets[0].uri);
+    } catch (e) {
+      console.warn('[LureForm] photo:', e);
+      notify(t('common.error'), t('lureForm.photoError'));
     }
   };
 
-  const handleAddPhoto = () => {
+  const choosePhotoSource = () => {
     if (Platform.OS === 'web') {
-      pickPhoto(false);
+      void pickPhoto(false);
       return;
     }
     Alert.alert(t('lureForm.photoTitle'), t('detail.chooseSource'), [
-      { text: t('detail.takePhoto'), onPress: () => pickPhoto(true) },
-      { text: t('detail.fromLibrary'), onPress: () => pickPhoto(false) },
+      { text: t('detail.takePhoto'), onPress: () => void pickPhoto(true) },
+      { text: t('detail.fromLibrary'), onPress: () => void pickPhoto(false) },
       { text: t('common.cancel'), style: 'cancel' },
     ]);
   };
 
-  const handleChangePhoto = () => {
-    if (Platform.OS === 'web') {
-      Alert.alert(t('lureForm.photoTitle'), t('lureForm.editPhoto'), [
-        { text: t('lureForm.change'), onPress: () => pickPhoto(false) },
-        { text: t('common.delete'), style: 'destructive', onPress: () => setLocalPhotoUri(null) },
-        { text: t('common.cancel'), style: 'cancel' },
-      ]);
+  // ── Champs ────────────────────────────────────────────────────────────────
+  const setField = (patch: Partial<FormState>) => setForm((prev) => ({ ...prev, ...patch }));
+
+  /** Marque / modèle / grosseur / couleur : le nom proposé suit tant qu'il n'a pas été retouché. */
+  const setIdentity = (patch: Partial<Pick<FormState, 'brand' | 'model' | 'size' | 'color'>>) =>
+    setForm((prev) => {
+      const next = { ...prev, ...patch };
+      if (autoName) next.name = composeLureName(next.brand, next.model, next.size, next.color);
+      return next;
+    });
+
+  const toggleSpecies = (name: string) =>
+    setForm((prev) => {
+      if (prev.species.includes(name)) return { ...prev, species: prev.species.filter((s) => s !== name) };
+      if (prev.species.length >= LURE_LIMITS.maxSpecies) return prev;
+      return { ...prev, species: [...prev.species, name] };
+    });
+
+  const speciesChoices = useMemo(() => {
+    const base = activeSpecies.filter((s) => s !== SPECIES_WITHOUT_FISH);
+    const extra = form.species.filter((s) => !base.includes(s));
+    return [...base, ...extra];
+  }, [activeSpecies, form.species]);
+
+  // ── « Déjà au catalogue ? » — fiches ressemblantes pendant la création ─────
+  const similarQuery = `${form.brand} ${form.model}`;
+  const wantSimilar =
+    visible && isCreate && showCatalogFields && normalizeLureText(form.model).length >= 2;
+
+  useEffect(() => {
+    const ticket = ++similarTicket.current;
+    if (!wantSimilar) {
+      setSimilar([]);
       return;
     }
-    Alert.alert(t('lureForm.photoTitle'), t('lureForm.editPhoto'), [
-      { text: t('detail.takePhoto'), onPress: () => pickPhoto(true) },
-      { text: t('detail.fromLibrary'), onPress: () => pickPhoto(false) },
-      { text: t('lureForm.deletePhoto'), style: 'destructive', onPress: () => setLocalPhotoUri(null) },
-      { text: t('common.cancel'), style: 'cancel' },
-    ]);
+    const timer = setTimeout(async () => {
+      const result = await searchCatalog({ query: similarQuery, limit: 4 });
+      if (ticket !== similarTicket.current) return; // une saisie plus récente a pris le relais
+      setSimilar(result.ok ? result.lures : []);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [wantSimilar, similarQuery]);
+
+  const handleUseExisting = async (catalogLure: CatalogLure) => {
+    if (!onUseExisting || saving) return;
+    const confirmed = await confirmAction({
+      title: t('lureForm.useExistingTitle'),
+      message: t('lureForm.useExistingBody', { name: catalogLure.display_name }),
+      confirmLabel: t('lureForm.useExistingConfirm'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
+    setSaving(true);
+    try {
+      await onUseExisting(catalogLure);
+    } finally {
+      setSaving(false);
+    }
   };
+
+  // ── Enregistrer ───────────────────────────────────────────────────────────
+  const buildDraft = (): LureDraft => {
+    const init = initialForm.current;
+    const original = linkedCatalog;
+    // Champ numérique laissé tel quel → on garde la valeur exacte d'origine
+    // (évite qu'un aller-retour pieds ↔ mètres ne modifie la fiche sans raison).
+    const numberField = (
+      text: string,
+      initialText: string,
+      originalValue: number | null | undefined,
+      convert: (v: number) => number,
+    ): number | null => {
+      if (original && text.trim() === initialText.trim()) return originalValue ?? null;
+      const parsed = parseDecimalInput(text);
+      return parsed == null ? null : convert(parsed);
+    };
+    const same = (v: number) => v;
+
+    return {
+      name: cleanText(form.name) || (showCatalogFields ? catalogName : ''),
+      // Sans partie « fiche », marque et modèle ne s'appliquent pas (leurre privé).
+      brand: showCatalogFields ? form.brand : null,
+      model: showCatalogFields ? form.model : null,
+      size: form.size,
+      color: form.color,
+      category: form.category,
+      depthMinM: numberField(form.depthMin, init.depthMin, original?.depth_min_m, feetToMeters),
+      depthMaxM: numberField(form.depthMax, init.depthMax, original?.depth_max_m, feetToMeters),
+      speedMinKmh: numberField(form.speedMin, init.speedMin, original?.speed_min_kmh, same),
+      speedMaxKmh: numberField(form.speedMax, init.speedMax, original?.speed_max_kmh, same),
+      targetSpecies: form.species,
+      usageNotes: form.usageNotes,
+      notes: form.notes,
+      localPhotoUri: photoUri,
+    };
+  };
+
+  const handleSave = async () => {
+    if (saving) return;
+    const draft = buildDraft();
+    const problem = validateLureDraft(draft, showCatalogFields);
+    if (problem) {
+      const maxDepthFt = formatNumber(Math.floor(metersToFeet(LURE_LIMITS.maxDepthM)));
+      switch (problem) {
+        case 'name_required':
+          notify(t('lureForm.nameRequired'), t('lureForm.nameRequiredBody'));
+          break;
+        case 'model_required':
+          notify(t('lureForm.modelRequired'), t('lureForm.modelRequiredBody'));
+          break;
+        case 'depth_range':
+          notify(t('lureForm.rangeTitle'), t('lureForm.depthRangeBody'));
+          break;
+        case 'depth_limit':
+          notify(t('lureForm.rangeTitle'), t('lureForm.depthLimitBody', { max: maxDepthFt, unit: t('unit.ft') }));
+          break;
+        case 'speed_range':
+          notify(t('lureForm.rangeTitle'), t('lureForm.speedRangeBody'));
+          break;
+        case 'speed_limit':
+          notify(
+            t('lureForm.rangeTitle'),
+            t('lureForm.speedLimitBody', { max: LURE_LIMITS.maxSpeedKmh, unit: t('unit.kmh') }),
+          );
+          break;
+      }
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSave(draft, { publish: isPrivateEdit && publishing });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!onDelete || saving) return;
+    const confirmed = await confirmAction({
+      title: isLinked ? t('lureForm.removeFromBox') : t('lureForm.delete'),
+      message: isLinked
+        ? t('lureForm.removeConfirm', { name: lure?.name ?? '' })
+        : t('lureForm.deleteConfirm', { name: lure?.name ?? '' }),
+      confirmLabel: isLinked ? t('lureForm.removeConfirmButton') : t('common.delete'),
+      cancelLabel: t('common.cancel'),
+      destructive: true,
+    });
+    if (confirmed) onDelete();
+  };
+
+  const handleClose = () => {
+    if (!saving) onClose();
+  };
+
+  // ── Rendu ─────────────────────────────────────────────────────────────────
+  const hitSlop = { top: 8, bottom: 8, left: 8, right: 8 };
+
+  const rangeInputs = (
+    minValue: string,
+    maxValue: string,
+    onMin: (v: string) => void,
+    onMax: (v: string) => void,
+  ) => (
+    <View style={styles.rangeRow}>
+      <TextInput
+        style={[styles.input, styles.rangeInput]}
+        placeholder={t('lureForm.min')}
+        placeholderTextColor={colors.textMuted}
+        value={minValue}
+        onChangeText={onMin}
+        keyboardType="decimal-pad"
+        maxLength={6}
+      />
+      <Text style={styles.rangeDash}>–</Text>
+      <TextInput
+        style={[styles.input, styles.rangeInput]}
+        placeholder={t('lureForm.max')}
+        placeholderTextColor={colors.textMuted}
+        value={maxValue}
+        onChangeText={onMax}
+        keyboardType="decimal-pad"
+        maxLength={6}
+      />
+    </View>
+  );
 
   return (
     <Modal
       visible={visible}
       animationType="slide"
       presentationStyle="pageSheet"
-      onRequestClose={onClose}
+      onRequestClose={handleClose}
     >
       <KeyboardAvoidingView
         style={styles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        {/* Header */}
+        {/* En-tête */}
         <View style={[styles.header, { paddingTop: insets.top + spacing.md }]}>
-          <TouchableOpacity onPress={onClose} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+          <TouchableOpacity onPress={handleClose} hitSlop={hitSlop} disabled={saving}>
             <Text style={styles.cancelText}>{t('common.cancel')}</Text>
           </TouchableOpacity>
-          <Text style={styles.headerTitle}>{isEditing ? 'Modifier le leurre' : 'Nouveau leurre'}</Text>
-          <TouchableOpacity onPress={handleSave} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-            <Text style={styles.saveText}>{t('detail.save')}</Text>
+          <Text style={styles.headerTitle}>
+            {isCreate ? t('lureForm.titleNew') : t('lureForm.titleEdit')}
+          </Text>
+          <TouchableOpacity onPress={handleSave} hitSlop={hitSlop} disabled={saving}>
+            {saving ? (
+              <ActivityIndicator color={colors.accent} />
+            ) : (
+              <Text style={styles.saveText}>{t('detail.save')}</Text>
+            )}
           </TouchableOpacity>
         </View>
 
         <ScrollView
-          contentContainerStyle={[styles.scrollContent, { paddingBottom: spacing.lg + insets.bottom }]}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: spacing.xl + insets.bottom }]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* Nom */}
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>{t('lureForm.name')}</Text>
-            <TextInput
-              style={styles.input}
-              placeholder={t('lureForm.namePlaceholder')}
-              placeholderTextColor={colors.textMuted}
-              value={form.name}
-              onChangeText={(v) => setForm((p) => ({ ...p, name: v }))}
-              returnKeyType="next"
-              autoFocus={!isEditing}
-            />
-          </View>
-
-          {/* Grosseur */}
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>{t('lureForm.size')}</Text>
-            <TextInput
-              style={styles.input}
-              placeholder={t('lureForm.sizePlaceholder')}
-              placeholderTextColor={colors.textMuted}
-              value={form.size}
-              onChangeText={(v) => setForm((p) => ({ ...p, size: v }))}
-              returnKeyType="next"
-            />
-          </View>
-
-          {/* Couleur */}
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>{t('lureForm.color')}</Text>
-            <TextInput
-              style={styles.input}
-              placeholder={t('lureForm.colorPlaceholder')}
-              placeholderTextColor={colors.textMuted}
-              value={form.color}
-              onChangeText={(v) => setForm((p) => ({ ...p, color: v }))}
-              returnKeyType="next"
-            />
-          </View>
+          {/* Avis : ce qui est partagé */}
+          {showCatalogFields && (
+            <View style={styles.notice}>
+              <Text style={styles.noticeText}>
+                {isLinked ? t('lureForm.sharedEditNotice') : t('lureForm.sharedNotice')}
+              </Text>
+            </View>
+          )}
 
           {/* Photo */}
           <View style={styles.fieldGroup}>
             <Text style={styles.fieldLabel}>{t('lureForm.photo')}</Text>
-            {localPhotoUri ? (
-              <TouchableOpacity onPress={handleChangePhoto} activeOpacity={0.85}>
-                <Image source={{ uri: localPhotoUri }} style={styles.photoPreview} resizeMode="cover" />
-                <Text style={styles.photoChangeHint}>{t('lureForm.tapToEdit')}</Text>
-              </TouchableOpacity>
+            {shownPhotoUri ? (
+              <View style={styles.photoRow}>
+                <Image source={{ uri: shownPhotoUri }} style={styles.photoPreview} resizeMode="cover" />
+                <View style={styles.photoActions}>
+                  <TouchableOpacity style={styles.photoActionBtn} onPress={choosePhotoSource} activeOpacity={0.8}>
+                    <Text style={styles.photoActionText}>{t('lureForm.change')}</Text>
+                  </TouchableOpacity>
+                  {canRemovePhoto && (
+                    <TouchableOpacity
+                      style={styles.photoActionBtn}
+                      onPress={() => setPhotoUri(null)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.photoActionText, styles.photoRemoveText]}>
+                        {t('lureForm.removePhoto')}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
             ) : (
-              <TouchableOpacity style={styles.photoAddBtn} onPress={handleAddPhoto} activeOpacity={0.8}>
+              <TouchableOpacity style={styles.photoAddBtn} onPress={choosePhotoSource} activeOpacity={0.8}>
                 <Text style={styles.photoAddIcon}>📷</Text>
                 <Text style={styles.photoAddText}>{t('lureForm.addPhoto')}</Text>
               </TouchableOpacity>
             )}
           </View>
 
-          {/* Autres infos */}
+          {/* C. Fiche d'un autre utilisateur — lecture seule */}
+          {showReadOnlyCatalog && linkedCatalog && (
+            <View style={styles.readOnlyCard}>
+              <Text style={styles.readOnlyTitle}>{linkedCatalog.display_name}</Text>
+              <LureSpecsView catalog={linkedCatalog} />
+              <Text style={styles.hint}>{t('lureForm.readOnlyNotice')}</Text>
+            </View>
+          )}
+
+          {/* A / B / D+publier — identification de la fiche */}
+          {showCatalogFields && (
+            <>
+              <Text style={styles.sectionTitle}>{t('lureForm.sectionIdentity')}</Text>
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.brand')}</Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder={t('lureForm.brandPlaceholder')}
+                  placeholderTextColor={colors.textMuted}
+                  value={form.brand}
+                  onChangeText={(v) => setIdentity({ brand: v })}
+                  maxLength={LURE_LIMITS.brand}
+                  returnKeyType="next"
+                />
+              </View>
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.model')}</Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder={t('lureForm.modelPlaceholder')}
+                  placeholderTextColor={colors.textMuted}
+                  value={form.model}
+                  onChangeText={(v) => setIdentity({ model: v })}
+                  maxLength={LURE_LIMITS.model}
+                  returnKeyType="next"
+                />
+              </View>
+
+              <View style={styles.twoColumns}>
+                <View style={[styles.fieldGroup, styles.column]}>
+                  <Text style={styles.fieldLabel}>{t('lureForm.size')}</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder={t('lureForm.sizePlaceholder')}
+                    placeholderTextColor={colors.textMuted}
+                    value={form.size}
+                    onChangeText={(v) => setIdentity({ size: v })}
+                    maxLength={LURE_LIMITS.size}
+                    returnKeyType="next"
+                  />
+                </View>
+                <View style={[styles.fieldGroup, styles.column]}>
+                  <Text style={styles.fieldLabel}>{t('lureForm.color')}</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder={t('lureForm.colorPlaceholder')}
+                    placeholderTextColor={colors.textMuted}
+                    value={form.color}
+                    onChangeText={(v) => setIdentity({ color: v })}
+                    maxLength={LURE_LIMITS.color}
+                    returnKeyType="next"
+                  />
+                </View>
+              </View>
+
+              {catalogName !== '' && (
+                <Text style={styles.hint}>
+                  {t('lureForm.catalogName')} : <Text style={styles.hintStrong}>{catalogName}</Text>
+                </Text>
+              )}
+
+              {similar.length > 0 && (
+                <View style={styles.similarBox}>
+                  <Text style={styles.similarTitle}>{t('lureForm.similarTitle')}</Text>
+                  <Text style={styles.hint}>{t('lureForm.similarHint')}</Text>
+                  {similar.map((item) => {
+                    const photo = catalogPhotoUrl(item);
+                    const specs = formatLureSpecs(item, t);
+                    return (
+                      <TouchableOpacity
+                        key={item.id}
+                        style={styles.similarRow}
+                        onPress={() => void handleUseExisting(item)}
+                        activeOpacity={0.8}
+                        disabled={!onUseExisting}
+                      >
+                        {photo ? (
+                          <Image source={{ uri: photo }} style={styles.similarPhoto} resizeMode="cover" />
+                        ) : (
+                          <View style={[styles.similarPhoto, styles.similarPhotoEmpty]}>
+                            <Text style={styles.similarPhotoIcon}>🪝</Text>
+                          </View>
+                        )}
+                        <View style={styles.similarInfo}>
+                          <Text style={styles.similarName} numberOfLines={1}>{item.display_name}</Text>
+                          {!!(specs ?? item.category) && (
+                            <Text style={styles.similarSpecs} numberOfLines={1}>{specs ?? item.category}</Text>
+                          )}
+                        </View>
+                        <Text style={styles.similarAdd}>＋</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+
+              {/* Caractéristiques */}
+              <Text style={styles.sectionTitle}>{t('lureForm.sectionSpecs')}</Text>
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.category')}</Text>
+                <View style={styles.chips}>
+                  {LURE_CATEGORIES.map((category) => {
+                    const selected = form.category === category;
+                    return (
+                      <TouchableOpacity
+                        key={category}
+                        style={[styles.chip, selected && styles.chipSelected]}
+                        onPress={() => setField({ category: selected ? null : category })}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{category}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={styles.twoColumns}>
+                <View style={[styles.fieldGroup, styles.column]}>
+                  <Text style={styles.fieldLabel}>{t('lureForm.depth', { unit: t('unit.ft') })}</Text>
+                  {rangeInputs(
+                    form.depthMin,
+                    form.depthMax,
+                    (v) => setField({ depthMin: v }),
+                    (v) => setField({ depthMax: v }),
+                  )}
+                </View>
+                <View style={[styles.fieldGroup, styles.column]}>
+                  <Text style={styles.fieldLabel}>{t('lureForm.speed', { unit: t('unit.kmh') })}</Text>
+                  {rangeInputs(
+                    form.speedMin,
+                    form.speedMax,
+                    (v) => setField({ speedMin: v }),
+                    (v) => setField({ speedMax: v }),
+                  )}
+                </View>
+              </View>
+              <Text style={styles.hint}>{t('lureForm.specsHint')}</Text>
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.species')}</Text>
+                <View style={styles.chips}>
+                  {speciesChoices.map((name) => {
+                    const selected = form.species.includes(name);
+                    const color = getColor(name);
+                    return (
+                      <TouchableOpacity
+                        key={name}
+                        style={[styles.chip, selected && { borderColor: color, backgroundColor: tint(color) }]}
+                        onPress={() => toggleSpecies(name)}
+                        activeOpacity={0.8}
+                      >
+                        <View style={[styles.chipDot, { backgroundColor: color }]} />
+                        <Text style={[styles.chipText, selected && styles.chipTextStrong]}>{name}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.usageNotes')}</Text>
+                <TextInput
+                  style={[styles.input, styles.notesInput]}
+                  placeholder={t('lureForm.usageNotesPlaceholder')}
+                  placeholderTextColor={colors.textMuted}
+                  value={form.usageNotes}
+                  onChangeText={(v) => setField({ usageNotes: v })}
+                  maxLength={LURE_LIMITS.usageNotes}
+                  multiline
+                  numberOfLines={3}
+                  textAlignVertical="top"
+                />
+              </View>
+
+              <Text style={styles.sectionTitle}>{t('lureForm.sectionMine')}</Text>
+            </>
+          )}
+
+          {/* Nom dans ma boîte */}
           <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>{t('lureForm.other')}</Text>
+            <Text style={styles.fieldLabel}>
+              {showCatalogFields || isLinked ? t('lureForm.label') : t('lureForm.name')}
+            </Text>
+            <TextInput
+              style={styles.input}
+              placeholder={showCatalogFields ? catalogName || t('lureForm.namePlaceholder') : t('lureForm.namePlaceholder')}
+              placeholderTextColor={colors.textMuted}
+              value={form.name}
+              onChangeText={(v) => {
+                setNameTouched(true);
+                setField({ name: v });
+              }}
+              maxLength={LABEL_MAX}
+              returnKeyType="next"
+            />
+            {(showCatalogFields || isLinked) && <Text style={styles.hint}>{t('lureForm.labelHint')}</Text>}
+          </View>
+
+          {/* D. Leurre privé : grosseur et couleur d'origine */}
+          {!showCatalogFields && !isLinked && (
+            <>
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.size')}</Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder={t('lureForm.sizePlaceholder')}
+                  placeholderTextColor={colors.textMuted}
+                  value={form.size}
+                  onChangeText={(v) => setField({ size: v })}
+                  maxLength={LURE_LIMITS.size}
+                  returnKeyType="next"
+                />
+              </View>
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>{t('lureForm.color')}</Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder={t('lureForm.colorPlaceholder')}
+                  placeholderTextColor={colors.textMuted}
+                  value={form.color}
+                  onChangeText={(v) => setField({ color: v })}
+                  maxLength={LURE_LIMITS.color}
+                  returnKeyType="next"
+                />
+              </View>
+            </>
+          )}
+
+          {/* Notes personnelles (toujours privées) */}
+          <View style={styles.fieldGroup}>
+            <Text style={styles.fieldLabel}>
+              {showCatalogFields || isLinked ? t('lureForm.myNotes') : t('lureForm.other')}
+            </Text>
             <TextInput
               style={[styles.input, styles.notesInput]}
               placeholder={t('lureForm.notesPlaceholder')}
               placeholderTextColor={colors.textMuted}
               value={form.notes}
-              onChangeText={(v) => setForm((p) => ({ ...p, notes: v }))}
+              onChangeText={(v) => setField({ notes: v })}
+              maxLength={NOTES_MAX}
               multiline
               numberOfLines={3}
               textAlignVertical="top"
             />
           </View>
 
-          {/* Supprimer (mode édition seulement) */}
-          {isEditing && onDelete && (
-            <TouchableOpacity style={styles.deleteBtn} onPress={handleDelete} activeOpacity={0.8}>
-              <Text style={styles.deleteBtnText}>{t('lureForm.delete')}</Text>
+          {/* D. Option « Publier dans le catalogue commun » */}
+          {isPrivateEdit && catalogEnabled && (
+            <View style={styles.publishRow}>
+              <View style={styles.publishInfo}>
+                <Text style={styles.publishTitle}>{t('lureForm.publishSwitch')}</Text>
+                <Text style={styles.hint}>{t('lureForm.publishHint')}</Text>
+              </View>
+              <Switch
+                value={publishing}
+                onValueChange={setPublishing}
+                trackColor={{ false: colors.surface2, true: colors.accentStrong }}
+                thumbColor={publishing ? colors.accent : colors.textMuted}
+              />
+            </View>
+          )}
+
+          {/* Supprimer / retirer */}
+          {!isCreate && onDelete && (
+            <TouchableOpacity
+              style={styles.deleteBtn}
+              onPress={() => void handleDelete()}
+              activeOpacity={0.8}
+              disabled={saving}
+            >
+              <Text style={styles.deleteBtnText}>
+                {isLinked ? t('lureForm.removeFromBox') : t('lureForm.delete')}
+              </Text>
             </TouchableOpacity>
           )}
         </ScrollView>
@@ -280,12 +831,38 @@ const styles = StyleSheet.create({
     padding: spacing.lg,
     gap: spacing.lg,
   },
+  notice: {
+    padding: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.accentSubtle,
+    borderWidth: 1,
+    borderColor: colors.accentStrong,
+  },
+  noticeText: {
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.textPrimary,
+  },
+  sectionTitle: {
+    ...typography.h3,
+    color: colors.textPrimary,
+    marginTop: spacing.sm,
+  },
   fieldGroup: {
     gap: spacing.sm,
   },
   fieldLabel: {
     ...typography.caption,
     color: colors.textMuted,
+  },
+  hint: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.textMuted,
+  },
+  hintStrong: {
+    color: colors.textPrimary,
+    fontWeight: '600',
   },
   input: {
     backgroundColor: colors.surface,
@@ -301,6 +878,71 @@ const styles = StyleSheet.create({
     height: 90,
     textAlignVertical: 'top',
   },
+  twoColumns: {
+    flexDirection: 'row',
+    gap: spacing.md,
+  },
+  column: {
+    flex: 1,
+    minWidth: 0,
+  },
+  rangeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  rangeInput: {
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: spacing.sm,
+    textAlign: 'center',
+  },
+  rangeDash: {
+    fontSize: 15,
+    color: colors.textMuted,
+  },
+  chips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    borderRadius: radius.full,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  chipSelected: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSubtle,
+  },
+  chipDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  chipText: {
+    fontSize: 13,
+    color: colors.textMuted,
+  },
+  chipTextSelected: {
+    color: colors.accent,
+    fontWeight: '600',
+  },
+  chipTextStrong: {
+    color: colors.textPrimary,
+    fontWeight: '600',
+  },
+  photoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.lg,
+  },
   photoPreview: {
     width: 100,
     height: 100,
@@ -308,10 +950,23 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
-  photoChangeHint: {
-    fontSize: 12,
-    color: colors.textMuted,
-    marginTop: spacing.xs,
+  photoActions: {
+    gap: spacing.sm,
+  },
+  photoActionBtn: {
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  photoActionText: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: colors.accent,
+  },
+  photoRemoveText: {
+    color: colors.error,
   },
   photoAddBtn: {
     flexDirection: 'row',
@@ -331,6 +986,94 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: colors.accent,
     fontWeight: '500',
+  },
+  readOnlyCard: {
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  readOnlyTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
+  similarBox: {
+    gap: spacing.sm,
+    padding: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.warningSubtle,
+    borderWidth: 1,
+    borderColor: 'rgba(245, 166, 35, 0.30)',
+  },
+  similarTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.warning,
+  },
+  similarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  similarPhoto: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+  },
+  similarPhotoEmpty: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface2,
+  },
+  similarPhotoIcon: {
+    fontSize: 16,
+  },
+  similarInfo: {
+    flex: 1,
+    minWidth: 0,
+  },
+  similarName: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: colors.textPrimary,
+  },
+  similarSpecs: {
+    fontSize: 12,
+    color: colors.textMuted,
+  },
+  similarAdd: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: colors.accent,
+    paddingHorizontal: spacing.xs,
+  },
+  publishRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  publishInfo: {
+    flex: 1,
+    gap: 4,
+  },
+  publishTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.textPrimary,
   },
   deleteBtn: {
     marginTop: spacing.xl,

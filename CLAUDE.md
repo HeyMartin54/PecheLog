@@ -2,7 +2,7 @@
 
 > Ce fichier contient toutes les spécifications et décisions prises pour le projet PêcheLog.
 > Il sert de contexte pour Claude Code ET pour Cursor AI.
-> Mis à jour : Juin 2026 — **État réel du code inclus (✅ Implémenté / ⚠️ Partiel / ❌ Pas encore)**
+> Mis à jour : Décembre 2026 — **État réel du code inclus (✅ Implémenté / ⚠️ Partiel / ❌ Pas encore)**
 
 ---
 
@@ -49,6 +49,13 @@ Les 3 versions partagent le même code source (monorepo Expo). Les fichiers `.we
 - PKCE flow sur mobile, implicit flow sur web (détecté automatiquement)
 - Logs détaillés via objet `authLog` dans AuthContext (utile pour debugging)
 - Cold-start deep link géré pour le retour OAuth sur Android
+- **Gardes de navigation** (pièges connus) :
+  - `login` est la route initiale de la pile : l'écran reste monté **sous** l'app une fois connecté. Sa redirection
+    vers `/(tabs)` ne s'exécute donc que lorsqu'il est l'écran affiché (`useIsFocused`). Sans ce garde, chaque
+    changement de réseau (signal perdu / retrouvé) ramenait l'utilisateur à l'accueil — formulaire de prise fermé.
+  - `(tabs)/_layout.tsx` attend de connaître l'état du réseau (`isConnected !== null`) avant de renvoyer un
+    utilisateur déjà connu vers le login ; sinon l'accès hors-ligne depuis le login bouclait (login ↔ onglets).
+  - Règle générale : un écran qui redirige dans un `useEffect` dépendant du réseau doit vérifier qu'il est affiché.
 
 ---
 
@@ -72,7 +79,7 @@ Le pêcheur est sur l'eau, potentiellement en train de gérer un poisson. La sai
 | Champ | Type d'input | État |
 |-------|-------------|------|
 | Espèce | Chips sélectionnables (catalogue SPECIES_CONFIG, 11 espèces) | ✅ |
-| Leurre | Composant LurePicker modal (catalogue 80 leurres, 8 catégories) | ✅ |
+| Leurre | Composant LurePicker modal (ma boîte à leurres + création d'une fiche du catalogue commun) | ✅ |
 | Profondeur | Numérique (mètres) | ✅ |
 | Grosseur | Toggle 3 modes : P/M/G/Trophée OU poids (lb) OU longueur (po) | ✅ |
 | Photos/vidéos | `expo-image-picker`, 1 ou plusieurs | ✅ |
@@ -226,6 +233,25 @@ et à la carte. Le spot reste secret sauf choix explicite.
 
 ---
 
+## 🖼 Photos et vidéos des prises ✅ AFFICHAGE PAR ADRESSES SIGNÉES (à confirmer sur appareil)
+
+- Les médias d'une prise sont dans le bucket **privé** `catch-media` (`<userId>/<catchId>/<fichier>`) : une photo
+  peut révéler un coin de pêche. Une adresse publique n'y fonctionne **jamais** (« Bucket not found »).
+- **Convention** : ne jamais appeler `getPublicUrl` sur `catch-media`. Pour afficher un média, passer par
+  `useCatchMediaUrls(medias, isConnected)` (`lib/hooks/useCatchMediaUrls.ts`), qui retourne la fonction
+  `(media, 'thumbnail' | 'full') => adresse | null` (null = rien à afficher).
+- `lib/catchMedia.ts` — adresses signées (`createSignedUrls`, 1 h, une seule demande pour tous les fichiers d'une
+  prise), gardées **en mémoire seulement** (jamais journalisées, ni écrites sur disque, ni partagées) et
+  renouvelées avant leur expiration tant que l'écran est ouvert.
+- En ligne : l'adresse signée, à défaut `local_uri`. Hors-ligne : `local_uri` s'il existe, sinon rien — jamais de
+  message d'erreur. La demande part d'elle-même au retour du réseau.
+- Le serveur ne signe que les fichiers du dossier de l'utilisateur connecté : un autre compte (ex. le destinataire
+  d'une zone partagée) ne peut pas voir ces photos.
+- ❌ Aucune vignette n'est générée pour une vidéo (`thumbnail_path` n'est jamais rempli) : elle s'affiche comme une
+  tuile « ▶ » sans image ; le fichier vidéo n'est jamais téléchargé pour une vignette.
+
+---
+
 ## 📡 Connexion sonar Bluetooth ❌ PAS ENCORE IMPLÉMENTÉ
 
 ### Objectif
@@ -309,7 +335,7 @@ L'app doit fonctionner **à 100%** sans connexion internet. C'est non-négociabl
   - Stockage canonique inchangé (°C, lb, pouces) — conversion à l'affichage ET à la saisie via `lib/settingsStorage.ts`
   - Sync best-effort vers `profiles.units_*` ; pull au premier lancement sur un nouvel appareil
 - **Synchronisation** : compteur de prises en attente + bouton « Synchroniser maintenant » ✅
-- **Équipement** : Mes leurres (`my-lures.tsx`) + Espèces & marqueurs (`my-species.tsx`, couleurs custom) ✅
+- **Équipement** : Mes leurres (`my-lures.tsx` → détail `lure-detail.tsx`, catalogue commun `lure-catalog.tsx`) + Espèces & marqueurs (`my-species.tsx`, couleurs custom) ✅
 - **Déconnexion** : bouton fonctionnel ✅
 
 ### Sections prévues non implémentées ❌
@@ -321,6 +347,8 @@ L'app doit fonctionner **à 100%** sans connexion internet. C'est non-négociabl
 - `lib/i18n.ts` — dictionnaires FR/EN (`translate`, `dateLocale`)
 - `contexts/SettingsContext.tsx` — `useSettings()` → `{ settings, updateSettings, t, locale, fmtTemp, fmtWeight, fmtLength }`
 - **Convention** : tout nouvel écran doit utiliser `t()` pour ses chaînes UI et `fmt*()` pour afficher température/poids/longueur
+- **Convention** : messages et confirmations via `lib/dialogs.ts` (`notify`, `confirmAction`) — `Alert.alert` ne fait
+  **rien** sur le web (react-native-web), ces deux fonctions utilisent `window.alert` / `window.confirm` à la place
 
 ---
 
@@ -336,14 +364,93 @@ Chaque espèce a : `color`, `bgColor`, `code` (2 lettres), `photoUrl` (Wikimedia
 
 Fonctions : `getSpeciesConfig(species)`, `getSpeciesColor(species)`
 
-### Leurres — `lib/lures.ts`
-~80 leurres dans `LURES_CATALOG`, organisés en 8 catégories :
-- Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface
-- Jig, Leurre souple, Mouche, Naturel
+### Leurres — catalogue commun + boîte à leurres (base de données)
+Il n'y a **plus de catalogue de leurres dans le code** (`lib/lures.ts` et `LURES_CATALOG` n'existent plus ;
+la table `lures` de `supabase/lures_migration.sql` n'est lue par aucun écran — dépréciée).
+Les leurres vivent dans Supabase : voir la section **« 🪝 Leurres »** ci-dessous.
 
-Chaque leurre a : `id`, `name`, `brand`, `category`, `color`, `bgColor`, `emoji`, `photoUrl`
+9 catégories (valeurs en français, jamais traduites) dans `LURE_CATEGORIES` (`lib/lureSpecs.ts`) :
+Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface, Jig, Leurre souple, Mouche, Naturel, Autre
 
-Fonctions : `getLureById(id)`, `getLureByName(name)`, `filterLures(query, category)`
+---
+
+## 🪝 Leurres : catalogue commun + boîte à leurres ✅ PHASE 1 IMPLÉMENTÉE
+
+### Trois notions distinctes
+| Notion | Table | Visibilité | Contenu |
+|--------|-------|-----------|---------|
+| **Fiche du catalogue** (le produit : marque + modèle + grosseur + couleur) | `lure_catalog` | commune à tous les utilisateurs connectés | identité, catégorie, profondeur visée, vitesse de traîne, espèces ciblées, conseil, photo de référence |
+| **Leurre de ma boîte** (« je le possède ») | `user_lures` + `catalog_lure_id` | privée | mon nom, ma photo, mes notes |
+| **Photo de référence + empreinte** | `lure_images` | — | ❌ Phase 2 (table pas encore créée) |
+
+- Les prises et les voyages référencent toujours le leurre **par son nom** (`catches.lure`, `trips.lures_selected`)
+  = `user_lures.name`, « mon nom pour ce leurre ». **Le chemin d'enregistrement d'une prise n'a pas changé**
+  (ni `catches`, ni la file hors-ligne). Renommer un leurre ne réécrit pas les prises déjà enregistrées.
+- Catalogue **ouvert** : tout utilisateur connecté ajoute une fiche ; seuls **son créateur et l'administrateur**
+  la modifient. Aucune suppression : l'administrateur masque (`status = 'hidden'`) ou fusionne (`merge_lures`).
+- Garde anti-doublon : `identity_key` (nom sans accents, casse, espaces ni ponctuation) **unique parmi les
+  fiches actives**. Publier un leurre déjà présent réutilise la fiche existante telle quelle.
+
+### Flux utilisateur
+1. **Créer** (Réglages › Mes leurres « + », ou « ＋ Créer un nouveau leurre » dans n'importe quel sélecteur) :
+   photo, marque, **modèle (seul champ obligatoire)**, grosseur, couleur, catégorie, profondeur min–max (pi),
+   vitesse min–max (km/h), espèces ciblées, conseil → la fiche va au catalogue ET le leurre dans ma boîte,
+   en une seule transaction (`publish_lure`). « Déjà au catalogue ? » propose les fiches ressemblantes pendant la saisie.
+2. **Catalogue commun** (`lure-catalog`, depuis Mes leurres) : recherche + catégories → « Ajouter » à ma boîte.
+3. **Détail** (`lure-detail`) : fiche, **Mes résultats** (calculés sur mes prises portant ce nom : espèces,
+   profondeur et vitesse médianes, records, lac le plus productif), modifier, publier un ancien leurre privé, retirer.
+4. Le sélecteur, le formulaire de prise et l'onglet Voyage affichent la ligne de caractéristiques
+   (« 8–15 pi · 3–5 km/h · Doré jaune, Brochet +1 »).
+5. Les leurres créés avant le catalogue restent **privés** jusqu'à « Publier dans le catalogue commun »
+   (leur nom est conservé → les anciennes prises restent associées).
+
+### Hors-ligne
+- Ma boîte est mise en cache **avec les caractéristiques des fiches liées** → choisir un leurre et voir ses
+  caractéristiques fonctionne toujours hors-ligne.
+- **Créer / modifier / publier / ajouter depuis le catalogue demande une connexion** (message explicite sinon).
+  La création hors-ligne viendra avec la file d'attente de la Phase 2.
+- Un échec réseau ne remplace **jamais** la liste en cache (`fetchUserLures` retourne `null`, pas `[]`).
+
+### Sécurité (côté serveur — `supabase/lure_catalog_migration.sql`, résumé dans DATABASE.md)
+- `lure_catalog` : lecture = utilisateurs connectés (fiche masquée : son créateur et l'admin seulement) ;
+  **aucun insert direct** (création uniquement par `publish_lure`) ; update = créateur ou admin, colonnes
+  métier seulement (jamais `created_by`, `status`, `merged_into`) ; aucun delete.
+- `photo_path` = chemin dans notre bucket **public `lure-media`** (`lures/<userId>/…`), jamais une URL externe.
+  Ce bucket (`supabase/lure_media_bucket.sql`) n'accepte un envoi que dans le dossier de l'utilisateur, images de
+  10 Mo au plus. Il est séparé de `catch-media` (photos de prises), qui reste **privé**.
+- `app_admins` : table sans policy (gérée dans le SQL Editor) + `is_admin()`. Volontairement **pas** une colonne
+  de `profiles`, qu'un utilisateur peut modifier lui-même.
+- RPC SECURITY DEFINER : `publish_lure(payload)`, `add_lure_to_box(lure_id)`, `merge_lures(from, into)` (admin).
+
+### Côté client
+- `lib/hooks/useLureBox.ts` — **source unique** de la liste des leurres : magasin au niveau du module
+  (`useSyncExternalStore`), cache d'abord puis réseau, `createLure` / `saveLure` / `removeLure` / `addFromCatalog`,
+  `lureOutcomeNotice()` pour les messages. **Tout écran passe par ce hook** — ne jamais recharger `user_lures` ailleurs.
+- `lib/lureCatalog.ts` — accès Supabase au catalogue (`searchCatalog`, `publishLure`, `addCatalogLureToBox`,
+  `updateCatalogLure`, `getCatalogLure`, `fetchCatchesForLure`, URL des photos).
+- `lib/lureSpecs.ts` — logique **pure** (aucun import React Native) : types `CatalogLure` / `LureDraft`, normalisation
+  identique au SQL (`normalizeLureText` = `lure_norm`), `composeLureName` = `lure_display_name`, conversions pi ↔ m,
+  `formatLureSpecs`, `validateLureDraft`, `computeLureStats`.
+- `lib/lureStorage.ts` — lecture/écriture de `user_lures` + cache AsyncStorage (`user_lures_cache_<userId>`).
+- `components/LurePicker.tsx` — sélecteur ; **il gère lui-même la création** (plus de props `userLures` / `onCreateNew`).
+- `components/LureFormModal.tsx` — formulaire unique (création, fiche que je gère, fiche d'un autre en lecture seule,
+  ancien leurre privé + « Publier »). `components/LureSpecsView.tsx` — caractéristiques en lecture seule.
+- Unités : stockage canonique en **mètres et km/h** ; la profondeur est saisie et affichée en **pieds**.
+- Si le script SQL n'a pas été exécuté, l'app reste utilisable : la boîte se charge avec l'ancienne requête et un
+  nouveau leurre est enregistré comme leurre privé (`catalogAvailable === false`).
+
+> **Prérequis côté Supabase** : `supabase/lure_catalog_migration.sql` (catalogue), `supabase/lure_media_bucket.sql`
+> (bucket public des photos de leurres) et le compte du propriétaire dans `app_admins`. Leur état sur le projet
+> réel est tenu à jour dans « 🛠 Appliquer un changement sur Supabase ».
+
+### Phases suivantes ❌ (pas commencées — chacune démarre après essai de la précédente sur appareil)
+- **Phase 2 — Saisie assistée par photo** : Edge Function `lure-vision` (la clé d'API reste côté serveur),
+  l'IA propose marque / modèle / caractéristiques, l'utilisateur confirme ; table `lure_images` + pgvector ;
+  prise de photos en rafale et file d'attente hors-ligne.
+- **Phase 3 — Reconnaissance par photo** : empreinte de chaque photo de référence, recherche par similarité
+  (ma boîte d'abord, puis le catalogue), bouton « 📷 Identifier » dans le sélecteur.
+- **Phase 4 — Conseils** (optionnel) : vitesse recommandée vs vitesse GPS, suggestions par espèce ciblée.
+- **Phase 5 — Reconnaissance sur l'appareil** (optionnel).
 
 ---
 
@@ -363,15 +470,18 @@ PecheLog/
 │   ├── log-catch.tsx          # ✅ Formulaire de saisie rapide
 │   ├── catch-detail.tsx       # ✅ Détail d'une prise (édition complète)
 │   ├── plan-trip.tsx          # ✅ Planifier un voyage
-│   ├── my-lures.tsx           # ✅ Gestion des leurres personnels
+│   ├── my-lures.tsx           # ✅ Ma boîte à leurres (liste, création, accès au catalogue)
+│   ├── lure-detail.tsx        # ✅ Détail d'un leurre : fiche + « Mes résultats » (NOUVEAU)
+│   ├── lure-catalog.tsx       # ✅ Catalogue commun : recherche + « Ajouter à ma boîte » (NOUVEAU)
 │   ├── my-species.tsx         # ✅ Gestion espèces actives + couleurs marqueurs
 │   ├── login.tsx              # ✅ Écran de login OAuth
 │   ├── modal.tsx              # Route modale générique
 │   ├── auth/callback.tsx      # ✅ Callback OAuth (web)
 │   └── _layout.tsx            # ✅ Layout + AuthProvider + SettingsProvider + SyncManager
 ├── components/
-│   ├── LurePicker.tsx         # ✅ Sélecteur de leurre modal
-│   ├── LureFormModal.tsx      # ✅ Création/édition de leurre (photo incluse)
+│   ├── LurePicker.tsx         # ✅ Sélecteur de leurre modal (gère aussi la création)
+│   ├── LureFormModal.tsx      # ✅ Création/édition de leurre : fiche du catalogue + partie privée
+│   ├── LureSpecsView.tsx      # ✅ Caractéristiques d'une fiche en lecture seule (NOUVEAU)
 │   ├── SpeciesDetailModal.tsx # ✅ Création/édition d'espèce custom
 │   ├── ConnectionBadge.tsx    # ✅ Badge statut réseau
 │   ├── LocationPickerMap.tsx  # ✅ Carte pour choisir un point GPS (+ .web.tsx)
@@ -385,21 +495,26 @@ PecheLog/
 │   ├── i18n.ts                # ✅ Dictionnaires FR/EN + translate() (NOUVEAU)
 │   ├── settingsStorage.ts     # ✅ Préférences unités/langue + conversions (NOUVEAU)
 │   ├── species.ts             # ✅ Catalogue 11 espèces
-│   ├── lures.ts               # ✅ Catalogue ~80 leurres
-│   ├── lureStorage.ts         # ✅ Leurres personnels (Supabase + cache)
+│   ├── lureSpecs.ts           # ✅ Leurres : types, normalisation, unités, validation, stats (pur) (NOUVEAU)
+│   ├── lureCatalog.ts         # ✅ Catalogue commun de leurres (recherche, RPC, photos) (NOUVEAU)
+│   ├── lureStorage.ts         # ✅ Ma boîte : table user_lures + cache (jamais vidé sur échec réseau)
+│   ├── dialogs.ts             # ✅ notify / confirmAction (fonctionnent aussi sur le web) (NOUVEAU)
 │   ├── net.ts                 # ✅ fetchWithTimeout / isOnline / withTimeout (OBLIGATOIRES)
 │   ├── locationSafe.ts        # ✅ getPositionSafe (OBLIGATOIRE, jamais getCurrentPositionAsync brut)
 │   ├── offlineSync.ts         # ✅ File d'attente offline (médias + météo rétroactive)
 │   ├── catchCache.ts          # ✅ Cache AsyncStorage des prises
 │   ├── tripStorage.ts         # ✅ Persistance voyages (AsyncStorage + Supabase)
 │   ├── uploadMedia.ts / uploadLureMedia.ts  # ✅ Upload Supabase Storage
+│   ├── catchMedia.ts          # ✅ Médias de prises : adresses signées du bucket privé (NOUVEAU)
 │   ├── hooks/
 │   │   ├── useLocation.ts     # ✅ GPS + reverse geocoding Nominatim
 │   │   ├── useWeather.ts      # ✅ OpenWeatherMap (EXPO_PUBLIC_OPENWEATHER_API_KEY)
 │   │   ├── useNetworkStatus.ts# ✅ NetInfo
 │   │   ├── useSpeciesColors.ts# ✅ Couleurs custom espèces
 │   │   ├── useActiveSpecies.ts# ✅ Espèces actives de l'utilisateur
-│   │   └── useCustomSpecies.ts# ✅ Espèces personnalisées
+│   │   ├── useCustomSpecies.ts# ✅ Espèces personnalisées
+│   │   ├── useCatchMediaUrls.ts # ✅ Adresse d'affichage de chaque média d'une prise (NOUVEAU)
+│   │   └── useLureBox.ts      # ✅ Boîte à leurres : source unique pour tous les écrans (NOUVEAU)
 │   │   # ❌ NON CRÉÉ : useSonar.ts (matériel requis)
 ├── contexts/
 │   ├── AuthContext.tsx        # ✅ Auth globale avec useAuth()
@@ -455,9 +570,75 @@ units_temp (C|F), units_weight (lb|kg), units_length (in|cm)
 
 ### Autres tables (voir DATABASE.md)
 - `trips` — voyages synchronisés ✅
-- `user_lures` — leurres personnels ✅
+- `user_lures` — ma boîte à leurres (privée) ; `catalog_lure_id` la relie à une fiche du catalogue ✅
+- `lure_catalog` — catalogue commun de leurres (identité, profondeur, vitesse, espèces ciblées) ✅
+- `app_admins` — administrateurs du catalogue (gérée dans le SQL Editor) ✅
+- `lures` — ancienne table de 80 leurres pré-remplis, **dépréciée, lue par aucun écran**
 - `catch_media` — photos/vidéos ✅
 - `maps` / `map_shares` — définies dans DATABASE.md, **pas encore utilisées par le client** (partage à venir)
+
+---
+
+## 🛠 Appliquer un changement sur Supabase (procédure)
+
+Projet Supabase : `qgkwbjnqzhcesxtucrvt`. C'est la **base réelle** de l'utilisateur (ses prises) : il n'existe
+**pas de base d'essai**. L'utilisateur ne veut pas exécuter de SQL à la main : quand une session dispose d'un
+accès (connecteur Supabase, ou jeton d'accès enregistré sur l'environnement), l'assistant applique lui-même
+les scripts — en respectant ces règles, quel que soit l'outil :
+
+1. **Scripts versionnés seulement** : tout changement de schéma est un fichier de `supabase/`, additif et
+   rejouable, déjà poussé sur la branche. Pas de SQL improvisé qui modifie le schéma.
+2. **Essai à blanc d'abord** : exécuter le script dans une transaction **annulée** pour prouver qu'il s'applique
+   au schéma réel. Les scripts portent leur propre `begin; … commit;` : pour l'essai, remplacer le `commit;`
+   final par `rollback;`. Avec un outil de migration qui ouvre sa propre transaction, retirer ces deux lignes.
+3. **Appliquer**, puis **vérifier** par des requêtes en lecture seule (tables, policies, fonctions, droits) et
+   rapporter le résultat tel quel.
+4. **Ne jamais exécuter `supabase/reset_database.sql`** sur ce projet (il détruit toutes les données), ni aucune
+   instruction destructrice (`DROP TABLE`, `TRUNCATE`, `DELETE` / `UPDATE` de masse) sans demande explicite de
+   l'utilisateur dans la conversation.
+5. Ne pas créer, mettre en pause ni supprimer de projet Supabase ; ne pas modifier les réglages d'authentification.
+6. **Secrets** (clés d'API d'IA, etc.) : jamais dans le chat ni dans le dépôt. L'utilisateur les saisit lui-même
+   dans Supabase (Edge Functions › Secrets).
+7. Mettre à jour le tableau ci-dessous après chaque application.
+
+| Script | État sur le projet réel |
+|--------|-------------------------|
+| `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ✅ **appliqué et vérifié** le 22 décembre 2026 ; compte Google du propriétaire ajouté à `app_admins` |
+| `supabase/lure_media_bucket.sql` (bucket public des photos de leurres) | ✅ **appliqué et vérifié** le 22 décembre 2026 (`catch-media` inchangé, toujours privé) |
+| Zones de partage — `shared_zones`, `zone_shares`, RPC (SQL dans DATABASE.md) | ❌ **absent du projet réel**, et pas encore de script versionné dans `supabase/` : la fonctionnalité « Zones » ne peut pas fonctionner tant que ce n'est pas fait |
+
+### Accès et méthode (en place depuis le 22 décembre 2026)
+
+- L'environnement infonuagique **« PecheLog »** détient un jeton d'accès Supabase : un secret réseau pour
+  `api.supabase.com`, ajouté aux requêtes par le réseau de la session (aucune clé dans le dépôt ni dans une
+  variable). Une session lancée sur un autre environnement n'a pas cet accès.
+- SQL par l'API de gestion : `POST https://api.supabase.com/v1/projects/qgkwbjnqzhcesxtucrvt/database/query`,
+  corps `{"query": "…"}`, exécuté par le rôle `postgres`. Pour lire seulement : la même adresse suivie de
+  `/read-only`. Un script à plusieurs instructions retourne le dernier résultat non vide.
+- L'API répond parfois `502` sans raison. Réessayer une **lecture** ; après une **écriture**, relire d'abord
+  l'état (les scripts sont transactionnels et rejouables) plutôt que de la renvoyer à l'aveugle.
+- Essai à blanc complet : après les instructions du script et avant le `rollback;`, jouer les règles comme un
+  vrai utilisateur — `set local role authenticated;` puis
+  `select set_config('request.jwt.claims', '{"sub":"<id>","role":"authenticated"}', true);` font agir `auth.uid()`.
+  Vérifier ensuite, en lecture seule, qu'il ne reste rien.
+- La base est en **PostgreSQL 17**. Le rôle `postgres` peut créer des policies sur `storage.objects` et un bucket
+  par `insert into storage.buckets`. Supprimer une ligne de `storage.objects` par SQL est bloqué (API de stockage seulement).
+- Désigner un compte sans manipuler de courriel : comparer `md5(lower(email))` lu dans `auth.users` à l'empreinte
+  calculée localement.
+- Vérification de bout en bout : l'adresse de l'API du projet (`qgkwbjnqzhcesxtucrvt.supabase.co`) est ouverte sur
+  l'environnement « PecheLog ». Avec la clé publique de `lib/supabase.ts`, un appel **anonyme** à une fonction
+  réservée répond `42501` (elle est connue de l'API et refusée) ; une fonction absente du cache de l'API répond
+  `PGRST202`. Une adresse `…/storage/v1/object/public/<bucket>/…` répond « Object not found » pour un bucket
+  public et « Bucket not found » pour un bucket privé.
+
+### Relevé du projet réel (22 décembre 2026)
+
+- 2 comptes ; l'administrateur du catalogue est le compte Google du propriétaire. Catalogue vide, aucun leurre lié.
+- `catch-media` est **privé** (envoi et lecture limités au dossier `<userId>/…`) et ne contient aucun fichier.
+  Les photos de prises s'affichent par **adresses signées** (voir « 🖼 Photos et vidéos des prises ») : le défaut
+  « `getPublicUrl` sur un bucket privé » est corrigé depuis le 22 décembre 2026, côté client seulement — rien n'a
+  été changé sur Supabase. ⚠️ **À confirmer sur appareil** : aucun fichier n'étant stocké, un vrai envoi suivi
+  d'un affichage n'a pas pu être essayé. **Ne pas** rendre ce bucket public sans demande explicite.
 
 ---
 
@@ -485,14 +666,20 @@ units_temp (C|F), units_weight (lb|kg), units_length (in|cm)
 9. Synchronisation automatique au retour du signal + sync manuelle dans Réglages
 10. Réglages fonctionnels : langue FR/EN (i18n complet), unités °C/°F lb/kg po/cm
 11. Central `lib/types.ts` (types partagés consolidés)
-12. Gestion leurres personnels + espèces custom (couleurs, actives/inactives)
+12. Gestion leurres personnels + espèces custom (couleurs, actives/inactives) — leurres refondus au point 15
 13. **Partage de cartes par zones** — dessin de polygone nommé, code d'invitation, prises de la
     zone visibles par les destinataires, bascule ma carte / zones reçues (natif + web).
     ⚠️ SQL de DATABASE.md (`shared_zones`, `zone_shares`, RPC) à exécuter dans Supabase.
+14. **Partage d'une prise** — carte visuelle + texte, GPS exclu par défaut.
+15. **Catalogue commun de leurres — Phase 1** — fiche partagée (profondeur, vitesse, espèces ciblées),
+    boîte à leurres liée au catalogue, détail avec « Mes résultats », recherche dans le catalogue.
+    Scripts Supabase : voir leur état dans « 🛠 Appliquer un changement sur Supabase ».
 
 ### ❌ Pas encore commencé (et pourquoi)
-14. Sonar Bluetooth (Deeper PRO+) — nécessite `react-native-ble-plx` (non installé), un dev build EAS et le matériel pour tester
-15. Couche bathymétrique (MELCC) — nécessite les données GeoJSON externes
-16. Cartes hors-ligne (tuiles téléchargées) — non supporté nativement par react-native-maps
-17. WatermelonDB — installé mais non activé ; le cache AsyncStorage couvre les besoins actuels
-18. Publication EAS + soumission stores
+16. Leurres — Phase 2 (saisie assistée par photo, IA) et Phase 3 (reconnaissance par photo) — voir « 🪝 Leurres » ;
+    chaque phase attend l'essai de la précédente sur appareil et demande une clé d'API côté serveur
+17. Sonar Bluetooth (Deeper PRO+) — nécessite `react-native-ble-plx` (non installé), un dev build EAS et le matériel pour tester
+18. Couche bathymétrique (MELCC) — nécessite les données GeoJSON externes
+19. Cartes hors-ligne (tuiles téléchargées) — non supporté nativement par react-native-maps
+20. WatermelonDB — installé mais non activé ; le cache AsyncStorage couvre les besoins actuels
+21. Publication EAS + soumission stores

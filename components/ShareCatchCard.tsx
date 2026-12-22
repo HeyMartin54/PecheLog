@@ -16,7 +16,7 @@ import {
 
 type Props = {
   catch_: ShareableCatch;
-  /** Première photo de la prise (URL publique ou URI locale), si disponible. */
+  /** Première photo de la prise (adresse signée du bucket privé, ou URI locale), si disponible. */
   photoUri: string | null;
   includeCoords: boolean;
 };

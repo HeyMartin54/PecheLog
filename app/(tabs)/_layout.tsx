@@ -44,6 +44,11 @@ export default function TabLayout() {
 
   useEffect(() => {
     if (!initializing && !session) {
+      // Utilisateur déjà connu, mais état du réseau pas encore reçu (null au montage) :
+      // attendre de le connaître avant de renvoyer au login. Sans cette attente, l'entrée
+      // en mode hors-ligne depuis l'écran de login repartait aussitôt vers le login
+      // (boucle de redirections → écran d'erreur).
+      if (isConnected === null && cachedUserId !== null) return;
       // Hors-ligne avec un userId connu → accès en lecture seule au cache, pas de redirect
       const hasOfflineAccess = isConnected === false && cachedUserId !== null;
       if (!hasOfflineAccess) {

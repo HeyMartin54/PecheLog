@@ -19,7 +19,8 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { loadCatchesCache } from '@/lib/catchCache';
 import { getPositionSafe } from '@/lib/locationSafe';
-import { loadLuresWithCache, type UserLure } from '@/lib/lureStorage';
+import { formatLureSpecs } from '@/lib/lureSpecs';
+import { useLureBox } from '@/lib/hooks/useLureBox';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { reverseGeocodeLakeName } from '@/lib/hooks/useLocation';
 import { fetchWithTimeout, isOnline, withTimeout } from '@/lib/net';
@@ -156,7 +157,8 @@ export default function TripScreen() {
   const [tripCatchCount, setTripCatchCount] = useState<number | null>(null);
   const [quickSpecies, setQuickSpecies] = useState<string | null>(null);
   const [quickLure, setQuickLure] = useState<string | null>(null);
-  const [userLures, setUserLures] = useState<UserLure[]>([]);
+  // Ma boîte à leurres (cache hors-ligne) : sert à rappeler les caractéristiques du leurre choisi.
+  const { lures: boxLures, refresh: refreshLures } = useLureBox();
   const [showLurePickerForQuick, setShowLurePickerForQuick] = useState(false);
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -201,10 +203,15 @@ export default function TripScreen() {
         }
       };
       refresh();
-      if (user?.id) loadLuresWithCache(user.id).then(setUserLures);
+      void refreshLures();
       return () => { mounted = false; };
-    }, [user?.id, cachedUserId, isConnected]),
+    }, [user?.id, cachedUserId, isConnected, refreshLures]),
   );
+
+  // Caractéristiques du leurre de la prise rapide : « 8–15 pi · 3–5 km/h · Doré jaune »
+  const quickLureSpecs = quickLure
+    ? formatLureSpecs(boxLures.find((l) => l.name === quickLure)?.catalog, t)
+    : null;
 
   // ── Démarrage rapide : voyage créé immédiatement, lac résolu en arrière-plan ─
   const handleQuickStartTrip = async () => {
@@ -427,6 +434,7 @@ export default function TripScreen() {
           ending={ending}
           quickSpecies={quickSpecies}
           quickLure={quickLure}
+          quickLureSpecs={quickLureSpecs}
           onSelectSpecies={setQuickSpecies}
           onSelectLure={setQuickLure}
           onOpenLurePicker={() => setShowLurePickerForQuick(true)}
@@ -493,12 +501,11 @@ export default function TripScreen() {
         )}
       </View>
     </ScrollView>
+    {/* Le sélecteur gère « Créer un nouveau leurre » : le leurre créé devient le leurre rapide. */}
     <LurePicker
       visible={showLurePickerForQuick}
       selectedLureName={quickLure}
-      userLures={userLures}
       onSelect={(lure) => { setQuickLure(lure.name); setShowLurePickerForQuick(false); }}
-      onCreateNew={() => setShowLurePickerForQuick(false)}
       onClose={() => setShowLurePickerForQuick(false)}
     />
     </>
@@ -514,6 +521,7 @@ function ActiveTripView({
   ending,
   quickSpecies,
   quickLure,
+  quickLureSpecs,
   onSelectSpecies,
   onSelectLure,
   onOpenLurePicker,
@@ -528,6 +536,8 @@ function ActiveTripView({
   ending: boolean;
   quickSpecies: string | null;
   quickLure: string | null;
+  /** Caractéristiques du leurre rapide (profondeur · vitesse · espèces), si connues. */
+  quickLureSpecs: string | null;
   onSelectSpecies: (s: string) => void;
   onSelectLure: (l: string) => void;
   onOpenLurePicker: () => void;
@@ -544,6 +554,13 @@ function ActiveTripView({
   const speciesList = tripSpecies.length > 0
     ? tripSpecies
     : Object.keys(SPECIES_CONFIG).filter((s) => s !== 'Site prometteur');
+
+  // Leurres proposés : ceux du voyage, plus le leurre choisi par « Autre » s'il
+  // n'en fait pas partie (sinon le choix resterait invisible).
+  const quickLureChoices =
+    quickLure && !trip.luresSelected.includes(quickLure)
+      ? [...trip.luresSelected, quickLure]
+      : trip.luresSelected;
 
   return (
     <View>
@@ -628,7 +645,7 @@ function ActiveTripView({
 
         <Text style={[styles.quickSelectLabel, { marginTop: spacing.md }]}>{t('trip.lure')}</Text>
         <View style={styles.chipRow}>
-          {trip.luresSelected.map((name) => {
+          {quickLureChoices.map((name) => {
             const isSelected = quickLure === name;
             return (
               <TouchableOpacity
@@ -647,6 +664,7 @@ function ActiveTripView({
             <Text style={[styles.chipText, { color: colors.accent }]}>{t('common.other')}</Text>
           </TouchableOpacity>
         </View>
+        {!!quickLureSpecs && <Text style={styles.quickLureSpecs}>{quickLureSpecs}</Text>}
       </InfoCard>
 
       <View style={styles.quickCatchRow}>
@@ -1017,6 +1035,11 @@ const styles = StyleSheet.create({
     ...typography.caption,
     color: colors.accent,
     marginBottom: spacing.sm,
+  },
+  quickLureSpecs: {
+    fontSize: 12,
+    color: colors.accent,
+    marginTop: spacing.sm,
   },
 
   // End trip

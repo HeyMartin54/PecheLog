@@ -21,7 +21,6 @@ import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 
 import LocationPickerMap from '@/components/LocationPickerMap';
-import LureFormModal from '@/components/LureFormModal';
 import LurePicker from '@/components/LurePicker';
 import ShareCatchCard from '@/components/ShareCatchCard';
 import { buildCatchShareMessage, shareCatchText } from '@/lib/shareCatch';
@@ -29,16 +28,11 @@ import { fetchWithTimeout } from '@/lib/net';
 import { supabase } from '@/lib/supabase';
 import { uploadMediaFile } from '@/lib/uploadMedia';
 import { loadCatchesCache } from '@/lib/catchCache';
+import { useCatchMediaUrls } from '@/lib/hooks/useCatchMediaUrls';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { displayLength, displayWeight, storeLength, storeWeight } from '@/lib/settingsStorage';
-import {
-  createUserLure,
-  loadLuresWithCache,
-  setCachedLures,
-  type UserLure,
-} from '@/lib/lureStorage';
 
 import type { CatchMedia, SizeCategory } from '@/lib/types';
 
@@ -195,6 +189,9 @@ export default function CatchDetailScreen() {
   const [weightLbs, setWeightLbs] = useState('');
   const [lengthInches, setLengthInches] = useState('');
   const [mediaItems, setMediaItems] = useState<CatchMedia[]>([]);
+  // Le bucket `catch-media` est privé : les médias envoyés s'affichent par des
+  // adresses signées (jamais `getPublicUrl`). Donne l'adresse à passer à <Image>.
+  const mediaUri = useCatchMediaUrls(mediaItems, isConnected);
   const [newMedia, setNewMedia] = useState<{ uri: string; type: 'photo' | 'video' }[]>([]);
   const [notes, setNotes] = useState('');
   const [latitude, setLatitude] = useState<number | null>(null);
@@ -202,8 +199,6 @@ export default function CatchDetailScreen() {
   const [showLocationPicker, setShowLocationPicker] = useState(false);
   const [pickerCoord, setPickerCoord] = useState<{ latitude: number; longitude: number } | null>(null);
   const [showLurePicker, setShowLurePicker] = useState(false);
-  const [showLureForm, setShowLureForm] = useState(false);
-  const [userLures, setUserLures] = useState<UserLure[]>([]);
 
   // Date/heure éditable + météo associée
   const [editDateTime, setEditDateTime] = useState<Date>(() => new Date());
@@ -221,11 +216,6 @@ export default function CatchDetailScreen() {
     if (!id) return;
     loadCatch();
   }, [id, isConnected]);
-
-  useEffect(() => {
-    if (!user?.id) return;
-    loadLuresWithCache(user.id).then(setUserLures);
-  }, [user?.id]);
 
   // Arrivée depuis « Dupliquer » : ouvrir directement en mode édition (une seule fois)
   useEffect(() => {
@@ -564,14 +554,9 @@ export default function CatchDetailScreen() {
   }
 
   // Première photo de la prise, pour la carte visuelle de partage
-  const sharePhotoUri = (() => {
-    const photo = mediaItems.find((m) => m.media_type === 'photo');
-    if (!photo) return null;
-    if (photo.uploaded) {
-      return supabase.storage.from('catch-media').getPublicUrl(photo.storage_path).data.publicUrl;
-    }
-    return photo.local_uri;
-  })();
+  // (adresse signée si elle est envoyée, sinon son fichier local).
+  const sharePhoto = mediaItems.find((m) => m.media_type === 'photo');
+  const sharePhotoUri = sharePhoto ? mediaUri(sharePhoto, 'full') : null;
 
   async function handleShareText() {
     if (!catch_) return;
@@ -896,9 +881,8 @@ export default function CatchDetailScreen() {
           {(mediaItems.length > 0 || newMedia.length > 0 || editing) && (
             <View style={styles.mediaThumbnailRow}>
               {mediaItems.map((item) => {
-                const uri = item.uploaded
-                  ? supabase.storage.from('catch-media').getPublicUrl(item.thumbnail_path ?? item.storage_path).data.publicUrl
-                  : item.local_uri ?? undefined;
+                // null = rien à afficher (hors-ligne sans fichier local, vidéo sans vignette…)
+                const uri = mediaUri(item, 'thumbnail');
                 return (
                   <View key={item.id} style={styles.mediaThumbnail}>
                     {uri ? (
@@ -953,28 +937,12 @@ export default function CatchDetailScreen() {
           ) : (
             <InfoRow label={t('map.lure')} value={catch_.lure ?? '—'} />
           )}
+          {/* Le sélecteur lit la boîte à leurres et gère « Créer un nouveau leurre ». */}
           <LurePicker
             visible={showLurePicker}
             selectedLureName={lure || null}
-            userLures={userLures}
             onSelect={(l) => { setLure(l.name); setShowLurePicker(false); }}
-            onCreateNew={() => { setShowLurePicker(false); setShowLureForm(true); }}
             onClose={() => setShowLurePicker(false)}
-          />
-          <LureFormModal
-            visible={showLureForm}
-            onSave={async (data) => {
-              if (!user?.id) return;
-              setShowLureForm(false);
-              const created = await createUserLure(user.id, data);
-              if (created) {
-                const updated = [...userLures, created].sort((a, b) => a.name.localeCompare(b.name));
-                setUserLures(updated);
-                await setCachedLures(user.id, updated);
-                setLure(created.name);
-              }
-            }}
-            onClose={() => setShowLureForm(false)}
           />
           <EditableRow
             label={t('detail.depthFt')}
