@@ -87,7 +87,7 @@ Le pêcheur est sur l'eau, potentiellement en train de gérer un poisson. La sai
 - **Météo = celle du MOMENT de la prise** (`lib/catchWeather.ts`) : prise de moins d'une heure → météo actuelle (OpenWeatherMap) ; prise plus ancienne → météo historique de cette heure-là (Open-Meteo, `lib/weatherHistory.ts`) ou **rien**. Jamais la météo d'un autre moment. Une prise enregistrée sans météo est complétée plus tard par la synchronisation ✅
 - Après l'enregistrement, le formulaire revient à l'écran d'où il a été ouvert (`router.back()`), sans recréer les onglets
 - Un double appui sur « Enregistrer » ne crée qu'une prise (garde synchrone `savingRef`)
-- Sans position GPS, la prise peut être placée à la main sur la carte.
+- Sans position GPS, la prise peut être placée à la main sur la carte. Si la recherche d'ouverture n'aboutit pas (GPS « froid », sans réseau), le formulaire continue d'écouter : la position est appliquée dès qu'elle arrive.
 
 ### Préconfiguration depuis Voyage
 - Le dernier espèce/leurre utilisé est sauvegardé via `saveLastCatchSettings()` dans `tripStorage.ts`
@@ -287,9 +287,10 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 | `lib/supabase.ts` | `supabaseFetch` : timeout sur chaque requête + refus local des requêtes de données sans session ; `readStoredAuthUser()` (identité locale, sans réseau) |
 | `lib/uuid.ts` | UUID créé sur l'appareil = clé primaire de la prise |
 | `lib/offlineQueue.ts` | File d'attente : chaque modification relit et réécrit sous verrou ; migration de l'ancien format ; médias locaux |
-| `lib/offlineSync.ts` | Un passage de synchro : TOUTES les prises d'abord (une photo en échec ne retient jamais une prise) → suppressions demandées → médias (le moins récemment tenté d'abord) → météo manquante (liste conservée sur l'appareil). Erreur réseau = arrêt, on réessaiera. Refus du serveur = élément « bloqué », conservé et visible dans Réglages |
+| `lib/offlineSync.ts` | Un passage de synchro : TOUTES les prises d'abord (une photo en échec ne retient jamais une prise) → suppressions demandées → médias (le moins récemment tenté d'abord) → météo manquante (liste conservée sur l'appareil, jamais abandonnée pour une panne, oubliée après 30 jours). Erreur réseau = arrêt, on réessaiera. Refus du serveur = élément « bloqué », conservé et visible dans Réglages. Le résultat dit aussi ce qui reste de travail secondaire (`weatherLeft`, `deletionsLeft`) |
+| `lib/deletedPending.ts`, `lib/storedList.ts` | Prises en attente supprimées par l'utilisateur : suppression toujours notée, rejouée sur le serveur, et écartée des réponses du serveur d'ici là (la prise ne « revient » pas) |
 | `lib/weatherHistory.ts`, `lib/catchWeather.ts` | Météo d'une prise : celle de son moment, ou rien (formulaires + synchronisation) |
-| `lib/syncEngine.ts` | Déclencheurs : changement réseau, retour au premier plan, ajout à la file, session disponible, réessais 15 s → 5 min |
+| `lib/syncEngine.ts` | Déclencheurs : changement réseau, retour au premier plan, ajout à la file, suppression d'une prise en attente, voyage dont l'envoi a échoué, session disponible, réessais 15 s → 5 min. Un passage = les prises, PUIS les voyages (à chaque passage), puis la relecture de la liste. Tant qu'il reste du travail secondaire (météo, suppressions, voyages), une séquence de réessais est accordée |
 | `lib/catchStore.ts` | Source unique des prises (cache serveur + file d'attente), rafraîchie en arrière-plan |
 | `lib/catchCache.ts` | Cache AsyncStorage des prises (`catches_cache_{userId}`), découpé en blocs (une ligne AsyncStorage est limitée en taille sur Android) |
 | `lib/tripStorage.ts`, `lib/lureStorage.ts` | Voyages (par compte) et leurres : lecture locale, envoi différé |
@@ -311,12 +312,15 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 - **Blob + FormData** : inutilisable sur React Native. L'envoi de fichiers passe par `expo-file-system` (`lib/uploadMedia.ts`).
 - **Données de formulaire ≠ colonnes** : ne jamais passer un objet de formulaire tel quel à `insert()` / `update()`. Une clé inconnue fait refuser toute la requête (c'est ce qui empêchait de créer un leurre en ligne depuis le formulaire de prise). Les fonctions de `lib/` choisissent les colonnes une à une.
 - **Jour UTC ≠ jour local** : `toISOString().slice(0, 10)` donne le jour UTC, et `new Date('AAAA-MM-JJ')` est minuit UTC (la veille au Québec). Passer par `lib/statsMath.ts` / `lib/mapClusters.ts`.
-- **Sélecteur de date Android** : à l'annulation, `onChange` reçoit quand même une date. Tester `event.type === 'dismissed'`.
+- **Sélecteur de date Android** : ne pas afficher `<DateTimePicker>` sur Android. Le composant rouvre le dialogue natif à chaque nouveau rendu de l'écran (le jour en cours de choix est effacé) et remet son résultat à la fonction d'un rendu périmé. Passer par `lib/androidDateTimePicker.ts` (`pickAndroid`, `pickAndroidDateTime` : `null` si le dialogue est annulé ; `dismissAndroidPickers()` quand l'écran disparaît). iOS garde le composant.
+- **Marqueurs de carte sur Android** (nouvelle architecture) : une vue custom de marqueur est dessinée dans une image de 100 × 100 pixels, quelle que soit sa taille → sa racine doit mesurer `100 / PixelRatio.get()` (`androidMarkerBox`, `components/MarkerIconFactory.tsx`), sinon elle est rognée et décalée. Une IMAGE de marqueur est dessinée pixel pour pixel → la capturer à la taille réelle de la vue (pas de `width` / `height` sur Android).
+- **Naviguer après une attente** : avant `router.back()` ou `router.push()` qui suit un `await`, vérifier que l'écran est toujours au premier plan (`navigation.isFocused()`), sinon c'est un AUTRE écran qui est fermé.
+- **Minuteurs en arrière-plan (Android)** : `setTimeout` ne se déclenche pas tant que l'app n'est pas au premier plan. Le moteur de synchro lance alors son passage sans minuteur ; un processus gelé ou tué par Android ne synchronise pas (le retour au premier plan le fait).
 - **Double appui** : l'état React n'est visible qu'au rendu suivant. Toute action qui crée une donnée (prise, voyage, leurre) est protégée par une référence synchrone (`useRef`).
 - **Retour Android sur l'accueil** : l'écran de login est sous les onglets ; l'accueil intercepte « retour » pour quitter l'app.
 
 ### Tests
-- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, unités, météo d'une prise, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écran de carte natif et formulaire de prise. La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
+- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, unités, météo d'une prise, GPS, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écrans natifs (carte, formulaire de prise, détail d'une prise, prise rapide). La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
 - `e2e/` — scénario navigateur contre un faux serveur Supabase : en ligne → serveur injoignable → redémarrage → retour du réseau (voir l'en-tête de `e2e/offline-scenario.mjs`).
 
 ### Non implémenté ❌
@@ -424,7 +428,7 @@ PecheLog/
 │   ├── lures.ts               # ✅ Catalogue ~80 leurres
 │   ├── lureStorage.ts         # ✅ Leurres personnels (Supabase + cache)
 │   ├── net.ts                 # ✅ fetchWithTimeout / isOnline / mayReachNetwork / withTimeout (OBLIGATOIRES)
-│   ├── locationSafe.ts        # ✅ getPositionSafe (OBLIGATOIRE, jamais getCurrentPositionAsync brut)
+│   ├── locationSafe.ts        # ✅ getPositionSafe (OBLIGATOIRE, jamais getCurrentPositionAsync brut) ; watchFirstPosition (position qui arrive après la recherche)
 │   ├── uuid.ts                # ✅ UUID créé sur l'appareil (clé primaire des prises)
 │   ├── offlineQueue.ts        # ✅ File d'attente des prises (verrou, médias locaux)
 │   ├── offlineSync.ts         # ✅ Envoi de la file vers Supabase (idempotent)
@@ -433,6 +437,8 @@ PecheLog/
 │   ├── catchCache.ts          # ✅ Cache AsyncStorage des prises
 │   ├── tripStorage.ts         # ✅ Voyages : lecture locale, envoi différé
 │   ├── uploadMedia.ts / uploadLureMedia.ts  # ✅ Envoi vers Supabase Storage (natif en flux) ; photo d'un leurre attachée après sa création
+│   ├── deletedPending.ts / storedList.ts  # ✅ Suppressions de prises en attente à rejouer sur le serveur
+│   ├── androidDateTimePicker.ts  # ✅ Dialogues de date / d'heure Android ouverts par un appel (OBLIGATOIRE sur Android)
 │   ├── weatherHistory.ts      # ✅ Météo historique d'un instant (Open-Meteo)
 │   ├── catchWeather.ts        # ✅ Météo d'une prise : actuelle si récente, sinon historique, sinon rien
 │   ├── mapClusters.ts         # ✅ Regroupement des marqueurs, cadrages, filtres de dates (commun natif/web)

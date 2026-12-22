@@ -125,55 +125,126 @@ carte native, saisie d'une prise, voyages / réglages / leurres), chacun suivi d
 vérificateur chargé de RÉFUTER ses constats, tests temporaires à l'appui.
 
 Résultat : 24 constats (21 distincts), **23 confirmés, 1 incertain, aucun réfuté, aucun de
-gravité haute**. Aucun n'empêche les quatre exigences avec l'app au premier plan ;
-plusieurs se verraient sur le terrain (R-C1, R-C2, R-M1, R-S5).
+gravité haute**. Aucun n'empêchait les quatre exigences avec l'app au premier plan ;
+plusieurs se voyaient sur le terrain (R-C1, R-C2, R-M1, R-S5).
 
-**Aucune de ces corrections n'est dans l'APK `662669be`.** État au moment d'écrire ces
-lignes : corrections EN COURS, en quatre lots, chacun sur une branche locale
-`review-fix/<lot>` (non poussée : elle disparaît avec le conteneur de travail) ; à
-reporter sur la branche de travail une fois vérifiées. « Origine » : R = régression (cela
-marchait dans l'APK d'origine `e6bf32f`), I = correction incomplète de la deuxième revue,
-A = antérieur au chantier de la deuxième revue.
+**Corrigés et poussés** : commits `2584f83` à `09f7ca8` (29 commits). **Aucune de ces
+corrections n'est dans l'APK `662669be`.** Chaque lot a été écrit par un agent, puis
+contre-vérifié par un second chargé de le prendre en défaut : 20 correctifs jugés
+solides, 3 incomplets, 1 défectueux, tous repris dans les commits « suites de la
+contre-vérification ». Rien n'a été vérifié sur un appareil.
 
-| # | Constat | Gravité | Origine | Lot |
-|---|---|---|---|---|
-| R-S1 | File : un élément « prise envoyée, plus rien à envoyer » (app tuée juste après la dernière photo) n'est jamais retiré → « 1 restant » permanent, réessais sans fin | faible | R | `sync` |
-| R-S2 | Météo à compléter : abandonnée après 8 échecs, y compris de simples coupures réseau | moyenne | I | `sync` |
-| R-S3 | Prise en attente supprimée : aucun passage demandé, suppression serveur non réessayée, envoi « en vol » non noté → la prise peut revenir | faible | I | `sync` |
-| R-S4 | Voyages et leurres modifiés hors-ligne : non renvoyés par les réessais du moteur (seulement au prochain changement de réseau / retour au premier plan) | faible | A | `sync` |
-| R-S5 | Android : aucun passage ne DÉMARRE tant que l'app est en arrière-plan ou l'écran verrouillé (minuteurs JS suspendus) ; il part au retour au premier plan | moyenne | A | `sync` (atténuation) |
-| R-S6 | Météo historique d'une prise vieille de 16 à 17 jours : période demandée trop courte → « pas de donnée » définitif | faible | A | `sync` |
-| R-T1 | Voyages d'une installation utilisée avec deux comptes : une ligne de l'autre compte fait refuser TOUT l'envoi des voyages | faible | I | `trips-lures` |
-| R-T2 | Voyage laissé « en cours » sur le serveur par un ancien build : redevient le voyage actif quand le voyage courant est terminé | faible | A | `trips-lures` |
-| R-T3 | Une lecture du serveur commencée avant un changement local de voyage peut l'écraser | faible | A | `trips-lures` |
-| R-L1 | « Mes leurres » : « Sauvegarder » reste sans effet tant qu'un envoi précédent est en cours | faible | R | `trips-lures` |
-| R-C1 | GPS : la recherche abandonne après ~17 s et une position arrivée ensuite est ignorée (GPS « froid », sans réseau) | moyenne | A | `catch-screens` |
-| R-C2 | Détail d'une prise : ses photos disparaissent dès que la prise est synchronisée, jusqu'à la fin de l'envoi ET la réouverture de l'écran ; une photo refusée n'est jamais montrée | moyenne | A | `catch-screens` |
-| R-C3 | Android : les dialogues de date et d'heure sont remis à leur valeur de départ par tout nouveau rendu de l'écran | faible | A | `catch-screens` |
-| R-C4 | `router.back()` après une attente, sans vérifier que l'écran est toujours au premier plan | faible | A | `catch-screens` |
-| R-C5 | Météo d'un autre moment conservée quand l'heure est ramenée à « maintenant » et que la recherche échoue | faible | I | `catch-screens` |
-| R-C6 | Détail : profondeur saisie avec une virgule tronquée (12,5 → 12) | faible | A | `catch-screens` |
-| R-M1 | Android : pastilles de groupe dessinées à 52 pixels PHYSIQUES (un tiers de la taille voulue) | moyenne | A | `map` |
-| R-M2 | Android (nouvelle architecture) : épingles en vue personnalisée dessinées dans une image de 100 × 100 px → rognées et décalées sur écran dense | faible | A | `map` |
-| R-M3 | (incertain) Groupe impossible à ouvrir si la carte refuse de zoomer autant que demandé | faible | I | `map` |
-| R-M4 | Android : calendrier du filtre de dates réinitialisé par tout nouveau rendu | faible | A | `map` |
-| R-M5 | « Ma position » dézoome un peu plus à chaque appui | faible | R | `map` |
+« Origine » : R = régression (cela marchait dans l'APK d'origine `e6bf32f`), I = correction
+incomplète de la deuxième revue, A = antérieur au chantier de la deuxième revue.
 
-Module commun déjà livré (commit `1c48f79`) : `lib/androidDateTimePicker.ts` — dialogues
-de date et d'heure d'Android ouverts par un appel (R-C3, R-M4).
+| # | Constat | Gravité | Origine | État | Commits |
+|---|---|---|---|---|---|
+| R-S1 | File : un élément « prise envoyée, plus rien à envoyer » (app tuée juste après la dernière photo) n'était jamais retiré → « 1 restant » permanent, réessais sans fin | faible | R | Corrigé (test) | `79db3a7`, `f25905a` |
+| R-S2 | Météo à compléter : abandonnée après 8 échecs, y compris de simples coupures réseau | moyenne | I | Corrigé (test) : jamais abandonnée pour une panne ; oubliée après 30 jours | `8ca2211`, `8c90995` |
+| R-S3 | Prise en attente supprimée : aucun passage demandé, suppression serveur non réessayée, envoi « en vol » non noté → la prise pouvait revenir | faible | I | Corrigé (test) | `d326798`, `f25905a` |
+| R-S4 | Voyages et leurres modifiés hors-ligne : non renvoyés par les réessais du moteur | faible | A | Corrigé pour les VOYAGES (test). Leurres et unités : non (voir plus bas) | `d5bcc0e`, `8c90995`, `f25905a` |
+| R-S5 | Android : aucun passage ne DÉMARRE tant que l'app est en arrière-plan (minuteurs JS suspendus) | moyenne | A | Atténué : le passage part sans minuteur quand l'app n'est pas au premier plan. Un processus gelé ou tué par Android ne synchronise pas ; le retour au premier plan le fait | `850ed9a` |
+| R-S6 | Météo historique d'une prise vieille de 16 à 17 jours : période demandée trop courte | faible | A | Corrigé (test) | `2584f83` |
+| R-T1 | Voyages d'une installation utilisée avec deux comptes : une ligne de l'autre compte faisait refuser TOUT l'envoi | faible | I | Corrigé (test, refus du serveur modélisé) : envoi un par un ; un voyage n'est retiré de l'appareil que sur preuve (23505) | `f6f485a`, `73ae1f3` |
+| R-T2 | Voyage laissé « en cours » sur le serveur par un ancien build : redevenait le voyage actif | faible | A | Corrigé (test) : les voyages se suivent, un seul peut rester en cours | `ce50b13` |
+| R-T3 | Une lecture du serveur commencée avant un changement local de voyage pouvait l'écraser | faible | A | Corrigé (test) ; une seule réconciliation à la fois | `1b6278c`, `73ae1f3` |
+| R-L1 | « Mes leurres » : « Sauvegarder » sans effet tant qu'un envoi précédent est en cours | faible | R | **NON corrigé ici** : la fusion réécrit ce formulaire (voir la note de portage) | — |
+| R-C1 | GPS : la recherche abandonnait après ~17 s et une position arrivée ensuite était ignorée | moyenne | A | Corrigé (test) : le formulaire continue d'écouter | `e130c44` |
+| R-C2 | Détail d'une prise : ses photos disparaissaient dès que la prise était synchronisée ; une photo refusée n'était jamais montrée | moyenne | A | Corrigé (test) : la vignette locale reste jusqu'à l'arrivée de la version du serveur | `007b236`, `09f7ca8` |
+| R-C3 | Android : dialogues de date et d'heure remis à leur valeur de départ par tout nouveau rendu | faible | A | Corrigé (test du côté JS) : dialogues ouverts par un appel | `937068d`, `285c04b`, `8236358` |
+| R-C4 | `router.back()` après une attente, sans vérifier que l'écran est toujours au premier plan | faible | A | Corrigé (test) | `7f5e219`, `d525878`, `09f7ca8` |
+| R-C5 | Météo d'un autre moment ou d'un autre lieu conservée quand la nouvelle recherche échoue | faible | I | Corrigé (test) ; comparaison à la minute | `7019bcd`, `83803e5`, `09f7ca8` |
+| R-C6 | Détail : profondeur saisie avec une virgule tronquée | faible | A | Corrigé (test) | `6bfddf4` |
+| R-M1 | Android : pastilles de groupe dessinées à 52 pixels PHYSIQUES (un tiers de la taille voulue) | moyenne | A | Corrigé (test des options de capture ; rendu à constater sur téléphone) | `85061a3` |
+| R-M2 | Android (nouvelle architecture) : épingles en vue personnalisée dessinées dans une image de 100 × 100 px → rognées et décalées | faible | A | Corrigé (test des tailles ; rendu à constater sur téléphone) : vue ajustée au carré de 100 px, par défaut | `a086dc5`, `8aedf39` |
+| R-M3 | (incertain) Groupe impossible à ouvrir si la carte refuse de zoomer autant que demandé | faible | I | Durci (test) : au second appui, ses prises défilent dans la fiche | `ad3af04`, `8aedf39` |
+| R-M4 | Android : calendrier du filtre de dates réinitialisé par tout nouveau rendu | faible | A | Corrigé (test) | `ab2b3c0` |
+| R-M5 | « Ma position » dézoomait un peu plus à chaque appui | faible | R | Corrigé (test) | `c3ba769` |
 
-Décision laissée à l'utilisateur (R-S5) : une vraie synchronisation en arrière-plan
-(téléphone en poche, app fermée) demande une tâche de fond native
-(`expo-background-task`), donc un module natif de plus et des essais sur appareil.
+Nouveaux modules : `lib/androidDateTimePicker.ts` (dialogues de date et d'heure d'Android
+ouverts par un appel), `lib/deletedPending.ts` (suppressions à rejouer sur le serveur),
+`lib/storedList.ts` (petite liste persistée). Nouveautés notables : `watchFirstPosition`
+(`lib/locationSafe.ts`), `markerSettings` (`components/MarkerIconFactory.tsx`), champs
+`weatherLeft` / `deletionsLeft` du résultat d'un passage et `tripsPending` du résultat du
+moteur, faux serveur de test avec propriété des lignes (`ownerColumn`) et réponse retenue
+(`onResponse`).
+
+### Carte Android : ce qui a été décidé sans appareil
+
+- **Pastilles de groupe** : capturées à la taille réelle de la vue (elles étaient réduites
+  à 52 px). Elles seront donc environ trois fois plus grandes qu'avant : c'est la taille
+  prévue à l'origine.
+- **Épingle d'une prise** : par défaut, la vue personnalisée d'origine, dessinée dans un
+  carré de 100 pixels (plus rien de coupé, pointe sur la position, taille d'origine
+  jusqu'à une densité d'écran d'environ 3,2 ; un peu plus petite au-delà). Le dessin par
+  une IMAGE (taille exacte partout) existe et est testé, mais reste désactivé :
+  `markerSettings.androidPinsAsImages` dans `components/MarkerIconFactory.tsx`. À
+  n'activer qu'après essai : la carte montre un instant son épingle par défaut la
+  première fois qu'une couleur apparaît.
+
+### Remarques des contre-vérifications laissées telles quelles (toutes mineures)
+
+- Leurres créés hors-ligne et unités changées hors-ligne : pas renvoyés par le moteur
+  (les leurres partent à l'ouverture d'un écran qui les liste ; les unités au lancement
+  suivant). Volontairement non branché : la couche leurres change avec la fusion.
+- Voyage, prise rapide : la fraîcheur d'une position est comparée à l'heure du GPS, pas à
+  l'horloge du téléphone (sans effet si l'horloge est à l'heure).
+- « Ma position » alors que la carte n'a encore rapporté aucune région : un léger zoom au
+  second appui (ne s'accumule pas).
+- Carte : chaque pastille de groupe distincte reste en mémoire pour la session (150 à
+  265 Ko selon l'écran). À surveiller avec plusieurs centaines de prises.
+- Android : la première fois qu'une image de pastille est décodée, la carte montre un
+  instant son épingle par défaut (désormais à la teinte de l'espèce, plus en rouge).
+- Voyages : les incréments « début de modification » du compteur de changements n'ont pas
+  de test propre (ceux de fin en ont).
+- App tuée entre les deux écritures qui suivent « Supprimer » sur une prise en attente :
+  la prise est envoyée, puis supprimée du serveur au passage suivant.
+
+### Note de portage : fusion avec la branche des nouvelles fonctionnalités
+
+Une autre session fusionne cette branche avec la branche des nouvelles fonctionnalités
+(catalogue de leurres, photos par adresses signées). Elle a pris l'état `7f5c212` ; les
+29 commits suivants sont à fusionner une seconde fois. Ils sont rangés en deux groupes :
+
+1. **`2584f83` à `8236358` (19 commits) — fichiers que `master` n'a pas modifiés** depuis
+   l'ancêtre commun `7ca3130` : `lib/offlineSync.ts`, `lib/syncEngine.ts`,
+   `lib/offlineQueue.ts`, `lib/catchStore.ts`, `lib/weatherHistory.ts`,
+   `lib/tripStorage.ts`, `lib/androidDateTimePicker.ts`, `lib/deletedPending.ts`,
+   `lib/storedList.ts`, `app/(tabs)/map.tsx`, `components/MarkerIconFactory.tsx`,
+   `package.json` (délai des tests) et leurs tests. Fusion sans conflit attendue, sauf si
+   la résolution de la première fusion a retouché ces fichiers.
+2. **`e130c44` à `09f7ca8` (10 commits) — fichiers que la fusion réconcilie** :
+   `app/log-catch.tsx`, `app/catch-detail.tsx`, `app/(tabs)/trip.tsx`, `lib/i18n.ts`
+   (plus `lib/locationSafe.ts` et des tests, sans recouvrement). Points d'attention :
+   - `app/catch-detail.tsx` : les vignettes locales (`pendingMedia`, `localMedia`)
+     s'affichent à côté des médias du serveur ; la dé-duplication se fait par identifiant
+     de média. La transformation « ligne du serveur → adresse affichable » n'a pas été
+     touchée : c'est là que vont les adresses signées de l'autre branche.
+   - Android : `<DateTimePicker>` n'est plus rendu dans le formulaire, le détail ni la
+     carte ; les trois passent par `lib/androidDateTimePicker.ts`. iOS garde le composant.
+   - `lib/i18n.ts` : clés ajoutées `log.gpsStillSearching`, `detail.mediaWaiting`,
+     `detail.mediaRefused` ; `trip.gpsNotFound` reformulée. Garder les deux côtés.
+
+À reprendre sur le code combiné, parce que la couche leurres y est réécrite :
+
+- **R-L1** : quels que soient les garde-fous gardés, le formulaire de leurre doit toujours
+  se fermer (ou se réarmer) quand il remet ses données, et les sauvegardes doivent
+  s'enchaîner une à une (elles relisent et réécrivent le même cache local).
+- **Leurres créés hors-ligne** : à faire pousser par le moteur à chaque passage, comme
+  les voyages (`lib/syncEngine.ts`, étape « secondaire » ; un échec = travail restant).
+
+Après la fusion : `npx tsc --noEmit`, `npm test` (450 tests sur cette branche), le
+scénario navigateur (25 vérifications), `npx expo export -p android`. Un seul build EAS,
+depuis la branche combinée, une fois tout intégré.
 
 ## État de la vérification
 
 | Vérification | État |
 |---|---|
 | `npx tsc --noEmit` | OK (seule erreur : `components/ExternalLink.tsx`, antérieure au chantier — les types de routes ne sont pas générés hors d'un `expo start`) |
-| `npm test` (Jest, 18 fichiers dans `__tests__/`) | **265 tests réussis** (au commit `f236b1f`), dont l'écran de carte natif (`map.tsx`, carte Google simulée), le formulaire de prise et l'envoi natif des photos |
-| Scénario navigateur `e2e/offline-scenario.mjs` | **25 vérifications sur 25** (relancé au commit `f236b1f`) |
-| Bundle Android (`npx expo export -p android`) | OK au commit `f236b1f` : le code mobile se compile (ne prouve pas son comportement à l'exécution) |
+| `npm test` (Jest, 25 fichiers dans `__tests__/`) | **450 tests réussis** (au commit `09f7ca8`, cache de transformation vide puis rempli), dont l'écran de carte natif (`map.tsx`, carte Google simulée), le formulaire de prise, le détail d'une prise, la prise rapide et l'envoi natif des photos |
+| Scénario navigateur `e2e/offline-scenario.mjs` | **25 vérifications sur 25** (relancé au commit `09f7ca8`) |
+| Bundle Android (`npx expo export -p android`) | OK au commit `09f7ca8` : le code mobile se compile (ne prouve pas son comportement à l'exécution) |
 | Appareil Android / iOS réel | **Jamais testé.** Aucun émulateur dans l'environnement de travail |
 
 ### Ce que le scénario navigateur prouve
@@ -236,13 +307,16 @@ s'installe **par-dessus** l'app existante, données locales conservées.
   (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/662669be-716c-4494-95d1-9e3d0e82cf50).
   Il contient les corrections de la deuxième revue, **pas celles de la troisième**.
   Le fichier APK expire le 5 janvier 2027.
+- Pas de troisième compilation depuis cette branche : le prochain build part de la
+  branche combinée (fusion avec les nouvelles fonctionnalités), une fois les correctifs de
+  la troisième revue intégrés.
 - Ne pas lancer une nouvelle compilation sans l'accord de l'utilisateur (son quota EAS).
 
 ## Reste à faire
 
-0. **Terminer la troisième revue** : reporter les quatre lots `review-fix/*` sur la
-   branche de travail, relancer toutes les vérifications, puis **recompiler l'APK** (avec
-   l'accord de l'utilisateur).
+0. **Fusionner une seconde fois cette branche** dans la branche combinée (voir la note de
+   portage), y reprendre R-L1 et l'envoi des leurres par le moteur, puis **compiler un
+   seul APK** depuis la branche combinée (avec l'accord de l'utilisateur).
 1. **Tester sur un téléphone** (l'APK `662669be` suffit pour les trois premiers points ;
    sur Android, lever le mode avion depuis le volet des réglages rapides, l'app restant
    affichée, ou revenir dans l'app : voir R-S5), en priorité :
