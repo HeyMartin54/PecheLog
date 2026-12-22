@@ -6,7 +6,7 @@
 //   3. une prise peut être enregistrée ;
 //   4. la synchronisation repart au retour du réseau, sans doublon.
 //
-// Prérequis (voir e2e/README.md) : faux serveur sur :54321, export web servi
+// Prérequis (commandes dans HANDOFF.md) : faux serveur sur :54321, export web servi
 // sur :8081, Playwright + Chromium disponibles.
 //
 // Usage : node e2e/offline-scenario.mjs

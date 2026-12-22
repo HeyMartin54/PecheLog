@@ -84,7 +84,9 @@ Le pêcheur est sur l'eau, potentiellement en train de gérer un poisson. La sai
 - L'`id` de la prise est un UUID créé sur l'appareil (`lib/uuid.ts`) : un envoi rejoué ne peut pas créer de doublon.
 - Si l'écriture locale échoue, une erreur est affichée et le formulaire reste ouvert (jamais de faux « enregistré »).
 - Les photos/médias sont copiés localement (`persistMediaForOffline`) et envoyés par la synchronisation ; un envoi en échec est réessayé ✅
-- La météo manquante est complétée après l'envoi (Open-Meteo historique) ✅
+- **Météo = celle du MOMENT de la prise** (`lib/catchWeather.ts`) : prise de moins d'une heure → météo actuelle (OpenWeatherMap) ; prise plus ancienne → météo historique de cette heure-là (Open-Meteo, `lib/weatherHistory.ts`) ou **rien**. Jamais la météo d'un autre moment. Une prise enregistrée sans météo est complétée plus tard par la synchronisation ✅
+- Après l'enregistrement, le formulaire revient à l'écran d'où il a été ouvert (`router.back()`), sans recréer les onglets
+- Un double appui sur « Enregistrer » ne crée qu'une prise (garde synchrone `savingRef`)
 - Sans position GPS, la prise peut être placée à la main sur la carte.
 
 ### Préconfiguration depuis Voyage
@@ -101,7 +103,9 @@ Le pêcheur est sur l'eau, potentiellement en train de gérer un poisson. La sai
 
 ### Fonctionnalités implémentées
 - Affichage des prises comme **marqueurs colorés** par espèce (couleurs custom via `useSpeciesColors`)
-- **Clustering des marqueurs** au dézoom (natif ET web, segments bicolores multi-espèces) ✅
+- **Clustering des marqueurs** au dézoom (natif ET web, segments bicolores multi-espèces) — calcul commun aux deux cartes dans `lib/mapClusters.ts` (testé) ✅
+- Toucher un groupe l'**ouvre** (zoom sur ses prises) ; des prises **au même endroit** se parcourent une à une dans la bulle ; seuls les marqueurs de la zone visible sont affichés
+- Bouton **« Ma position »** (natif)
 - **Barre de filtres** horizontale scrollable : 🔍 Recherche de lac, Espèce, Leurre, Plage de dates, Météo
 - **Recherche de lac** — cherche parmi les lacs des prises de l'utilisateur (fonctionne hors-ligne) et centre la carte sur le lac choisi ✅
 - **Toggle satellite** / carte standard
@@ -140,6 +144,8 @@ Module de planification et suivi de sorties de pêche. Permet d'organiser une so
 - Types : `Trip`, `TripLake`, `LastCatchSettings`
 - Fonctions : `saveActiveTrip`, `loadActiveTrip`, `endActiveTrip`, `loadTripHistory`, `deleteTripFromHistory`, `syncLocalTripsToSupabase`, `savePrefillTrip`, `loadPrefillTrip`, `addFrequentCompanions`, `loadFrequentCompanions`
 - Local d'abord : `loadActiveTrip()` / `loadTripHistory()` lisent AsyncStorage et ne font **jamais** de requête réseau. Toute modification est écrite localement, marquée « à pousser », puis envoyée en arrière-plan.
+- **Rangés par compte** (`setTripStorageUser()`, appelé par `SyncManager`) : voyage actif, historique, compagnons, derniers réglages. Rien n'est envoyé ni récupéré si la session ouverte est celle d'un autre compte. Les voyages d'une installation antérieure sont attribués une seule fois au premier compte connu.
+- **Un seul voyage actif** : `saveActiveTrip()` d'un AUTRE voyage termine le précédent (il rejoint l'historique).
 - `refreshTripsFromServer()` pousse d'abord les changements locaux, puis récupère ceux d'un autre appareil (un voyage terminé hors-ligne ne « ressuscite » pas).
 
 ---
@@ -163,9 +169,8 @@ Module de planification et suivi de sorties de pêche. Permet d'organiser une so
 - Par lac (si >1 lac dans les données)
 
 ### Données
-- Depuis Supabase en mode connecté
-- Depuis `catchCache.ts` (AsyncStorage) en mode hors-ligne
-- ~~WatermelonDB~~ → remplacé par AsyncStorage cache
+- Lues dans le magasin local (`useCatches()`), avec ou sans réseau — y compris les prises pas encore synchronisées
+- Journées et heures calculées en **heure locale** (`lib/statsMath.ts`, testé) : les dates sont stockées en UTC, et une journée UTC n'est pas la journée du pêcheur
 
 ---
 
@@ -282,11 +287,13 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 | `lib/supabase.ts` | `supabaseFetch` : timeout sur chaque requête + refus local des requêtes de données sans session ; `readStoredAuthUser()` (identité locale, sans réseau) |
 | `lib/uuid.ts` | UUID créé sur l'appareil = clé primaire de la prise |
 | `lib/offlineQueue.ts` | File d'attente : chaque modification relit et réécrit sous verrou ; migration de l'ancien format ; médias locaux |
-| `lib/offlineSync.ts` | Un passage de synchro : prise → médias → météo. Erreur réseau = arrêt, on réessaiera. Refus du serveur = élément « bloqué », conservé et visible dans Réglages |
+| `lib/offlineSync.ts` | Un passage de synchro : TOUTES les prises d'abord (une photo en échec ne retient jamais une prise) → suppressions demandées → médias (le moins récemment tenté d'abord) → météo manquante (liste conservée sur l'appareil). Erreur réseau = arrêt, on réessaiera. Refus du serveur = élément « bloqué », conservé et visible dans Réglages |
+| `lib/weatherHistory.ts`, `lib/catchWeather.ts` | Météo d'une prise : celle de son moment, ou rien (formulaires + synchronisation) |
 | `lib/syncEngine.ts` | Déclencheurs : changement réseau, retour au premier plan, ajout à la file, session disponible, réessais 15 s → 5 min |
 | `lib/catchStore.ts` | Source unique des prises (cache serveur + file d'attente), rafraîchie en arrière-plan |
-| `lib/catchCache.ts` | Cache AsyncStorage des prises (`catches_cache_{userId}`) |
-| `lib/tripStorage.ts`, `lib/lureStorage.ts` | Voyages et leurres : lecture locale, envoi différé |
+| `lib/catchCache.ts` | Cache AsyncStorage des prises (`catches_cache_{userId}`), découpé en blocs (une ligne AsyncStorage est limitée en taille sur Android) |
+| `lib/tripStorage.ts`, `lib/lureStorage.ts` | Voyages (par compte) et leurres : lecture locale, envoi différé |
+| `lib/settingsStorage.ts` | Unités : un changement fait hors-ligne est gardé et poussé plus tard ; le profil n'écrase jamais un choix local non envoyé |
 
 ### Authentification et hors-ligne
 `useAuth().sessionStatus` :
@@ -302,9 +309,14 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 - **Requête sans jeton valide** : le RLS répond « 0 ligne » sans erreur. `supabaseFetch` refuse ces requêtes ; sinon la liste vide écraserait le cache.
 - **Joignabilité rapportée par l'OS** : fausse quelques secondes au retour du réseau. La synchro se base sur la présence d'un réseau, pas sur ce drapeau.
 - **Blob + FormData** : inutilisable sur React Native. L'envoi de fichiers passe par `expo-file-system` (`lib/uploadMedia.ts`).
+- **Données de formulaire ≠ colonnes** : ne jamais passer un objet de formulaire tel quel à `insert()` / `update()`. Une clé inconnue fait refuser toute la requête (c'est ce qui empêchait de créer un leurre en ligne depuis le formulaire de prise). Les fonctions de `lib/` choisissent les colonnes une à une.
+- **Jour UTC ≠ jour local** : `toISOString().slice(0, 10)` donne le jour UTC, et `new Date('AAAA-MM-JJ')` est minuit UTC (la veille au Québec). Passer par `lib/statsMath.ts` / `lib/mapClusters.ts`.
+- **Sélecteur de date Android** : à l'annulation, `onChange` reçoit quand même une date. Tester `event.type === 'dismissed'`.
+- **Double appui** : l'état React n'est visible qu'au rendu suivant. Toute action qui crée une donnée (prise, voyage, leurre) est protégée par une référence synchrone (`useRef`).
+- **Retour Android sur l'accueil** : l'écran de login est sous les onglets ; l'accueil intercepte « retour » pour quitter l'app.
 
 ### Tests
-- `npm test` — tests Jest de la file, de la synchronisation, du moteur, du magasin, des voyages, des leurres, du client Supabase, de l'envoi natif des photos et de l'écran de carte natif (`__tests__/`).
+- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, unités, météo d'une prise, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écran de carte natif et formulaire de prise. La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
 - `e2e/` — scénario navigateur contre un faux serveur Supabase : en ligne → serveur injoignable → redémarrage → retour du réseau (voir l'en-tête de `e2e/offline-scenario.mjs`).
 
 ### Non implémenté ❌
@@ -330,7 +342,7 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
   - Les **données** (noms d'espèces, leurres, lacs, conditions météo stockées) restent en français — ne jamais les traduire
 - **Unités** : °C/°F, lb/kg, po/cm fonctionnelles sur tous les écrans (accueil, stats, carte, formulaire, détail) ✅
   - Stockage canonique inchangé (°C, lb, pouces) — conversion à l'affichage ET à la saisie via `lib/settingsStorage.ts`
-  - Sync best-effort vers `profiles.units_*` ; pull au premier lancement sur un nouvel appareil
+  - Envoyées vers `profiles.units_*` dès que possible (un changement fait hors-ligne est gardé et poussé plus tard) ; récupérées du profil une seule fois, sur un appareil qui n'a encore aucun choix local
 - **Synchronisation** : prises et médias en attente (mis à jour en direct), bouton « Synchroniser maintenant » avec le résultat réel, éléments refusés par le serveur, avertissement avant déconnexion s'il reste des prises non envoyées ✅
 - **Équipement** : Mes leurres (`my-lures.tsx`) + Espèces & marqueurs (`my-species.tsx`, couleurs custom) ✅
 - **Déconnexion** : bouton fonctionnel ✅
@@ -420,12 +432,17 @@ PecheLog/
 │   ├── catchStore.ts          # ✅ Magasin local des prises (source unique des écrans)
 │   ├── catchCache.ts          # ✅ Cache AsyncStorage des prises
 │   ├── tripStorage.ts         # ✅ Voyages : lecture locale, envoi différé
-│   ├── uploadMedia.ts / uploadLureMedia.ts  # ✅ Envoi vers Supabase Storage (natif en flux)
+│   ├── uploadMedia.ts / uploadLureMedia.ts  # ✅ Envoi vers Supabase Storage (natif en flux) ; photo d'un leurre attachée après sa création
+│   ├── weatherHistory.ts      # ✅ Météo historique d'un instant (Open-Meteo)
+│   ├── catchWeather.ts        # ✅ Météo d'une prise : actuelle si récente, sinon historique, sinon rien
+│   ├── mapClusters.ts         # ✅ Regroupement des marqueurs, cadrages, filtres de dates (commun natif/web)
+│   ├── statsMath.ts           # ✅ Journées et tranches horaires en heure locale
 │   ├── hooks/
 │   │   ├── useLocation.ts     # ✅ GPS + reverse geocoding Nominatim
 │   │   ├── useWeather.ts      # ✅ OpenWeatherMap (EXPO_PUBLIC_OPENWEATHER_API_KEY)
 │   │   ├── useNetworkStatus.ts# ✅ NetInfo (« en ligne » = internet utilisable)
 │   │   ├── useCatches.ts      # ✅ Prises de l'utilisateur (magasin local) — À UTILISER dans les écrans
+│   │   ├── useQueueSummary.ts # ✅ Compteurs de la file (prises et médias en attente, refusés)
 │   │   ├── useSpeciesColors.ts# ✅ Couleurs custom espèces
 │   │   ├── useActiveSpecies.ts# ✅ Espèces actives de l'utilisateur
 │   │   └── useCustomSpecies.ts# ✅ Espèces personnalisées

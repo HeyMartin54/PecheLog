@@ -61,14 +61,70 @@ Règles à respecter dans tout nouveau code :
   (elle déclenche un rafraîchissement réseau) : `useAuth().cachedUserId` ou `readStoredAuthUser()` ;
 - la garde `isFocused` dans `app/login.tsx` ne doit pas être retirée (défaut n° 3).
 
+## Deuxième revue complète (après la compilation de l'APK)
+
+Faite après le commit `e6bf32f` (celui de l'APK installé). **Aucune de ces corrections
+n'est dans cet APK** : il faut recompiler pour les avoir sur le téléphone.
+
+« Test » = un test de régression de `__tests__/` couvre le défaut (pour A2, C1, C2, C3 et
+L1, il a été vérifié que ce test échoue sur l'ancien code). « Raisonné » = établi en
+lisant le code ou la bibliothèque, sans test. Rien n'a été vérifié sur un appareil.
+
+| # | Défaut | Preuve | Commit |
+|---|---|---|---|
+| S1 | Une photo en échec retenait l'envoi de **toutes les prises suivantes** | Test | `f66f98a` |
+| S2 | Une photo était marquée « refusée » après de simples coupures réseau | Test | `f66f98a` |
+| S3 | Envoi natif : une photo refusée par le serveur disparaissait sans trace | Test | `f66f98a` |
+| S4 | Délai fixe sur l'envoi d'une photo : un envoi lent mais qui avance était annulé | Test | `f66f98a` |
+| S5 | La météo à compléter n'était gardée qu'en mémoire (perdue au redémarrage) | Test | `f66f98a` |
+| S6 | Une prise en attente supprimée pendant son envoi revenait du serveur | Test | `f66f98a` |
+| S8 | iOS : chemins absolus des photos invalides après une mise à jour de l'app | Raisonné | `f66f98a` |
+| S9 | Android : tout le cache des prises dans une seule ligne AsyncStorage (taille limitée) | Test | `f66f98a` |
+| M1 | Android : annuler le calendrier du filtre de la carte appliquait la date du jour | Test | `efed6c0` |
+| M2 | Toucher un groupe serré de marqueurs ne l'ouvrait jamais | Test | `efed6c0` |
+| M3 | Prises au même endroit : une seule atteignable | Test | `efed6c0` |
+| M4 | Carte : tous les marqueurs recalculés et affichés à chaque geste | Test | `efed6c0` |
+| W1 | Web : filtre de dates décalé d'un jour (UTC / local) | Test du calcul commun | `efed6c0` |
+| A2 | Chaque prise saisie depuis un voyage empilait une copie de tous les onglets | Test | `56c41e5` |
+| C1 | Double appui sur « Enregistrer » = deux prises | Test | `56c41e5` |
+| C2 | Prise saisie après coup : météo du mauvais moment (jour UTC + heure locale ; repli sur la météo actuelle) | Test | `56c41e5` |
+| C3 | Android : annuler le calendrier du formulaire ouvrait quand même l'heure | Test | `56c41e5` |
+| C4 | Photo ajoutée en modification : perdue sans message si l'envoi échouait | Raisonné | `56c41e5` |
+| C5 | « Dupliquer » rejoué après une réponse perdue = deux copies | Raisonné | `56c41e5` |
+| A1 | Unités changées hors-ligne écrasées au lancement suivant par le profil | Test | `f236b1f` |
+| A4 | Android : « retour » sur l'accueil ramenait à l'écran de connexion | Raisonné | `f236b1f` |
+| T1 | Voyages communs à l'appareil : un second compte voyait ceux du premier, et ses envois étaient refusés | Test | `f236b1f` |
+| T2 | « Relancer ce voyage » pendant un voyage : l'ancien restait « en cours » sur le serveur et revenait | Test | `f236b1f` |
+| T3 | Double appui sur la prise rapide / le démarrage rapide = doublon | Raisonné | `f236b1f` |
+| L1 | **Créer un leurre depuis le formulaire de prise échouait dès que l'on était en ligne** (champ du formulaire envoyé comme colonne) — défaut d'origine | Test | `f236b1f` |
+| L2 | « Mes leurres » : hors-ligne avec session expirée, « Sauvegarder » ne faisait rien | Raisonné | `f236b1f` |
+| L3 | Photo d'un leurre créé depuis le formulaire de prise : ignorée | Test de la fonction (pas des écrans) | `f236b1f` |
+| ST1 | Stats : meilleure journée calculée en UTC et affichée avec un jour de retard | Test | `f236b1f` |
+| ST2 | Stats : prises de nuit (minuit à 5 h) dans aucune tranche horaire | Test | `f236b1f` |
+
+Nouveaux modules : `lib/weatherHistory.ts`, `lib/catchWeather.ts`, `lib/mapClusters.ts`,
+`lib/statsMath.ts`, `lib/hooks/useQueueSummary.ts`.
+
+### Constaté, non corrigé
+
+- « Site prometteur » compte comme une prise et comme une espèce dans les statistiques et
+  le résumé de l'accueil (choix de produit à confirmer).
+- Espèces personnalisées, espèces actives et couleurs des marqueurs : propres à l'appareil
+  (ni par compte, ni synchronisées).
+- Modifier ou supprimer un leurre exige le réseau (un leurre en attente peut être retiré).
+- Un lien profond portant des jetons est accepté tel quel par `setSession` (durcissement).
+- `createZone` peut créer une zone en double si la réponse se perd (pas d'identifiant client).
+- Détail d'une prise : une modification qui ne touche aucune ligne (prise supprimée
+  ailleurs) est annoncée comme réussie ; l'écran se corrige au rafraîchissement suivant.
+
 ## État de la vérification
 
 | Vérification | État |
 |---|---|
 | `npx tsc --noEmit` | OK (seule erreur : `components/ExternalLink.tsx`, antérieure au chantier — les types de routes ne sont pas générés hors d'un `expo start`) |
-| `npm test` (Jest, 11 fichiers dans `__tests__/`) | **139 tests réussis**, dont l'écran de carte natif (`map.tsx`, carte Google simulée) et l'envoi natif des photos |
-| Scénario navigateur `e2e/offline-scenario.mjs` | **25 vérifications sur 25**, aucune erreur JavaScript dans la page |
-| Bundle Android (`npx expo export -p android`) | OK : le code mobile se compile (ne prouve pas son comportement à l'exécution) |
+| `npm test` (Jest, 18 fichiers dans `__tests__/`) | **265 tests réussis** (au commit `f236b1f`), dont l'écran de carte natif (`map.tsx`, carte Google simulée), le formulaire de prise et l'envoi natif des photos |
+| Scénario navigateur `e2e/offline-scenario.mjs` | **25 vérifications sur 25** (relancé au commit `f236b1f`) |
+| Bundle Android (`npx expo export -p android`) | OK au commit `f236b1f` : le code mobile se compile (ne prouve pas son comportement à l'exécution) |
 | Appareil Android / iOS réel | **Jamais testé.** Aucun émulateur dans l'environnement de travail |
 
 ### Ce que le scénario navigateur prouve
@@ -125,9 +181,13 @@ s'installe **par-dessus** l'app existante, données locales conservées.
   prises non synchronisées.
 - Compilation du commit `e6bf32f` : build `5d159bed-c1de-460c-9c9e-3da1a89be052`
   (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/5d159bed-c1de-460c-9c9e-3da1a89be052).
+  **Cet APK ne contient pas les corrections de la deuxième revue** (voir plus haut).
+- Ne pas lancer une nouvelle compilation sans l'accord de l'utilisateur (son quota EAS).
 
 ## Reste à faire
 
+0. **Recompiler l'APK** (avec l'accord de l'utilisateur) pour y mettre les corrections de
+   la deuxième revue, puis :
 1. **Tester sur un téléphone**, en priorité :
    - démarrage en mode avion après plus d'une heure d'inactivité ;
    - saisie avec 1 barre de signal, puis retour du réseau ;
@@ -147,7 +207,6 @@ s'installe **par-dessus** l'app existante, données locales conservées.
   (lecture seule hors-ligne). Une prise en attente peut être supprimée.
 - **Web** : pas de service worker, donc la page ne se recharge pas sans réseau ; sur web
   les photos d'une prise en attente sont perdues si la page est rechargée avant l'envoi.
-- Les clés locales des voyages ne sont pas séparées par utilisateur (inchangé).
 
 ## À signaler à l'utilisateur
 
@@ -155,5 +214,6 @@ s'installe **par-dessus** l'app existante, données locales conservées.
   (bouton affiché en développement seulement, mais présents dans le dépôt).
 - L'ajout de `jest` / `jest-expo` a fait monter de quelques versions correctives des
   paquets d'outillage `@expo/*` dans `package-lock.json` (aucune bibliothèque d'exécution).
-- Le SQL de `DATABASE.md` n'a pas été modifié : aucune migration n'est nécessaire
-  (`catches.id`, `catch_media.id` et `user_lures.id` acceptaient déjà un UUID fourni).
+- Aucune migration SQL n'est nécessaire (`catches.id`, `catch_media.id` et `user_lures.id`
+  acceptaient déjà un UUID fourni). `DATABASE.md` a seulement été complété : la colonne
+  `user_lures.photo_url`, utilisée par l'app et présente sur le serveur, n'y figurait pas.

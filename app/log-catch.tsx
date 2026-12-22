@@ -34,7 +34,7 @@ import { useSettings } from '@/contexts/SettingsContext';
 import { storeLength, storeWeight } from '@/lib/settingsStorage';
 import { useActiveSpecies } from '@/lib/hooks/useActiveSpecies';
 import { getPositionSafe } from '@/lib/locationSafe';
-import { isOnline } from '@/lib/net';
+import { fetchWithTimeout, isOnline } from '@/lib/net';
 import { getCatchStoreSnapshot } from '@/lib/catchStore';
 import { fetchWeatherForMoment, isPastMoment, type FormWeather } from '@/lib/catchWeather';
 import { enqueueCatch, persistMediaForOffline } from '@/lib/offlineSync';
@@ -46,6 +46,9 @@ import { DEFAULT_MAP_CENTER } from '@/lib/zones';
 // Nominatim + Overpass : trop lent et peu fiable en production.
 // Pour réactiver : mettre LAKE_NAME_FEATURE = true
 const LAKE_NAME_FEATURE = false;
+// Tout appel réseau a un délai maximal (règle du mode hors-ligne) — y compris
+// celui-ci, pour le jour où la fonctionnalité sera réactivée.
+const LAKE_LOOKUP_TIMEOUT_MS = 8000;
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type { CatchPayload, MediaItem, SizeCategory } from '@/lib/types';
@@ -138,7 +141,7 @@ async function findLakeOverpassBbox(latitude: number, longitude: number): Promis
   // Prendre le premier endpoint qui répond avec un résultat
   return raceNonNull(
     OVERPASS_ENDPOINTS.map((endpoint) =>
-      fetch(`${endpoint}?data=${encodeURIComponent(q)}`)
+      fetchWithTimeout(`${endpoint}?data=${encodeURIComponent(q)}`, {}, LAKE_LOOKUP_TIMEOUT_MS)
         .then((r) => (r.ok ? r.json() : Promise.reject()))
         .then((data) => pickNearest(data))
         .catch(() => null),
@@ -156,7 +159,9 @@ async function reverseGeocodeLakeName(
   try {
     // Lancer Nominatim z18 et Overpass bbox en parallèle — s'arrête dès le premier résultat
     const [data18, overpassName] = await Promise.all([
-      fetch(`${base}&zoom=18`, { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetchWithTimeout(`${base}&zoom=18`, { headers }, LAKE_LOOKUP_TIMEOUT_MS)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
       findLakeOverpassBbox(latitude, longitude),
     ]);
 
