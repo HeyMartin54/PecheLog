@@ -1,3 +1,4 @@
+import { useFocusEffect } from '@react-navigation/native';
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 
 import { useAuth } from '@/contexts/AuthContext';
@@ -6,6 +7,7 @@ import {
   fetchIsAdmin,
   publicLureMediaUrl,
   publishLure,
+  setCatalogLurePhoto,
   storagePathFromPublicUrl,
   updateCatalogLure,
   type CatalogLureFields,
@@ -24,13 +26,19 @@ import {
   deleteUserLure,
   fetchUserLures,
   getCachedLures,
+  mergePendingLures,
+  newPendingLure,
   setCachedLures,
   sortLures,
+  subscribeLureCache,
+  syncPendingLures,
   updateUserLure,
+  type PrivateLureFields,
   type UserLure,
 } from '@/lib/lureStorage';
 import { isOnline } from '@/lib/net';
-import { uploadLureMedia } from '@/lib/uploadLureMedia';
+import { isLocalLurePhoto, uploadLureMedia } from '@/lib/uploadLureMedia';
+import { generateUuid } from '@/lib/uuid';
 
 // ─── useLureBox — ma boîte à leurres, une seule liste pour toute l'app ────────
 //
@@ -44,8 +52,15 @@ import { uploadLureMedia } from '@/lib/uploadLureMedia';
 //   2. puis Supabase, seulement avec une vraie session ;
 //   3. un échec réseau ne remplace JAMAIS la liste (fetchUserLures retourne null).
 //
-// Toute écriture demande une connexion (Phase 1). Choisir un leurre, lui, marche
-// toujours hors-ligne puisque la liste vient du cache.
+// Règles d'écriture :
+//   • CRÉER marche toujours. Sans réseau, sans session ou sans réponse du serveur,
+//     le leurre est gardé sur l'appareil (`pending`, leurre privé) : il est
+//     utilisable tout de suite dans une prise et sera envoyé plus tard. Sa fiche
+//     du catalogue se publie ensuite, en ligne (« Publier »).
+//   • La PHOTO est envoyée APRÈS la création, sans bloquer l'écran : sur l'eau,
+//     le leurre doit être disponible immédiatement.
+//   • Modifier / retirer un leurre déjà sur le serveur, ajouter depuis le
+//     catalogue et publier demandent une connexion.
 
 // ─── Magasin ──────────────────────────────────────────────────────────────────
 
@@ -99,6 +114,10 @@ let inFlightUserId: string | null = null;
 let adminCheckedFor: string | null = null;
 /** Augmente à chaque écriture locale : une lecture réseau lancée avant est périmée. */
 let mutationSeq = 0;
+/** Dernier utilisateur vu avec une VRAIE session (peut lire et écrire sur le serveur). */
+let storeSessionUserId: string | null = null;
+/** Vrai pendant que le magasin envoie lui-même les leurres en attente (voir le cache). */
+let syncingPendingHere = false;
 
 /** Bascule le magasin sur un utilisateur et lit son cache local. */
 async function activateUser(userId: string | null): Promise<void> {
@@ -121,10 +140,21 @@ function refreshFromNetwork(userId: string, force: boolean): Promise<void> {
 
   inFlightUserId = userId;
   inFlight = (async () => {
-    const seqAtStart = mutationSeq;
     let stale = false;
     if (state.userId === userId) setState({ refreshing: true });
     try {
+      // Leurres créés hors-ligne : les envoyer d'abord, pour que la liste lue
+      // ensuite les contienne. (Sans effet s'il n'y en a aucun.)
+      syncingPendingHere = true;
+      try {
+        await syncPendingLures(userId);
+      } catch {
+        /* on réessaiera au prochain passage */
+      } finally {
+        syncingPendingHere = false;
+      }
+
+      const seqAtStart = mutationSeq;
       const fetched = await fetchUserLures(userId);
       if (!fetched) return; // hors-ligne ou erreur : on garde ce qu'on a
       if (seqAtStart !== mutationSeq) {
@@ -132,7 +162,9 @@ function refreshFromNetwork(userId: string, force: boolean): Promise<void> {
         stale = true;
         return;
       }
-      const lures = sortLures(fetched.lures);
+      // Les leurres encore « en attente » n'existent que sur l'appareil : on les garde.
+      const local = state.userId === userId ? state.lures : await getCachedLures(userId);
+      const lures = mergePendingLures(fetched.lures, local);
       lastFetchAt = Date.now();
       await setCachedLures(userId, lures);
       if (state.userId === userId) {
@@ -150,7 +182,7 @@ function refreshFromNetwork(userId: string, force: boolean): Promise<void> {
 
 /**
  * Relit la boîte de l'utilisateur connecté, sans passer par un écran.
- * Appelé par SyncManager (app/_layout.tsx) au retour du signal.
+ * Appelé par SyncManager (app/_layout.tsx) quand une session devient disponible.
  */
 export function refreshLureBox(userId: string): void {
   void (async () => {
@@ -158,6 +190,24 @@ export function refreshLureBox(userId: string): void {
     await refreshFromNetwork(userId, true);
   })();
 }
+
+// Des leurres en attente viennent d'être envoyés (par le moteur de synchronisation
+// ou par ce magasin) : ils ne sont plus « en attente » ici non plus.
+subscribeLureCache((userId) => {
+  void (async () => {
+    if (state.userId !== userId) return;
+    const cached = await getCachedLures(userId);
+    if (state.userId !== userId) return;
+    const sent = new Set(cached.filter((l) => !l.pending).map((l) => l.id));
+    if (state.lures.some((l) => l.pending && sent.has(l.id))) {
+      setState({
+        lures: state.lures.map((l) => (l.pending && sent.has(l.id) ? { ...l, pending: undefined } : l)),
+      });
+    }
+    // Envoi fait par le moteur : relire le serveur (date de création, autres appareils).
+    if (!syncingPendingHere && storeSessionUserId === userId) void refreshFromNetwork(userId, true);
+  })();
+});
 
 async function checkAdmin(userId: string): Promise<void> {
   if (adminCheckedFor === userId) return;
@@ -180,10 +230,17 @@ const upsert = (lures: UserLure[], lure: UserLure): UserLure[] =>
     ? lures.map((l) => (l.id === lure.id ? lure : l))
     : [...lures, lure];
 
+/** Remplace un leurre par un autre (ex. un leurre en attente par sa version publiée). */
+const replaceLure = (lures: UserLure[], removedId: string | null, lure: UserLure): UserLure[] =>
+  upsert(removedId && removedId !== lure.id ? lures.filter((l) => l.id !== removedId) : lures, lure);
+
+const currentLures = (userId: string): UserLure[] => (state.userId === userId ? state.lures : EMPTY_LURES);
+
 // ─── Résultats des écritures ──────────────────────────────────────────────────
 
 export type LureFailure =
   | 'offline' // pas de réseau
+  | 'network' // connecté, mais le serveur n'a pas répondu (signal faible)
   | 'no_session' // pas (ou plus) de session
   | 'unavailable' // le catalogue n'est pas installé côté serveur
   | 'duplicate' // une autre fiche active porte déjà ce nom
@@ -203,10 +260,12 @@ export type LureOutcome =
       boxExisting?: boolean;
       /** Un de mes leurres privés du même nom a été relié à la fiche. */
       linkedExisting?: boolean;
-      /** Le leurre est enregistré, mais la photo n'a pas pu être envoyée. */
-      photoFailed?: boolean;
       /** Catalogue non installé : le leurre a été enregistré comme leurre privé. */
       savedPrivately?: boolean;
+      /** Pas de réseau / de réponse : le leurre est gardé sur l'appareil et sera envoyé plus tard. */
+      pendingLocal?: boolean;
+      /** `pendingLocal` : une fiche (ou une photo) avait été saisie et n'a pas pu être publiée. */
+      cardNotPublished?: boolean;
     }
   | { ok: false; reason: LureFailure };
 
@@ -221,11 +280,19 @@ export function lureOutcomeNotice(
     return { title: t(`lureBox.fail.${outcome.reason}.title`), body: t(`lureBox.fail.${outcome.reason}.body`) };
   }
   if (!('lure' in outcome)) return null;
-  if (outcome.savedPrivately) {
-    return { title: t('lureBox.savedPrivatelyTitle'), body: t('lureBox.savedPrivatelyBody') };
-  }
   if (outcome.boxExisting) {
     return { title: t('lureBox.boxExistingTitle'), body: t('lureBox.boxExistingBody', { name: outcome.lure.name }) };
+  }
+  if (outcome.pendingLocal) {
+    return {
+      title: t('lureBox.pendingTitle'),
+      body: t(outcome.cardNotPublished ? 'lureBox.pendingBodyCard' : 'lureBox.pendingBody', {
+        name: outcome.lure.name,
+      }),
+    };
+  }
+  if (outcome.savedPrivately) {
+    return { title: t('lureBox.savedPrivatelyTitle'), body: t('lureBox.savedPrivatelyBody') };
   }
   if (outcome.wasExisting) {
     return { title: t('lureBox.wasExistingTitle'), body: t('lureBox.wasExistingBody') };
@@ -233,36 +300,86 @@ export function lureOutcomeNotice(
   if (outcome.linkedExisting) {
     return { title: t('lureBox.linkedTitle'), body: t('lureBox.linkedBody', { name: outcome.lure.name }) };
   }
-  if (outcome.photoFailed) {
-    return { title: t('lures.photoWarnTitle'), body: t('lures.photoWarnBody') };
-  }
   return null;
 }
 
-// ─── Écritures ────────────────────────────────────────────────────────────────
+// ─── Photo : envoyée après l'enregistrement, sans bloquer l'écran ─────────────
 
-type PhotoStep = {
-  /** URL publique de MA photo — undefined = ne rien changer, null = retirer. */
-  photoUrl: string | null | undefined;
-  /** Chemin de stockage correspondant (pour la fiche du catalogue). */
-  photoPath: string | null | undefined;
-  failed: boolean;
-};
+type PhotoFailureHandler = (lure: UserLure) => void;
+let photoFailureHandler: PhotoFailureHandler | null = null;
 
-const PHOTO_UNCHANGED: PhotoStep = { photoUrl: undefined, photoPath: undefined, failed: false };
+/**
+ * Qui prévenir quand la photo d'un leurre n'a pas pu être envoyée. L'envoi se
+ * fait en arrière-plan, après la fermeture du formulaire : le message est donc
+ * affiché par un composant toujours monté (SyncManager, app/_layout.tsx).
+ */
+export function setLurePhotoFailureHandler(handler: PhotoFailureHandler | null): void {
+  photoFailureHandler = handler;
+}
 
-async function resolvePhoto(userId: string, localPhotoUri: string | null | undefined): Promise<PhotoStep> {
-  if (localPhotoUri === undefined) return PHOTO_UNCHANGED;
-  if (localPhotoUri === null) return { photoUrl: null, photoPath: null, failed: false };
-  if (/^https?:\/\//i.test(localPhotoUri)) return PHOTO_UNCHANGED; // déjà en ligne
+/**
+ * Envoie la photo d'un leurre DÉJÀ enregistré et l'y attache.
+ *   • leurre sur le serveur : la photo y est inscrite (sinon elle disparaîtrait
+ *     au rafraîchissement suivant), puis dans la liste locale ;
+ *   • leurre encore « en attente » : la photo est gardée avec lui et part au
+ *     moment de son envoi ;
+ *   • `catalogLureId` : fiche que je gère — ma photo devient sa photo de référence.
+ * Retourne false si la photo n'a pas pu être enregistrée (rien n'est alors modifié).
+ */
+async function attachPhoto(
+  userId: string,
+  lureId: string,
+  localUri: string,
+  catalogLureId: string | null,
+): Promise<boolean> {
   try {
-    const { storagePath } = await uploadLureMedia(localPhotoUri, userId);
-    return { photoUrl: publicLureMediaUrl(storagePath), photoPath: storagePath, failed: false };
+    if (!(await isOnline())) return false;
+    const { storagePath } = await uploadLureMedia(localUri, userId);
+    const photoUrl = publicLureMediaUrl(storagePath);
+
+    const current = currentLures(userId).find((l) => l.id === lureId);
+    if (!current) return true; // leurre retiré entre-temps : plus rien à faire
+
+    if (!current.pending) {
+      const saved = await updateUserLure(lureId, { photo_url: photoUrl });
+      if (!saved.ok) return false;
+    }
+
+    // La fiche : au mieux. Si cela échoue, MA photo est tout de même enregistrée.
+    let catalog: CatalogLure | null | undefined;
+    if (catalogLureId) {
+      const updated = await setCatalogLurePhoto(catalogLureId, storagePath);
+      if (updated.ok) catalog = updated.catalog;
+    }
+
+    applyLocal(userId, (list) =>
+      list.map((l) =>
+        l.id === lureId
+          ? { ...l, photo_url: photoUrl, ...(catalog !== undefined ? { catalog } : {}) }
+          : l,
+      ),
+    );
+    return true;
   } catch (e) {
     console.warn('[Lures] envoi de la photo impossible:', e);
-    return { photoUrl: undefined, photoPath: undefined, failed: true };
+    return false;
   }
 }
+
+function attachPhotoInBackground(
+  userId: string,
+  lureId: string,
+  localUri: string,
+  catalogLureId: string | null,
+): void {
+  void attachPhoto(userId, lureId, localUri, catalogLureId).then((ok) => {
+    if (ok) return;
+    const lure = currentLures(userId).find((l) => l.id === lureId);
+    if (lure) photoFailureHandler?.(lure);
+  });
+}
+
+// ─── Écritures ────────────────────────────────────────────────────────────────
 
 function catalogFieldsFromDraft(draft: LureDraft): CatalogLureFields {
   return {
@@ -285,55 +402,97 @@ function canEditCatalogFor(userId: string | null, catalog: CatalogLure | null | 
   return catalog.created_by === userId || (state.userId === userId && state.isAdmin);
 }
 
-/**
- * Crée un leurre : la fiche va au catalogue commun (ou la fiche identique déjà
- * présente est réutilisée) et le leurre est ajouté à ma boîte.
- */
-async function createLure(userId: string, draft: LureDraft): Promise<LureOutcome> {
-  if (!(await isOnline())) return { ok: false, reason: 'offline' };
+/** Le serveur n'a pas pu être joint : l'opération peut être refaite plus tard. */
+const isUnreachable = (reason: string): boolean =>
+  reason === 'offline' || reason === 'network' || reason === 'no_session';
 
+/**
+ * Crée un leurre.
+ *   • En ligne : la fiche va au catalogue commun (ou la fiche identique déjà
+ *     présente est réutilisée) et le leurre est ajouté à ma boîte.
+ *   • Sans réseau, sans session ou sans réponse : le leurre est gardé sur
+ *     l'appareil (leurre privé « en attente ») — jamais d'échec pour cette raison.
+ */
+async function createLure(userId: string, hasSession: boolean, draft: LureDraft): Promise<LureOutcome> {
   const name = cleanText(draft.name);
   const notes = cleanOrNull(draft.notes);
-  const photo = await resolvePhoto(userId, draft.localPhotoUri);
+  const localPhoto = isLocalLurePhoto(draft.localPhotoUri) ? draft.localPhotoUri : null;
 
   // Le formulaire a-t-il saisi une fiche (marque, modèle, caractéristiques) ? Sans
   // modèle, c'est l'ancien formulaire : un leurre privé est exactement ce qui est demandé.
   const hasCatalogInput = cleanText(draft.model) !== '';
 
+  const privateFields: PrivateLureFields = {
+    name: name || composeLureName(draft.brand, draft.model, draft.size, draft.color),
+    size: cleanOrNull(draft.size),
+    color: cleanOrNull(draft.color),
+    notes,
+    photo_url: null,
+  };
+  if (privateFields.name === '') return { ok: false, reason: 'invalid' };
+
+  const wanted = normalizeLureText(privateFields.name);
+  const sameName = (l: UserLure): boolean => wanted !== '' && normalizeLureText(l.name) === wanted;
+
+  /**
+   * Le leurre existe tout de suite sur l'appareil ; il sera envoyé plus tard.
+   * `tryPhoto` : un réseau est présent (c'est le serveur qui n'a pas répondu) —
+   * on tente tout de même d'envoyer la photo, qui restera attachée au leurre.
+   */
+  const saveOnDevice = (options: { id?: string; tryPhoto?: boolean } = {}): LureOutcome => {
+    // Déjà un leurre de ce nom dans ma boîte : c'est lui qu'on utilise.
+    const existing = currentLures(userId).find(sameName);
+    if (existing) return { ok: true, lure: existing, boxExisting: true };
+    const lure = newPendingLure(userId, privateFields, options.id);
+    applyLocal(userId, (list) => upsert(list, lure));
+    const photoAttempted = !!localPhoto && !!options.tryPhoto;
+    if (localPhoto && photoAttempted) attachPhotoInBackground(userId, lure.id, localPhoto, null);
+    return {
+      ok: true,
+      lure,
+      pendingLocal: true,
+      cardNotPublished: hasCatalogInput || (!!localPhoto && !photoAttempted),
+    };
+  };
+
+  if (!hasSession || !(await isOnline())) return saveOnDevice();
+
   // Repli : le catalogue n'est pas installé côté serveur → leurre privé, comme avant.
   // `savedPrivately` n'est signalé que si une fiche saisie n'a pas pu être publiée.
   const savePrivately = async (): Promise<LureOutcome> => {
-    const created = await createPrivateLure(userId, {
-      name: name || composeLureName(draft.brand, draft.model, draft.size, draft.color),
-      size: cleanOrNull(draft.size),
-      color: cleanOrNull(draft.color),
-      notes,
-      photo_url: photo.photoUrl ?? null,
-    });
-    if (!created) return { ok: false, reason: 'error' };
-    applyLocal(userId, (list) => upsert(list, created));
-    return { ok: true, lure: created, savedPrivately: hasCatalogInput, photoFailed: photo.failed };
+    const id = generateUuid();
+    const created = await createPrivateLure(userId, privateFields, id);
+    if (!created.ok) {
+      // Même identifiant : si le serveur l'a tout de même reçu, le renvoi ne crée pas de doublon.
+      return created.transient ? saveOnDevice({ id, tryPhoto: true }) : { ok: false, reason: 'error' };
+    }
+    applyLocal(userId, (list) => upsert(list, created.lure));
+    if (localPhoto) attachPhotoInBackground(userId, created.lure.id, localPhoto, null);
+    return { ok: true, lure: created.lure, savedPrivately: hasCatalogInput };
   };
 
   const catalogKnownMissing = state.userId === userId && state.catalogAvailable === false;
   if (catalogKnownMissing || !hasCatalogInput) return savePrivately();
 
-  // J'ai déjà un leurre PRIVÉ portant ce nom ? On le relie à la fiche plutôt que
-  // de créer un second leurre du même nom dans ma boîte.
-  const wanted = normalizeLureText(name);
-  const twin =
-    state.userId === userId && wanted !== ''
-      ? state.lures.find((l) => !l.catalog_lure_id && normalizeLureText(l.name) === wanted)
-      : undefined;
+  // J'ai déjà un leurre PRIVÉ portant ce nom ?
+  //   • sur le serveur : on le relie à la fiche plutôt que de créer un second leurre ;
+  //   • encore en attente sur l'appareil : le leurre publié le remplace.
+  const privateTwins = currentLures(userId).filter((l) => !l.catalog_lure_id && sameName(l));
+  const twin = privateTwins.find((l) => !l.pending);
+  const pendingTwin = twin ? undefined : privateTwins.find((l) => l.pending);
 
   const result = await publishLure({
     ...catalogFieldsFromDraft(draft),
-    photo_path: photo.photoPath ?? null,
-    photo_url: photo.photoUrl ?? null,
     label: name || null,
     ...(twin ? { user_lure_id: twin.id } : {}),
+    ...(pendingTwin?.photo_url
+      ? {
+          photo_url: pendingTwin.photo_url,
+          photo_path: storagePathFromPublicUrl(pendingTwin.photo_url, userId),
+        }
+      : {}),
     // Avec un leurre existant, on ne touche à ses notes que si on en a saisi.
-    ...(!twin || notes != null ? { notes } : {}),
+    ...(!twin || notes != null ? { notes: notes ?? pendingTwin?.notes ?? null } : {}),
   });
 
   if (!result.ok) {
@@ -341,23 +500,29 @@ async function createLure(userId: string, draft: LureDraft): Promise<LureOutcome
       if (state.userId === userId) setState({ catalogAvailable: false });
       return savePrivately();
     }
+    if (isUnreachable(result.reason)) return saveOnDevice({ tryPhoto: result.reason === 'network' });
     return { ok: false, reason: result.reason };
   }
 
   if (state.userId === userId && state.catalogAvailable !== true) setState({ catalogAvailable: true });
-  applyLocal(userId, (list) => upsert(list, result.lure));
+  applyLocal(userId, (list) => replaceLure(list, pendingTwin?.id ?? null, result.lure));
+  if (localPhoto) {
+    // Fiche créée à l'instant par moi : ma photo devient sa photo de référence.
+    const mine = !result.wasExisting && canEditCatalogFor(userId, result.lure.catalog);
+    attachPhotoInBackground(userId, result.lure.id, localPhoto, mine ? (result.lure.catalog_lure_id ?? null) : null);
+  }
   return {
     ok: true,
     lure: result.lure,
     wasExisting: result.wasExisting,
     boxExisting: result.boxExisting,
     linkedExisting: !!twin,
-    photoFailed: photo.failed,
   };
 }
 
 /**
  * Enregistre les modifications d'un leurre de ma boîte. Selon le leurre :
+ *   • en attente (sur l'appareil)   → modifié sur place ; « Publier » le remplace par sa version publiée ;
  *   • privé                         → nom, grosseur, couleur, notes, photo ;
  *   • privé + `publish`             → en plus, sa fiche est créée au catalogue (le nom est conservé) ;
  *   • lié à une fiche que je gère   → la fiche (visible par tous) ET ma partie privée ;
@@ -365,38 +530,87 @@ async function createLure(userId: string, draft: LureDraft): Promise<LureOutcome
  */
 async function saveLure(
   userId: string,
+  hasSession: boolean,
   lure: UserLure,
   draft: LureDraft,
   options: { publish?: boolean } = {},
 ): Promise<LureOutcome> {
-  if (!(await isOnline())) return { ok: false, reason: 'offline' };
-
   const name = cleanText(draft.name) || lure.name;
   const notes = cleanOrNull(draft.notes);
-  const photo = await resolvePhoto(userId, draft.localPhotoUri);
-  const photoUrl = photo.photoUrl === undefined ? lure.photo_url : photo.photoUrl;
+  const localPhoto = isLocalLurePhoto(draft.localPhotoUri) ? draft.localPhotoUri : null;
+  // null = photo retirée. Une NOUVELLE photo est envoyée après l'enregistrement.
+  const photoUrl = draft.localPhotoUri === null ? null : lure.photo_url;
+  const online = await isOnline();
+
+  // ── Leurre qui n'existe encore que sur l'appareil ──
+  if (lure.pending) {
+    if (options.publish) {
+      if (!hasSession) return { ok: false, reason: 'no_session' };
+      if (!online) return { ok: false, reason: 'offline' };
+      const published = await publishLure({
+        ...catalogFieldsFromDraft(draft),
+        label: name,
+        notes,
+        photo_url: photoUrl,
+        photo_path: localPhoto ? null : storagePathFromPublicUrl(photoUrl, userId),
+      });
+      if (!published.ok) {
+        if (published.reason === 'unavailable' && state.userId === userId) setState({ catalogAvailable: false });
+        return { ok: false, reason: published.reason };
+      }
+      applyLocal(userId, (list) => replaceLure(list, lure.id, published.lure));
+      if (localPhoto) {
+        const mine = !published.wasExisting && canEditCatalogFor(userId, published.lure.catalog);
+        attachPhotoInBackground(
+          userId,
+          published.lure.id,
+          localPhoto,
+          mine ? (published.lure.catalog_lure_id ?? null) : null,
+        );
+      }
+      return { ok: true, lure: published.lure, wasExisting: published.wasExisting, boxExisting: published.boxExisting };
+    }
+    const next: UserLure = {
+      ...lure,
+      name,
+      size: cleanOrNull(draft.size),
+      color: cleanOrNull(draft.color),
+      notes,
+      photo_url: photoUrl,
+    };
+    applyLocal(userId, (list) => upsert(list, next));
+    if (localPhoto) attachPhotoInBackground(userId, lure.id, localPhoto, null);
+    return { ok: true, lure: next };
+  }
+
+  // ── Leurre déjà sur le serveur : demande une session et le réseau ──
+  if (!hasSession) return { ok: false, reason: 'no_session' };
+  if (!online) return { ok: false, reason: 'offline' };
 
   let catalog = lure.catalog ?? null;
   let catalogLureId = lure.catalog_lure_id ?? null;
   let size = lure.size;
   let color = lure.color;
   let wasExisting: boolean | undefined;
+  /** Fiche dont ma nouvelle photo devient la photo de référence. */
+  let photoCardId: string | null = null;
 
   if (catalogLureId && canEditCatalogFor(userId, catalog)) {
     // Fiche que je gère : la modification est visible par tous.
     const updated = await updateCatalogLure(catalogLureId, {
       ...catalogFieldsFromDraft(draft),
-      ...(photo.photoPath !== undefined ? { photo_path: photo.photoPath } : {}),
+      ...(draft.localPhotoUri === null ? { photo_path: null } : {}),
     });
     if (!updated.ok) return { ok: false, reason: updated.reason };
     catalog = updated.catalog;
     size = catalog.size_label;
     color = catalog.color_name;
+    photoCardId = catalogLureId;
   } else if (!catalogLureId && options.publish) {
     // Leurre privé que je publie : sa photo actuelle devient celle de la fiche.
     const published = await publishLure({
       ...catalogFieldsFromDraft(draft),
-      photo_path: photo.photoPath ?? storagePathFromPublicUrl(photoUrl, userId),
+      photo_path: localPhoto ? null : storagePathFromPublicUrl(photoUrl, userId),
       user_lure_id: lure.id,
     });
     if (!published.ok) {
@@ -410,6 +624,7 @@ async function saveLure(
     size = published.lure.size;
     color = published.lure.color;
     wasExisting = published.wasExisting;
+    if (!published.wasExisting && canEditCatalogFor(userId, catalog)) photoCardId = catalogLureId;
   } else if (!catalogLureId) {
     // Leurre privé : la grosseur et la couleur m'appartiennent.
     size = cleanOrNull(draft.size);
@@ -436,13 +651,18 @@ async function saveLure(
   }
 
   applyLocal(userId, (list) => upsert(list, next));
-  return { ok: true, lure: next, wasExisting, photoFailed: photo.failed };
+  if (localPhoto) attachPhotoInBackground(userId, lure.id, localPhoto, photoCardId);
+  return { ok: true, lure: next, wasExisting };
 }
 
 /** Retire un leurre de ma boîte. La fiche du catalogue, elle, reste en place. */
-async function removeLure(userId: string, lure: UserLure): Promise<LureRemoval> {
-  const result = await deleteUserLure(lure.id);
-  if (!result.ok) return result;
+async function removeLure(userId: string, hasSession: boolean, lure: UserLure): Promise<LureRemoval> {
+  // Un leurre encore « en attente » n'existe que sur l'appareil : pas besoin du serveur.
+  if (!lure.pending) {
+    if (!hasSession) return { ok: false, reason: 'no_session' };
+    const result = await deleteUserLure(lure.id);
+    if (!result.ok) return result;
+  }
   applyLocal(userId, (list) => list.filter((l) => l.id !== lure.id));
   return { ok: true };
 }
@@ -469,7 +689,8 @@ const NO_SESSION: { ok: false; reason: LureFailure } = { ok: false, reason: 'no_
 
 export function useLureBox() {
   const { user, cachedUserId } = useAuth();
-  // Vraie session → lecture/écriture. Sinon, dernier utilisateur connu → cache seulement.
+  // Vraie session → lecture/écriture sur le serveur. Sinon, dernier utilisateur
+  // connu → la boîte vient du cache et un leurre créé reste sur l'appareil.
   const sessionUserId = user?.id ?? null;
   const userId = sessionUserId ?? cachedUserId ?? null;
 
@@ -477,6 +698,7 @@ export function useLureBox() {
 
   useEffect(() => {
     let cancelled = false;
+    storeSessionUserId = sessionUserId;
     (async () => {
       await activateUser(userId);
       if (cancelled || !sessionUserId) return;
@@ -488,10 +710,19 @@ export function useLureBox() {
     };
   }, [userId, sessionUserId]);
 
+  // À chaque retour sur un écran qui montre des leurres : mise à jour en
+  // arrière-plan (limitée en fréquence), qui envoie aussi les leurres en attente.
+  useFocusEffect(
+    useCallback(() => {
+      if (sessionUserId) void refreshFromNetwork(sessionUserId, false);
+    }, [sessionUserId]),
+  );
+
   // Tant que le magasin n'a pas basculé sur cet utilisateur, on ne montre rien.
   const current = snapshot.userId === userId;
   const lures = current ? snapshot.lures : EMPTY_LURES;
   const isAdmin = current && snapshot.isAdmin;
+  const hasSession = !!sessionUserId;
 
   const refresh = useCallback(
     async (force = false): Promise<void> => {
@@ -502,20 +733,20 @@ export function useLureBox() {
 
   const create = useCallback(
     (draft: LureDraft): Promise<LureOutcome> =>
-      sessionUserId ? createLure(sessionUserId, draft) : Promise.resolve(NO_SESSION),
-    [sessionUserId],
+      userId ? createLure(userId, hasSession, draft) : Promise.resolve(NO_SESSION),
+    [userId, hasSession],
   );
 
   const save = useCallback(
     (lure: UserLure, draft: LureDraft, options?: { publish?: boolean }): Promise<LureOutcome> =>
-      sessionUserId ? saveLure(sessionUserId, lure, draft, options) : Promise.resolve(NO_SESSION),
-    [sessionUserId],
+      userId ? saveLure(userId, hasSession, lure, draft, options) : Promise.resolve(NO_SESSION),
+    [userId, hasSession],
   );
 
   const remove = useCallback(
     (lure: UserLure): Promise<LureRemoval> =>
-      sessionUserId ? removeLure(sessionUserId, lure) : Promise.resolve(NO_SESSION),
-    [sessionUserId],
+      userId ? removeLure(userId, hasSession, lure) : Promise.resolve(NO_SESSION),
+    [userId, hasSession],
   );
 
   const addCatalogLure = useCallback(
@@ -537,8 +768,10 @@ export function useLureBox() {
     loading: userId != null && !(current && snapshot.loaded),
     refreshing: current && snapshot.refreshing,
     userId,
-    /** Vrai s'il y a une session : créer / modifier / retirer est possible. */
-    canWrite: !!sessionUserId,
+    /** Vrai dès que l'utilisateur est connu de l'appareil : créer un leurre est possible, même sans réseau. */
+    canCreate: !!userId,
+    /** Vrai s'il y a une session : modifier / retirer un leurre du serveur, ajouter depuis le catalogue. */
+    canWrite: hasSession,
     isAdmin,
     /** false = le script SQL du catalogue n'a pas été exécuté ; null = pas encore su. */
     catalogAvailable: current ? snapshot.catalogAvailable : null,

@@ -20,11 +20,11 @@ import { colors, radius, spacing, typography } from '@/lib/theme';
 
 export default function LoginScreen() {
   const router = useRouter();
-  const { session, initializing, cachedUserId, signInWithGoogle, signInWithFacebook, signInWithEmail } = useAuth();
+  const { session, initializing, cachedUserId, sessionStatus, signInWithGoogle, signInWithFacebook, signInWithEmail } = useAuth();
   const { t } = useSettings();
   const isConnected = useNetworkStatus();
-  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
 
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -33,23 +33,25 @@ export default function LoginScreen() {
   const DEV_PASSWORD = 'TestPeche2024!';
 
   useEffect(() => {
-    // Cet écran est la route initiale de la pile : il reste monté SOUS l'app une
-    // fois connecté. Il ne doit rediriger que lorsqu'il est l'écran affiché —
-    // sinon chaque changement de réseau (signal perdu / retrouvé) relançait la
-    // redirection et ramenait l'utilisateur à l'accueil, même au milieu de la
-    // saisie d'une prise.
-    if (!isFocused) return;
-    if (initializing) return;
+    // GARDE DE FOCUS — ne pas retirer. Cet écran est la route initiale de la
+    // pile : il reste monté SOUS les onglets pendant toute l'utilisation de
+    // l'app. Sans cette garde, chaque rafraîchissement du jeton (toutes les
+    // heures, et à chaque retour du réseau) relançait la redirection ci-dessous
+    // et remplaçait l'écran alors ouvert — un formulaire de prise en cours de
+    // saisie disparaissait, par exemple.
+    if (!isFocused || initializing) return;
     if (session) {
       router.replace('/(tabs)');
       return;
     }
-    // Hors-ligne sans session (token expiré, refresh impossible) mais utilisateur
-    // déjà connu → accès à l'app en mode hors-ligne (cache + file d'attente).
-    if (isConnected === false && cachedUserId) {
+    // Utilisateur déjà connu dont la session se restaure d'elle-même (jeton
+    // expiré, réseau absent) : sa place est dans l'app, pas sur cet écran.
+    // (Si la session est définitivement perdue — 'expired' — il reste ici pour
+    // se reconnecter, avec un bouton pour retourner à ses données locales.)
+    if (sessionStatus === 'restoring') {
       router.replace('/(tabs)');
     }
-  }, [isFocused, initializing, session, isConnected, cachedUserId]);
+  }, [isFocused, initializing, session, sessionStatus]);
 
   const handleGoogleLogin = async () => {
     if (loading) return;
@@ -144,6 +146,23 @@ export default function LoginScreen() {
         {errorMessage ? (
           <View style={styles.errorCard}>
             <Text style={styles.errorText}>{errorMessage}</Text>
+          </View>
+        ) : null}
+
+        {/* Session expirée : la reconnexion exige le réseau, mais les données
+            locales restent accessibles sans elle. */}
+        {cachedUserId && !session ? (
+          <View style={styles.offlineCard}>
+            <Text style={styles.offlineText}>
+              {isConnected === false ? t('login.offlineHint') : t('login.expiredHint')}
+            </Text>
+            <TouchableOpacity
+              style={styles.offlineButton}
+              onPress={() => router.replace('/(tabs)')}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.offlineButtonText}>{t('login.continueOffline')}</Text>
+            </TouchableOpacity>
           </View>
         ) : null}
 
@@ -293,6 +312,37 @@ const styles = StyleSheet.create({
     color: colors.error,
     fontSize: 13,
     textAlign: 'center',
+  },
+
+  // Accès aux données locales (session expirée / hors-ligne)
+  offlineCard: {
+    backgroundColor: colors.warningSubtle,
+    borderWidth: 1,
+    borderColor: 'rgba(245, 166, 35, 0.25)',
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    marginBottom: spacing.md,
+    gap: spacing.sm,
+  },
+  offlineText: {
+    color: colors.textPrimary,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
+  },
+  offlineButton: {
+    alignSelf: 'center',
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.full,
+    borderWidth: 1,
+    borderColor: colors.warning,
+  },
+  offlineButtonText: {
+    color: colors.warning,
+    fontSize: 13,
+    fontWeight: '600',
   },
 
   // Termes

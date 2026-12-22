@@ -1,0 +1,304 @@
+# Passation — refonte du mode hors-ligne de PêcheLog
+
+> À donner tel quel au prochain modèle / à la prochaine session.
+> Branche d'origine : `claude/affectionate-curie-utsmwc` (pas de PR ouverte). Rien n'a été fusionné dans la branche
+> par défaut (`master`). Depuis le 22 décembre 2026, ce chantier est aussi dans `claude/youthful-lovelace-nv8sy5`.
+
+## ⚠️ Fusion du 22 décembre 2026 avec le catalogue commun de leurres
+
+La branche `claude/youthful-lovelace-nv8sy5` réunit maintenant **ce chantier** (jusqu'au commit `7f5c212`)
+**et le catalogue commun de leurres** (Phase 1, décrit dans `CLAUDE.md`, section « 🪝 Leurres »). C'est elle
+qui sert à compiler l'APK. Toute correction faite ensuite sur `claude/affectionate-curie-utsmwc` devra y être
+fusionnée (ou être faite directement dessus).
+
+Ce qui a changé pour ce chantier dans la fusion :
+
+- **Leurres : une seule liste pour toute l'app, par `useLureBox()`** (`lib/hooks/useLureBox.ts`). Les fonctions
+  `watchLures`, `loadLuresWithCache`, `loadUserLures`, `createUserLure` et `attachLurePhoto` n'existent plus ;
+  les écrans (prise, détail, voyage, planification, Mes leurres) n'ont plus leur propre copie de la liste ni
+  leur propre `LureFormModal` : le sélecteur `LurePicker` gère la création.
+- Les garanties de ce chantier sont conservées, et testées dans `__tests__/lureBox.test.tsx` et
+  `__tests__/lureStorage.test.ts` : liste jamais vidée par une panne, leurre créé sans réseau / sans session /
+  sans réponse gardé sur l'appareil puis envoyé sans doublon (`syncPendingLures`, appelé aussi par
+  `lib/syncEngine.ts` — cela traite R-S4 pour les leurres), photo envoyée après la création et jamais annoncée
+  à tort, retrait d'un leurre en attente sans serveur, double appui sans doublon.
+- **Photos de leurres : bucket public `lure-media`**, plus `catch-media`. Sur le projet Supabase réel,
+  `catch-media` est **privé** et n'accepte un envoi que dans `<userId>/…` : l'envoi vers `lures/<userId>/…`
+  y était refusé. `uploadFileToStorage` prend maintenant le bucket en paramètre.
+- `catch-media` privé a une autre conséquence, **pas encore corrigée ici** : `catch-detail.tsx` affiche les
+  photos de prises par `getPublicUrl`, qui ne fonctionne que pour un bucket public → une photo de prise envoyée
+  ne peut pas s'afficher (voir `DATABASE.md`, « Storage Buckets »). À garder en tête pour le constat R-C2.
+- Gardes de navigation (`login`, `(tabs)/_layout`) : la version de ce chantier a été gardée telle quelle.
+- Vérifications après fusion : voir la fin de `CLAUDE.md` et le message de commit de la fusion.
+
+## Objectif fixé par l'utilisateur
+
+Revue complète de l'app, en particulier la carte et le mode hors-ligne, puis correction.
+Quatre exigences : (1) l'app se charge hors-ligne, (2) la carte et les marqueurs
+fonctionnent, (3) on peut enregistrer une prise, (4) la synchronisation repart au retour du réseau.
+
+## Causes racines trouvées
+
+L'app était « en ligne d'abord » : le repli local ne se déclenchait que si le téléphone
+annonçait *aucun réseau*. Avec un signal faible (connecté, mais rien ne passe), presque
+tout attendait le réseau sans limite de temps.
+
+| # | Défaut | Où |
+|---|---|---|
+| 1 | Aucun timeout sur les appels Supabase → écrans figés sur un indicateur de chargement | partout |
+| 2 | Entrée dans l'app liée au rafraîchissement du jeton (jusqu'à ~60 s de réessais) et à `isConnected === false` → renvoi vers le login avec un signal faible | `AuthContext`, `(tabs)/_layout`, `login` |
+| 3 | **L'écran de login reste monté sous les onglets** (route initiale de la pile) et redirigeait vers l'accueil à chaque changement de session ou de réseau → l'écran ouvert (formulaire de prise en cours) était fermé, saisie perdue | `app/login.tsx` |
+| 4 | File d'attente lue au début d'une synchro et réécrite à la fin → une prise saisie *pendant* la synchro était effacée | `lib/offlineSync.ts` |
+| 5 | La synchro n'était tentée qu'une fois, à l'instant du retour du réseau, quand l'OS n'a pas encore validé l'accès internet → abandon, jamais de réessai | `SyncManager` dans `app/_layout.tsx` |
+| 6 | Un envoi de photo sans timeout laissait le verrou de synchro bloqué pour toute la session ; les photos en échec étaient abandonnées | `lib/offlineSync.ts` |
+| 7 | Envoi des photos impossible sur React Native : supabase-js met le Blob dans un FormData que la couche réseau native refuse (« Unrecognized FormData part ») ; erreur avalée | `lib/uploadMedia.ts` |
+| 8 | Une requête partie sans jeton valide reçoit « 0 ligne » sans erreur (RLS) → cette liste vide écrasait le cache local | écrans + `lib/catchCache.ts` |
+| 9 | Hors-ligne, la liste des leurres était remplacée par une liste vide et le cache détruit | `lib/lureStorage.ts` |
+| 10 | Carte : voile qui bloquait les gestes à chaque chargement ; recadrage à chaque retour sur l'onglet ; sur web la carte était détruite et recréée, et sa feuille de style venait d'un CDN | `map.tsx`, `map.web.tsx` |
+| 11 | Les prises saisies hors-ligne n'apparaissaient nulle part avant d'être synchronisées | écrans |
+| 12 | Doublon possible : un envoi dont la réponse se perdait était réinséré | `log-catch.tsx`, synchro |
+
+## Nouvelle architecture (« local d'abord »)
+
+```
+écran ──lit──▶ lib/catchStore.ts ──▶ cache serveur (AsyncStorage) + file d'attente
+écran ──écrit─▶ lib/offlineQueue.ts (file, verrou)  ──▶ lib/offlineSync.ts ──▶ Supabase
+                                         ▲
+                              lib/syncEngine.ts (QUAND synchroniser)
+```
+
+| Fichier | Rôle |
+|---|---|
+| `lib/net.ts` | `isOnline()` (internet utilisable) vs `mayReachNetwork()` (un réseau existe : la synchro tente quand même) ; `withTimeout`, `fetchWithTimeout`, `isNetworkError` |
+| `lib/supabase.ts` | `supabaseFetch` : timeout sur chaque requête + refus local des requêtes de données sans session ; `readStoredAuthUser()` (identité locale, sans réseau) ; URL/clé surchargeables par `EXPO_PUBLIC_SUPABASE_URL` / `EXPO_PUBLIC_SUPABASE_ANON_KEY` |
+| `lib/uuid.ts` | UUID créé sur l'appareil = clé primaire de la prise → envoi rejouable sans doublon (erreur 23505 traitée comme un succès) |
+| `lib/offlineQueue.ts` | File d'attente : toute modification relit et réécrit sous verrou ; migration de l'ancien format ; médias locaux |
+| `lib/offlineSync.ts` | Un passage de synchro : prise, puis médias, puis météo rétroactive ; erreur réseau = on arrête et on réessaiera ; refus serveur = élément « bloqué », conservé |
+| `lib/syncEngine.ts` | Déclencheurs : changement réseau, premier plan, ajout à la file, session disponible, réessais 15 s → 5 min |
+| `lib/catchStore.ts` + `lib/hooks/useCatches.ts` | Source unique des prises pour accueil, carte, stats, détail |
+| `lib/tripStorage.ts` | Voyages : lecture locale instantanée, envoi en arrière-plan, `refreshTripsFromServer()` |
+| `lib/lureStorage.ts` + `lib/hooks/useLureBox.ts` | Leurres : cache jamais vidé sur échec, création possible hors-ligne (`pending`, `syncPendingLures`) — depuis la fusion du 22 décembre, les écrans passent par `useLureBox()` (voir ci-dessous) |
+| `lib/uploadMedia.ts` | Envoi natif en flux (`expo-file-system` `createUploadTask`) ; Blob sur web |
+| `contexts/AuthContext.tsx` | `sessionStatus` : `loading / active / restoring / expired / signedOut` ; `cachedUserId` effacé seulement par une déconnexion explicite |
+| `components/SyncStatusBanner.tsx` | Bandeau « n prises en attente » / « session expirée » |
+
+Règles à respecter dans tout nouveau code :
+- un écran ne lit jamais les prises dans Supabase directement : `useCatches()` ;
+- enregistrer une prise = `enqueueCatch()` (jamais d'insert direct depuis un écran) ;
+- ne pas utiliser `supabase.auth.getSession()` pour connaître l'utilisateur hors-ligne
+  (elle déclenche un rafraîchissement réseau) : `useAuth().cachedUserId` ou `readStoredAuthUser()` ;
+- la garde `isFocused` dans `app/login.tsx` ne doit pas être retirée (défaut n° 3).
+
+## Deuxième revue complète (après la compilation de l'APK)
+
+Faite après le commit `e6bf32f` (celui de l'APK installé). **Aucune de ces corrections
+n'est dans cet APK** : il faut recompiler pour les avoir sur le téléphone.
+
+« Test » = un test de régression de `__tests__/` couvre le défaut (pour A2, C1, C2, C3 et
+L1, il a été vérifié que ce test échoue sur l'ancien code). « Raisonné » = établi en
+lisant le code ou la bibliothèque, sans test. Rien n'a été vérifié sur un appareil.
+
+| # | Défaut | Preuve | Commit |
+|---|---|---|---|
+| S1 | Une photo en échec retenait l'envoi de **toutes les prises suivantes** | Test | `f66f98a` |
+| S2 | Une photo était marquée « refusée » après de simples coupures réseau | Test | `f66f98a` |
+| S3 | Envoi natif : une photo refusée par le serveur disparaissait sans trace | Test | `f66f98a` |
+| S4 | Délai fixe sur l'envoi d'une photo : un envoi lent mais qui avance était annulé | Test | `f66f98a` |
+| S5 | La météo à compléter n'était gardée qu'en mémoire (perdue au redémarrage) | Test | `f66f98a` |
+| S6 | Une prise en attente supprimée pendant son envoi revenait du serveur | Test | `f66f98a` |
+| S8 | iOS : chemins absolus des photos invalides après une mise à jour de l'app | Raisonné | `f66f98a` |
+| S9 | Android : tout le cache des prises dans une seule ligne AsyncStorage (taille limitée) | Test | `f66f98a` |
+| M1 | Android : annuler le calendrier du filtre de la carte appliquait la date du jour | Test | `efed6c0` |
+| M2 | Toucher un groupe serré de marqueurs ne l'ouvrait jamais | Test | `efed6c0` |
+| M3 | Prises au même endroit : une seule atteignable | Test | `efed6c0` |
+| M4 | Carte : tous les marqueurs recalculés et affichés à chaque geste | Test | `efed6c0` |
+| W1 | Web : filtre de dates décalé d'un jour (UTC / local) | Test du calcul commun | `efed6c0` |
+| A2 | Chaque prise saisie depuis un voyage empilait une copie de tous les onglets | Test | `56c41e5` |
+| C1 | Double appui sur « Enregistrer » = deux prises | Test | `56c41e5` |
+| C2 | Prise saisie après coup : météo du mauvais moment (jour UTC + heure locale ; repli sur la météo actuelle) | Test | `56c41e5` |
+| C3 | Android : annuler le calendrier du formulaire ouvrait quand même l'heure | Test | `56c41e5` |
+| C4 | Photo ajoutée en modification : perdue sans message si l'envoi échouait | Raisonné | `56c41e5` |
+| C5 | « Dupliquer » rejoué après une réponse perdue = deux copies | Raisonné | `56c41e5` |
+| A1 | Unités changées hors-ligne écrasées au lancement suivant par le profil | Test | `f236b1f` |
+| A4 | Android : « retour » sur l'accueil ramenait à l'écran de connexion | Raisonné | `f236b1f` |
+| T1 | Voyages communs à l'appareil : un second compte voyait ceux du premier, et ses envois étaient refusés | Test | `f236b1f` |
+| T2 | « Relancer ce voyage » pendant un voyage : l'ancien restait « en cours » sur le serveur et revenait | Test | `f236b1f` |
+| T3 | Double appui sur la prise rapide / le démarrage rapide = doublon | Raisonné | `f236b1f` |
+| L1 | **Créer un leurre depuis le formulaire de prise échouait dès que l'on était en ligne** (champ du formulaire envoyé comme colonne) — défaut d'origine | Test | `f236b1f` |
+| L2 | « Mes leurres » : hors-ligne avec session expirée, « Sauvegarder » ne faisait rien | Raisonné | `f236b1f` |
+| L3 | Photo d'un leurre créé depuis le formulaire de prise : ignorée | Test de la fonction (pas des écrans) | `f236b1f` |
+| ST1 | Stats : meilleure journée calculée en UTC et affichée avec un jour de retard | Test | `f236b1f` |
+| ST2 | Stats : prises de nuit (minuit à 5 h) dans aucune tranche horaire | Test | `f236b1f` |
+
+Nouveaux modules : `lib/weatherHistory.ts`, `lib/catchWeather.ts`, `lib/mapClusters.ts`,
+`lib/statsMath.ts`, `lib/hooks/useQueueSummary.ts`.
+
+### Constaté, non corrigé
+
+- « Site prometteur » compte comme une prise et comme une espèce dans les statistiques et
+  le résumé de l'accueil (choix de produit à confirmer).
+- Espèces personnalisées, espèces actives et couleurs des marqueurs : propres à l'appareil
+  (ni par compte, ni synchronisées).
+- Modifier ou supprimer un leurre exige le réseau (un leurre en attente peut être retiré).
+- Un lien profond portant des jetons est accepté tel quel par `setSession` (durcissement).
+- `createZone` peut créer une zone en double si la réponse se perd (pas d'identifiant client).
+- Détail d'une prise : une modification qui ne touche aucune ligne (prise supprimée
+  ailleurs) est annoncée comme réussie ; l'écran se corrige au rafraîchissement suivant.
+
+## Troisième revue, indépendante (sur le code du second APK)
+
+Faite sur le commit `89fbeca` (celui du second APK, build `662669be`) par cinq relecteurs
+indépendants, un par domaine (mise à jour par-dessus l'app installée, synchronisation,
+carte native, saisie d'une prise, voyages / réglages / leurres), chacun suivi d'un
+vérificateur chargé de RÉFUTER ses constats, tests temporaires à l'appui.
+
+Résultat : 24 constats (21 distincts), **23 confirmés, 1 incertain, aucun réfuté, aucun de
+gravité haute**. Aucun n'empêche les quatre exigences avec l'app au premier plan ;
+plusieurs se verraient sur le terrain (R-C1, R-C2, R-M1, R-S5).
+
+**Aucune de ces corrections n'est dans l'APK `662669be`.** État au moment d'écrire ces
+lignes : corrections EN COURS, en quatre lots, chacun sur une branche locale
+`review-fix/<lot>` (non poussée : elle disparaît avec le conteneur de travail) ; à
+reporter sur la branche de travail une fois vérifiées. « Origine » : R = régression (cela
+marchait dans l'APK d'origine `e6bf32f`), I = correction incomplète de la deuxième revue,
+A = antérieur au chantier de la deuxième revue.
+
+| # | Constat | Gravité | Origine | Lot |
+|---|---|---|---|---|
+| R-S1 | File : un élément « prise envoyée, plus rien à envoyer » (app tuée juste après la dernière photo) n'est jamais retiré → « 1 restant » permanent, réessais sans fin | faible | R | `sync` |
+| R-S2 | Météo à compléter : abandonnée après 8 échecs, y compris de simples coupures réseau | moyenne | I | `sync` |
+| R-S3 | Prise en attente supprimée : aucun passage demandé, suppression serveur non réessayée, envoi « en vol » non noté → la prise peut revenir | faible | I | `sync` |
+| R-S4 | Voyages et leurres modifiés hors-ligne : non renvoyés par les réessais du moteur (seulement au prochain changement de réseau / retour au premier plan) | faible | A | `sync` |
+| R-S5 | Android : aucun passage ne DÉMARRE tant que l'app est en arrière-plan ou l'écran verrouillé (minuteurs JS suspendus) ; il part au retour au premier plan | moyenne | A | `sync` (atténuation) |
+| R-S6 | Météo historique d'une prise vieille de 16 à 17 jours : période demandée trop courte → « pas de donnée » définitif | faible | A | `sync` |
+| R-T1 | Voyages d'une installation utilisée avec deux comptes : une ligne de l'autre compte fait refuser TOUT l'envoi des voyages | faible | I | `trips-lures` |
+| R-T2 | Voyage laissé « en cours » sur le serveur par un ancien build : redevient le voyage actif quand le voyage courant est terminé | faible | A | `trips-lures` |
+| R-T3 | Une lecture du serveur commencée avant un changement local de voyage peut l'écraser | faible | A | `trips-lures` |
+| R-L1 | « Mes leurres » : « Sauvegarder » reste sans effet tant qu'un envoi précédent est en cours | faible | R | `trips-lures` |
+| R-C1 | GPS : la recherche abandonne après ~17 s et une position arrivée ensuite est ignorée (GPS « froid », sans réseau) | moyenne | A | `catch-screens` |
+| R-C2 | Détail d'une prise : ses photos disparaissent dès que la prise est synchronisée, jusqu'à la fin de l'envoi ET la réouverture de l'écran ; une photo refusée n'est jamais montrée | moyenne | A | `catch-screens` |
+| R-C3 | Android : les dialogues de date et d'heure sont remis à leur valeur de départ par tout nouveau rendu de l'écran | faible | A | `catch-screens` |
+| R-C4 | `router.back()` après une attente, sans vérifier que l'écran est toujours au premier plan | faible | A | `catch-screens` |
+| R-C5 | Météo d'un autre moment conservée quand l'heure est ramenée à « maintenant » et que la recherche échoue | faible | I | `catch-screens` |
+| R-C6 | Détail : profondeur saisie avec une virgule tronquée (12,5 → 12) | faible | A | `catch-screens` |
+| R-M1 | Android : pastilles de groupe dessinées à 52 pixels PHYSIQUES (un tiers de la taille voulue) | moyenne | A | `map` |
+| R-M2 | Android (nouvelle architecture) : épingles en vue personnalisée dessinées dans une image de 100 × 100 px → rognées et décalées sur écran dense | faible | A | `map` |
+| R-M3 | (incertain) Groupe impossible à ouvrir si la carte refuse de zoomer autant que demandé | faible | I | `map` |
+| R-M4 | Android : calendrier du filtre de dates réinitialisé par tout nouveau rendu | faible | A | `map` |
+| R-M5 | « Ma position » dézoome un peu plus à chaque appui | faible | R | `map` |
+
+Module commun déjà livré (commit `1c48f79`) : `lib/androidDateTimePicker.ts` — dialogues
+de date et d'heure d'Android ouverts par un appel (R-C3, R-M4).
+
+Décision laissée à l'utilisateur (R-S5) : une vraie synchronisation en arrière-plan
+(téléphone en poche, app fermée) demande une tâche de fond native
+(`expo-background-task`), donc un module natif de plus et des essais sur appareil.
+
+## État de la vérification
+
+| Vérification | État |
+|---|---|
+| `npx tsc --noEmit` | OK (seule erreur : `components/ExternalLink.tsx`, antérieure au chantier — les types de routes ne sont pas générés hors d'un `expo start`) |
+| `npm test` (Jest, 18 fichiers dans `__tests__/`) | **265 tests réussis** (au commit `f236b1f`), dont l'écran de carte natif (`map.tsx`, carte Google simulée), le formulaire de prise et l'envoi natif des photos |
+| Scénario navigateur `e2e/offline-scenario.mjs` | **25 vérifications sur 25** (relancé au commit `f236b1f`) |
+| Bundle Android (`npx expo export -p android`) | OK au commit `f236b1f` : le code mobile se compile (ne prouve pas son comportement à l'exécution) |
+| Appareil Android / iOS réel | **Jamais testé.** Aucun émulateur dans l'environnement de travail |
+
+### Ce que le scénario navigateur prouve
+
+L'app réelle (export web) tourne contre un faux serveur Supabase (`e2e/mock-supabase.mjs`)
+qui applique les mêmes règles que le vrai (chacun ses lignes, clé primaire unique) et
+permet d'injecter des pannes.
+
+| Exigence | Vérifié |
+|---|---|
+| Se charge hors-ligne | Serveur injoignable **et** jeton expiré : données affichées en ~350 ms, pas de renvoi vers le login, aucun indicateur de chargement bloqué. Jeton révoqué : l'app reste utilisable et invite à se reconnecter |
+| Carte et marqueurs | Un marqueur par prise ; les prises non envoyées y figurent ; la carte n'est plus recréée ni recadrée au changement d'onglet ; feuille de style embarquée (aucun CDN) |
+| Enregistrer une prise | ~30 ms, serveur joignable ou non ; visible aussitôt à l'accueil (« En attente »), sur la carte et dans Réglages ; son détail s'ouvre |
+| Synchronisation au retour | Serveur de retour sans aucun signal du navigateur : envoyée en 3 s. Mode avion levé : 0,5 s. Insertion rejouée après deux réponses perdues : une seule ligne. Aucun doublon |
+| Divers | Un rafraîchissement du jeton ne ferme plus le formulaire en cours ; aucune requête de données n'est partie sans session |
+
+Limite de cette preuve : c'est la version **web**. Elle partage toute la logique (file,
+synchro, magasin, authentification, écrans) avec le mobile, mais pas la carte native
+(`react-native-maps`), ni l'envoi natif des photos, ni la détection réseau d'Android.
+
+### Relancer le scénario navigateur
+
+```bash
+node e2e/mock-supabase.mjs
+```
+```bash
+EXPO_PUBLIC_SUPABASE_URL=http://localhost:54321 EXPO_PUBLIC_SUPABASE_ANON_KEY=test-anon-key npx expo export -p web --output-dir /tmp/dist-e2e
+```
+```bash
+node e2e/static-server.mjs /tmp/dist-e2e 8081
+```
+```bash
+node e2e/offline-scenario.mjs
+```
+Playwright n'est pas une dépendance du projet (chargé par `require`, installation globale).
+Les captures d'écran vont dans `e2e/shots/` (ignoré par git).
+
+## Compiler l'APK Android (EAS)
+
+L'utilisateur installe des APK du profil `preview` (distribution interne), tous signés
+avec la clé EAS par défaut du projet `@nitram54/PecheLog` : un nouvel APK `preview`
+s'installe **par-dessus** l'app existante, données locales conservées.
+
+- Un jeton Expo (compte de service « Claude », admin du compte `nitram54`) est enregistré
+  comme secret réseau de l'environnement cloud « Maison » pour `api.expo.dev`. Le proxy
+  l'injecte ; le CLI a seulement besoin d'une valeur fictive :
+  ```bash
+  EXPO_TOKEN=proxy-injected npx eas-cli build -p android --profile preview --non-interactive --no-wait
+  ```
+- Les clés `EXPO_PUBLIC_GOOGLE_MAPS_KEY` et `EXPO_PUBLIC_OPENWEATHER_API_KEY` sont dans
+  l'environnement EAS `preview` (aussi `production` et `development`).
+- **Ne pas compiler sans jeton valide** (consigne de l'utilisateur) : pas de compilation
+  locale signée avec une autre clé, qui obligerait à désinstaller l'app et perdrait les
+  prises non synchronisées.
+- Compilation du commit `e6bf32f` : build `5d159bed-c1de-460c-9c9e-3da1a89be052`
+  (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/5d159bed-c1de-460c-9c9e-3da1a89be052).
+  **Cet APK ne contient pas les corrections de la deuxième revue** (voir plus haut).
+- Compilation du commit `89fbeca` (22 décembre, accord de l'utilisateur) : build
+  `662669be-716c-4494-95d1-9e3d0e82cf50`, réussi
+  (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/662669be-716c-4494-95d1-9e3d0e82cf50).
+  Il contient les corrections de la deuxième revue, **pas celles de la troisième**.
+  Le fichier APK expire le 5 janvier 2027.
+- Ne pas lancer une nouvelle compilation sans l'accord de l'utilisateur (son quota EAS).
+
+## Reste à faire
+
+0. **Terminer la troisième revue** : reporter les quatre lots `review-fix/*` sur la
+   branche de travail, relancer toutes les vérifications, puis **recompiler l'APK** (avec
+   l'accord de l'utilisateur).
+1. **Tester sur un téléphone** (l'APK `662669be` suffit pour les trois premiers points ;
+   sur Android, lever le mode avion depuis le volet des réglages rapides, l'app restant
+   affichée, ou revenir dans l'app : voir R-S5), en priorité :
+   - démarrage en mode avion après plus d'une heure d'inactivité ;
+   - saisie avec 1 barre de signal, puis retour du réseau ;
+   - envoi d'une photo — le nouvel envoi natif (`expo-file-system`) n'a jamais tourné sur un appareil ;
+   - carte native : marqueurs, prise en attente, bouton « tout voir », plus de recadrage automatique.
+2. Décider du fond de carte hors-ligne (voir les limites ci-dessous).
+3. Ce fichier peut être supprimé une fois ces points traités : `CLAUDE.md` décrit
+   maintenant la nouvelle architecture (section « Mode hors-ligne »).
+
+## Limites connues, non traitées
+
+- **Fond de carte hors-ligne** : les marqueurs s'affichent toujours, mais les tuiles
+  dépendent de ce que Google/Apple Maps a gardé en mémoire. Une vraie carte hors-ligne
+  demande un fournisseur de tuiles (les conditions d'OpenStreetMap interdisent le
+  téléchargement en masse) et des essais sur appareil.
+- **Modifier / supprimer / dupliquer une prise déjà synchronisée** exige toujours le réseau
+  (lecture seule hors-ligne). Une prise en attente peut être supprimée.
+- **Web** : pas de service worker, donc la page ne se recharge pas sans réseau ; sur web
+  les photos d'une prise en attente sont perdues si la page est rechargée avant l'envoi.
+
+## À signaler à l'utilisateur
+
+- `app/login.tsx` contient l'adresse et le mot de passe d'un compte de test en clair
+  (bouton affiché en développement seulement, mais présents dans le dépôt).
+- L'ajout de `jest` / `jest-expo` a fait monter de quelques versions correctives des
+  paquets d'outillage `@expo/*` dans `package-lock.json` (aucune bibliothèque d'exécution).
+- Aucune migration SQL n'est nécessaire (`catches.id`, `catch_media.id` et `user_lures.id`
+  acceptaient déjà un UUID fourni). `DATABASE.md` a seulement été complété : la colonne
+  `user_lures.photo_url`, utilisée par l'app et présente sur le serveur, n'y figurait pas.

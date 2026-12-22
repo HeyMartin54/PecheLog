@@ -8,10 +8,13 @@ import {
   displayLength,
   displayTemp,
   displayWeight,
-  loadSettings,
+  loadSettingsState,
   pullSettingsFromProfile,
   pushSettingsToProfile,
+  sameUnits,
   saveSettings,
+  saveSettingsMeta,
+  type SettingsMeta,
 } from '@/lib/settingsStorage';
 
 type SettingsContextValue = {
@@ -45,44 +48,70 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const hasLocalValue = useRef(false);
+  // Valeur courante, lisible par les traitements asynchrones
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  // Suivi PERSISTÉ de la synchronisation des unités (voir settingsStorage)
+  const metaRef = useRef<SettingsMeta>({ unitsKnown: false, unitsUnsynced: false });
+  const setMeta = (patch: Partial<SettingsMeta>) => {
+    metaRef.current = { ...metaRef.current, ...patch };
+    saveSettingsMeta(metaRef.current);
+  };
 
   // Chargement initial : AsyncStorage est la source de vérité.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const local = await loadSettings();
+      const { settings: local, meta } = await loadSettingsState();
       if (cancelled) return;
+      metaRef.current = meta;
+      settingsRef.current = local;
       setSettings(local);
       setSettingsLoaded(true);
     })();
     return () => { cancelled = true; };
   }, []);
 
-  // Premier lancement sur un nouvel appareil : récupérer les unités du profil
-  // (best-effort, ne remplace jamais un choix local déjà fait).
+  // Session disponible :
+  //  - un choix d'unités fait sur CET appareil attend encore d'être envoyé
+  //    (fait hors-ligne, ou envoi échoué) → on l'envoie, on ne l'écrase jamais ;
+  //  - les unités de cet appareil ne sont pas encore connues (nouvel appareil)
+  //    → on reprend celles du profil, une seule fois.
   useEffect(() => {
-    if (!settingsLoaded || !user?.id || hasLocalValue.current) return;
+    if (!settingsLoaded || !user?.id) return;
+    const userId = user.id;
     let cancelled = false;
     (async () => {
-      const remote = await pullSettingsFromProfile(user.id);
-      if (cancelled || !remote || hasLocalValue.current) return;
-      setSettings((prev) => {
-        const merged = { ...prev, ...remote };
-        saveSettings(merged);
-        return merged;
-      });
+      if (metaRef.current.unitsUnsynced) {
+        const sent = settingsRef.current;
+        const ok = await pushSettingsToProfile(userId, sent);
+        // (sauf si un autre choix a été fait pendant l'envoi : il reste à envoyer)
+        if (ok && sameUnits(sent, settingsRef.current)) setMeta({ unitsUnsynced: false });
+        return;
+      }
+      if (metaRef.current.unitsKnown) return;
+      const remote = await pullSettingsFromProfile(userId);
+      if (cancelled || !remote || metaRef.current.unitsKnown) return;
+      setMeta({ unitsKnown: true });
+      const merged = { ...settingsRef.current, ...remote };
+      settingsRef.current = merged;
+      setSettings(merged);
+      saveSettings(merged);
     })();
     return () => { cancelled = true; };
   }, [settingsLoaded, user?.id]);
 
   const updateSettings = useCallback((partial: Partial<AppSettings>) => {
-    hasLocalValue.current = true;
-    setSettings((prev) => {
-      const merged = { ...prev, ...partial };
-      saveSettings(merged);
-      if (user?.id) pushSettingsToProfile(user.id, merged); // best-effort, non bloquant
-      return merged;
+    const merged = { ...settingsRef.current, ...partial };
+    const unitsChanged = !sameUnits(merged, settingsRef.current);
+    settingsRef.current = merged;
+    setSettings(merged);
+    saveSettings(merged);
+    // La langue est une préférence d'appareil : elle ne concerne pas le profil.
+    if (!unitsChanged) return;
+    setMeta({ unitsKnown: true, unitsUnsynced: true });
+    if (!user?.id) return; // sera envoyé dès qu'une session sera disponible
+    pushSettingsToProfile(user.id, merged).then((ok) => {
+      if (ok && sameUnits(merged, settingsRef.current)) setMeta({ unitsUnsynced: false });
     });
   }, [user?.id]);
 

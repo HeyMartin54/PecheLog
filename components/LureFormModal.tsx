@@ -101,6 +101,12 @@ type Props = {
   canEditCatalog?: boolean;
   /** false = catalogue non installé côté serveur → ancien formulaire (leurre privé). */
   catalogEnabled?: boolean;
+  /**
+   * Création sans réseau : le leurre sera gardé sur l'appareil et envoyé plus tard.
+   * Le formulaire se limite alors à ce qui peut être enregistré (pas de fiche du
+   * catalogue, pas de photo) et le dit.
+   */
+  offline?: boolean;
   /** Ouvre un leurre privé directement en mode « Publier ». */
   startPublishing?: boolean;
   /** Création : texte proposé comme modèle (ex. ce qui vient d'être cherché). */
@@ -143,7 +149,8 @@ export default function LureFormModal({
   visible,
   lure,
   canEditCatalog = false,
-  catalogEnabled = true,
+  catalogEnabled: catalogEnabledProp = true,
+  offline = false,
   startPublishing = false,
   initialModel,
   onSave,
@@ -157,6 +164,8 @@ export default function LureFormModal({
   const { getColor } = useSpeciesColors();
 
   const isCreate = !lure;
+  // Sans réseau, une fiche du catalogue ne peut pas être publiée : formulaire simple.
+  const catalogEnabled = catalogEnabledProp && !(offline && isCreate);
   const isLinked = !!lure?.catalog_lure_id;
   const isPrivateEdit = !!lure && !isLinked;
   const linkedCatalog = isLinked ? (lure?.catalog ?? null) : null;
@@ -171,6 +180,9 @@ export default function LureFormModal({
 
   const initialForm = useRef<FormState>(EMPTY_FORM);
   const wasVisible = useRef(false);
+  // Un seul enregistrement à la fois : deux appuis rapprochés passent tous deux
+  // avant que l'état `saving` ne soit rendu — une référence, elle, est immédiate.
+  const savingRef = useRef(false);
   const similarTicket = useRef(0);
 
   // (Ré)initialise le formulaire à l'OUVERTURE seulement : la liste des leurres
@@ -184,6 +196,7 @@ export default function LureFormModal({
       setNameTouched(!!lure);
       setPublishing(!!lure && !lure.catalog_lure_id && startPublishing && catalogEnabled);
       setSaving(false);
+      savingRef.current = false;
       setSimilar([]);
     }
     wasVisible.current = visible;
@@ -344,7 +357,7 @@ export default function LureFormModal({
   };
 
   const handleSave = async () => {
-    if (saving) return;
+    if (saving || savingRef.current) return;
     const draft = buildDraft();
     const problem = validateLureDraft(draft, showCatalogFields);
     if (problem) {
@@ -374,10 +387,12 @@ export default function LureFormModal({
       }
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       await onSave(draft, { publish: isPrivateEdit && publishing });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -474,7 +489,15 @@ export default function LureFormModal({
             </View>
           )}
 
-          {/* Photo */}
+          {/* Création sans réseau : ce qui sera enregistré, et ce qui attendra */}
+          {offline && isCreate && (
+            <View style={styles.notice}>
+              <Text style={styles.noticeText}>{t('lureForm.offlineHint')}</Text>
+            </View>
+          )}
+
+          {/* Photo (pas en création sans réseau : elle ne pourrait pas être envoyée) */}
+          {!(offline && isCreate) && (
           <View style={styles.fieldGroup}>
             <Text style={styles.fieldLabel}>{t('lureForm.photo')}</Text>
             {shownPhotoUri ? (
@@ -504,6 +527,7 @@ export default function LureFormModal({
               </TouchableOpacity>
             )}
           </View>
+          )}
 
           {/* C. Fiche d'un autre utilisateur — lecture seule */}
           {showReadOnlyCatalog && linkedCatalog && (
