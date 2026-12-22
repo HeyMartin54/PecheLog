@@ -17,6 +17,7 @@ import {
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -90,6 +91,13 @@ const SIZE_OPTIONS: SizeCategory[] = ['small', 'medium', 'large', 'trophy'];
 
 export default function CatchDetailScreen() {
   const router = useRouter();
+  // router.back() et router.push() agissent sur l'écran DU DESSUS, quel que
+  // soit celui qui les appelle. Après une attente (réseau, stockage), le
+  // pêcheur a pu quitter cet écran : on ne navigue que s'il est encore devant,
+  // sinon c'est l'écran ouvert depuis (un formulaire de prise en cours de
+  // saisie) qui serait fermé ou recouvert.
+  const navigation = useNavigation();
+  const isFocused = useIsFocused();
   const { id, edit } = useLocalSearchParams<{ id: string; edit?: string }>();
   const isWeb = Platform.OS === 'web';
   const { user, cachedUserId } = useAuth();
@@ -283,13 +291,15 @@ export default function CatchDetailScreen() {
   }, [id, stored, catch_, storeLoading, remoteTried]);
 
   // La prise a disparu du magasin alors qu'elle était affichée (supprimée sur
-  // un autre appareil) → on quitte l'écran.
+  // un autre appareil) → on quitte l'écran. Si un autre écran est ouvert
+  // par-dessus (la copie d'une prise, en cours de modification), on attend
+  // d'être revenu devant : « retour » fermerait cet autre écran.
   useEffect(() => {
-    if (!catch_ || stored || storeLoading || !remoteTried || leavingRef.current || deleting) return;
+    if (!isFocused || !catch_ || stored || storeLoading || !remoteTried || leavingRef.current || deleting) return;
     leavingRef.current = true;
     router.back();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stored, catch_, storeLoading, remoteTried]);
+  }, [stored, catch_, storeLoading, remoteTried, isFocused]);
 
   useEffect(() => {
     if (!knownUserId) return;
@@ -610,8 +620,10 @@ export default function CatchDetailScreen() {
       const created = data as unknown as CachedCatch;
       applyServerCatch(created);
 
-      // Ouvre la nouvelle prise par-dessus l'originale, directement en édition.
-      router.push(`/catch-detail?id=${created.id}&edit=1`);
+      // Ouvre la nouvelle prise par-dessus l'originale, directement en édition
+      // (sauf si cet écran a été quitté pendant la requête : la copie existe,
+      // elle est dans la liste).
+      if (navigation.isFocused()) router.push(`/catch-detail?id=${created.id}&edit=1`);
     } finally {
       setDuplicating(false);
     }
@@ -681,7 +693,7 @@ export default function CatchDetailScreen() {
         // supprimée aussi (sinon elle réapparaissait plus tard).
         if (knownUserId) await discardPendingCatch(catch_!.id, knownUserId);
         else await removeQueueItem(catch_!.id, { deleteMedia: true });
-        router.back();
+        if (navigation.isFocused()) router.back();
         return;
       }
 
@@ -695,7 +707,9 @@ export default function CatchDetailScreen() {
         // elles n'ont plus de destination (elles finiraient en « refusées »).
         await removeQueueItem(catch_!.id, { deleteMedia: true }).catch(() => undefined);
         removeLocalCatch(catch_!.id);
-        router.back();
+        // Écran quitté pendant la requête : la suppression est faite, on ne
+        // touche pas à la navigation.
+        if (navigation.isFocused()) router.back();
       }
     } finally {
       setDeleting(false);

@@ -128,7 +128,7 @@ jest.mock('@/components/LureFormModal', () => ({ __esModule: true, default: () =
 
 import CatchDetailScreen from '@/app/catch-detail';
 import { saveCatchesCache, type CachedCatch } from '@/lib/catchCache';
-import { applyServerCatch, resetCatchStoreForTests } from '@/lib/catchStore';
+import { applyServerCatch, getCatchById, removeLocalCatch, resetCatchStoreForTests } from '@/lib/catchStore';
 import { enqueueCatch, getQueue, updateQueueItem } from '@/lib/offlineQueue';
 import { resetSyncForTests, trySyncOfflineCatches } from '@/lib/offlineSync';
 import type { CatchPayload } from '@/lib/types';
@@ -568,5 +568,109 @@ describe('détail : date et heure en mode édition', () => {
 
     expect(savedRow().caught_at).toBe(chosen.toISOString());
     expect(savedRow().temperature_c).toBe(historicalTemp(chosen));
+  });
+});
+
+// ─── Navigation après une attente ────────────────────────────────────────────
+
+describe('détail : navigation après une opération qui a pris du temps', () => {
+  it('suppression, cas normal : retour à l\'écran précédent, une seule fois', async () => {
+    await seedSyncedCatch();
+    const r = await renderDetail();
+
+    await press(r, 'detail.delete');
+    await press(r, 'detail.confirmYes');
+    await flush();
+
+    expect(server.rows('catches')).toHaveLength(0);
+    expect(getCatchById(CATCH_ID)).toBeNull();
+    expect(mockRouter.back).toHaveBeenCalledTimes(1);
+  });
+
+  it('RÉGRESSION : l\'écran a été quitté pendant la suppression → la prise est supprimée, mais « retour » ne ferme PAS l\'écran ouvert depuis', async () => {
+    await seedSyncedCatch();
+    const r = await renderDetail();
+    await press(r, 'detail.delete');
+
+    // Signal faible : la réponse du serveur tarde
+    server.latencyMs = 150;
+    const confirm = button(r, 'detail.confirmYes');
+    await act(async () => { void confirm.props.onPress(); });
+
+    // Le pêcheur n'attend pas : il quitte l'écran et ouvre autre chose
+    mockFocus.current = false;
+    await act(async () => { renderer?.unmount(); });
+    renderer = null;
+    await flush(300);
+
+    // Le travail est fait…
+    expect(server.rows('catches')).toHaveLength(0);
+    expect(getCatchById(CATCH_ID)).toBeNull();
+    // …sans toucher à la navigation (l'écran du dessus n'est plus celui-ci)
+    expect(mockRouter.back).not.toHaveBeenCalled();
+  });
+
+  it('RÉGRESSION : même garde pour une prise en attente retirée de la file', async () => {
+    net.__setState({ isConnected: false, isInternetReachable: false });
+    await enqueueCatch({ payload: payload({ id: CATCH_ID }) });
+    const r = await renderDetail();
+    await press(r, 'detail.delete');
+
+    const confirm = button(r, 'detail.confirmYes');
+    await act(async () => {
+      void confirm.props.onPress();
+      mockFocus.current = false; // quitté avant la fin de l'écriture locale
+    });
+    await flush();
+
+    expect(await getQueue()).toEqual([]);
+    expect(mockRouter.back).not.toHaveBeenCalled();
+  });
+
+  it('duplication, cas normal : la copie s\'ouvre en édition', async () => {
+    await seedSyncedCatch();
+    const r = await renderDetail();
+
+    await press(r, 'detail.duplicate');
+    await flush();
+
+    expect(server.rows('catches')).toHaveLength(2);
+    const copy = server.rows('catches').find((c) => c.id !== CATCH_ID)!;
+    expect(mockRouter.push).toHaveBeenCalledTimes(1);
+    expect(mockRouter.push).toHaveBeenCalledWith(`/catch-detail?id=${copy.id}&edit=1`);
+  });
+
+  it('RÉGRESSION : l\'écran a été quitté pendant la duplication → la copie existe, mais rien ne s\'ouvre par-dessus l\'écran en cours', async () => {
+    await seedSyncedCatch();
+    const r = await renderDetail();
+
+    server.latencyMs = 150;
+    const duplicate = button(r, 'detail.duplicate');
+    await act(async () => { void duplicate.props.onPress(); });
+    mockFocus.current = false;
+    await flush(300);
+
+    expect(server.rows('catches')).toHaveLength(2);
+    const copy = server.rows('catches').find((c) => c.id !== CATCH_ID)!;
+    expect(getCatchById(String(copy.id))).not.toBeNull(); // connue localement
+    expect(mockRouter.push).not.toHaveBeenCalled();
+  });
+
+  it('RÉGRESSION : la prise disparaît (supprimée ailleurs) pendant qu\'un autre écran est au-dessus → cet écran ne se ferme qu\'à son retour au premier plan', async () => {
+    await seedSyncedCatch();
+    const r = await renderDetail();
+
+    // Un autre écran est ouvert par-dessus (la copie, en cours de modification)
+    mockFocus.current = false;
+    await act(async () => { r.update(<CatchDetailScreen />); });
+    await act(async () => { removeLocalCatch(CATCH_ID); });
+    await flush();
+    expect(mockRouter.back).not.toHaveBeenCalled();
+
+    // Retour sur cet écran : la prise n'existe plus, il se ferme
+    mockFocus.current = true;
+    await act(async () => { r.update(<CatchDetailScreen />); });
+    await flush();
+    expect(mockRouter.back).toHaveBeenCalledTimes(1);
   });
 });
