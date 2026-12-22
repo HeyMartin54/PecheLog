@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -106,14 +106,17 @@ function Capture({
       if (cancelledRef.current) return;
       try {
         // data-uri : géré nativement par react-native-maps (uri.startsWith("data:")).
-        // width/height explicites → bitmap de taille définie.
-        const uri = await captureRef(ref, {
-          format: 'png',
-          quality: 1,
-          result: 'data-uri',
-          width: size,
-          height: size,
-        });
+        // iOS : width/height sont en points (le système applique l'échelle de l'écran).
+        // Android : ce sont des pixels de SORTIE (ViewShot.java réduit la capture à
+        // cette taille) et Google Maps dessine le bitmap d'un marqueur pixel pour
+        // pixel : 52 px donnaient une pastille d'un tiers de la taille voulue. Sans
+        // width/height, l'image a exactement la taille en pixels de la vue.
+        const uri = await captureRef(
+          ref,
+          Platform.OS === 'android'
+            ? { format: 'png', quality: 1, result: 'data-uri' }
+            : { format: 'png', quality: 1, result: 'data-uri', width: size, height: size },
+        );
         if (cancelledRef.current) return;
         if (isValidPng(uri)) {
           onCaptured(spec.sig, uri);
