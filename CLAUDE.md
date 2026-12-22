@@ -583,7 +583,7 @@ les scripts — en respectant ces règles, quel que soit l'outil :
 | Script | État sur le projet réel |
 |--------|-------------------------|
 | `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ✅ **appliqué et vérifié** le 22 décembre 2026 ; compte Google du propriétaire ajouté à `app_admins` |
-| `supabase/lure_media_bucket.sql` (bucket public des photos de leurres) | ⏳ **pas encore appliqué** (essai à blanc réussi le 22 décembre 2026) |
+| `supabase/lure_media_bucket.sql` (bucket public des photos de leurres) | ✅ **appliqué et vérifié** le 22 décembre 2026 (`catch-media` inchangé, toujours privé) |
 | Zones de partage — `shared_zones`, `zone_shares`, RPC (SQL dans DATABASE.md) | ❌ **absent du projet réel**, et pas encore de script versionné dans `supabase/` : la fonctionnalité « Zones » ne peut pas fonctionner tant que ce n'est pas fait |
 
 ### Accès et méthode (en place depuis le 22 décembre 2026)
