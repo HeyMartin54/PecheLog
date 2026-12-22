@@ -181,6 +181,31 @@ describe('leurres créés hors-ligne', () => {
     expect(notified).toEqual([USER]);
   });
 
+  it('un leurre créé PENDANT l\'envoi des leurres en attente n\'est pas effacé du cache', async () => {
+    const first = newPendingLure(USER, fields);
+    await setCachedLures(USER, [first]);
+    // Pendant que le serveur reçoit le premier leurre, l'utilisateur en crée un second
+    const second = newPendingLure(USER, { ...fields, name: 'Créé pendant l\'envoi' });
+    server.onRequest = async () => {
+      server.onRequest = null;
+      await setCachedLures(USER, [first, second]);
+    };
+
+    await syncPendingLures(USER);
+
+    const cached = await getCachedLures(USER);
+    expect(cached.map((l) => [l.name, l.pending])).toEqual([
+      ['Cuillère maison', undefined],
+      ['Créé pendant l\'envoi', true],
+    ]);
+  });
+
+  it('les écritures du cache se font dans l\'ordre où elles sont demandées', async () => {
+    const writes = [1, 2, 3, 4, 5].map((n) => setCachedLures(USER, [lure(`l${n}`, `Leurre ${n}`)]));
+    await Promise.all(writes);
+    expect((await getCachedLures(USER)).map((l) => l.name)).toEqual(['Leurre 5']);
+  });
+
   it('sans rien en attente : aucune requête', async () => {
     await setCachedLures(USER, [lure('l1', 'Rapala')]);
     expect(await syncPendingLures(USER)).toBe(true);

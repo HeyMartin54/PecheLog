@@ -200,9 +200,10 @@ subscribeLureCache((userId) => {
     if (state.userId !== userId) return;
     const sent = new Set(cached.filter((l) => !l.pending).map((l) => l.id));
     if (state.lures.some((l) => l.pending && sent.has(l.id))) {
-      setState({
-        lures: state.lures.map((l) => (l.pending && sent.has(l.id) ? { ...l, pending: undefined } : l)),
-      });
+      const lures = state.lures.map((l) => (l.pending && sent.has(l.id) ? { ...l, pending: undefined } : l));
+      setState({ lures });
+      // La liste en mémoire fait foi : on la réinscrit entière dans le cache.
+      void setCachedLures(userId, lures);
     }
     // Envoi fait par le moteur : relire le serveur (date de création, autres appareils).
     if (!syncingPendingHere && storeSessionUserId === userId) void refreshFromNetwork(userId, true);

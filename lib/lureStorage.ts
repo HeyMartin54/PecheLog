@@ -99,10 +99,37 @@ export async function getCachedLures(userId: string): Promise<UserLure[]> {
   }
 }
 
-export async function setCachedLures(userId: string, lures: UserLure[]): Promise<void> {
-  try {
-    await AsyncStorage.setItem(cacheKey(userId), JSON.stringify(lures));
-  } catch {}
+// Toutes les écritures du cache passent l'une APRÈS l'autre. Deux écritures
+// peuvent être demandées presque en même temps (le magasin des leurres qui
+// enregistre un nouveau leurre, le moteur de synchronisation qui note un envoi) :
+// sans cet ordre, une lecture-modification-écriture pouvait réécrire une liste
+// lue AVANT l'autre écriture, et faire disparaître du cache un leurre tout juste créé.
+let cacheWrites: Promise<void> = Promise.resolve();
+
+function inCacheOrder(task: () => Promise<void>): Promise<void> {
+  const run = cacheWrites.then(task).catch(() => undefined);
+  cacheWrites = run;
+  return run;
+}
+
+/** Remplace la liste en cache (à sa place dans la file des écritures). */
+export function setCachedLures(userId: string, lures: UserLure[]): Promise<void> {
+  const serialized = JSON.stringify(lures);
+  return inCacheOrder(() => AsyncStorage.setItem(cacheKey(userId), serialized));
+}
+
+/**
+ * Modifie la liste en cache à partir de son contenu DU MOMENT : la lecture et
+ * l'écriture se font d'un seul tenant, aucune autre écriture ne s'intercale.
+ */
+export function updateCachedLures(
+  userId: string,
+  update: (lures: UserLure[]) => UserLure[],
+): Promise<void> {
+  return inCacheOrder(async () => {
+    const latest = await getCachedLures(userId);
+    await AsyncStorage.setItem(cacheKey(userId), JSON.stringify(update(latest)));
+  });
 }
 
 /** Tri alphabétique par nom (même ordre partout dans l'app). */
@@ -257,10 +284,8 @@ export async function syncPendingLures(userId: string): Promise<boolean> {
   }
 
   if (sent.size > 0) {
-    // Relire le cache : il a pu changer pendant les envois
-    const latest = await getCachedLures(userId);
-    await setCachedLures(
-      userId,
+    // Le cache a pu changer pendant les envois : on part de son contenu du moment.
+    await updateCachedLures(userId, (latest) =>
       latest.map((l) => (sent.has(l.id) ? { ...l, pending: undefined } : l)),
     );
     cacheListeners.forEach((listener) => {
