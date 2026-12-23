@@ -358,6 +358,11 @@ s'installe **par-dessus** l'app existante, données locales conservées.
   Il contient la refonte hors-ligne jusqu'à `2584f83`, le catalogue commun de leurres (Phase 1) et les photos
   de prises par adresses signées. Il ne contient **ni** les corrections de la troisième revue **ni** le commit
   `873c072` (écritures du cache des leurres faites l'une après l'autre). Le fichier APK expire le 5 janvier 2027.
+- Compilation du commit `5aa4162` (23 décembre, branche réunie après la seconde fusion, accord de l'utilisateur) :
+  build `f4a2708a-b908-49b0-bc7b-e5eae82e6f12`, réussi en 13 minutes
+  (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/f4a2708a-b908-49b0-bc7b-e5eae82e6f12).
+  **C'est l'APK de référence** : refonte hors-ligne complète (corrections de la troisième revue comprises),
+  catalogue commun de leurres (Phase 1), photos de prises par adresses signées. Le fichier APK expire le 6 janvier 2027.
 - Le même jeton Expo est aussi enregistré sur l'environnement cloud « PecheLog » (celui de la branche réunie).
 - Pas d'autre compilation depuis `claude/affectionate-curie-utsmwc` (branche figée à `3ae91be`) : le prochain
   build part de la branche réunie, qui contient maintenant les correctifs de la troisième revue.
@@ -366,10 +371,9 @@ s'installe **par-dessus** l'app existante, données locales conservées.
 ## Reste à faire
 
 0. ~~Fusionner une seconde fois cette branche dans la branche combinée~~ — **fait** (commit `eeea47d`, voir
-   le haut de ce fichier). Reste : **compiler un APK depuis la branche combinée**, avec l'accord de
-   l'utilisateur (l'APK `2ecc385e` date d'avant cette seconde fusion : il n'a pas les corrections de la
-   troisième revue).
-1. **Tester sur un téléphone** (l'APK `662669be` suffit pour les trois premiers points ;
+   le haut de ce fichier), et ~~compiler un APK depuis la branche combinée~~ — **fait** (build `f4a2708a`,
+   commit `5aa4162`).
+1. **Tester sur un téléphone** avec l'APK `f4a2708a` (l'ancien `662669be` suffisait pour les trois premiers points ;
    sur Android, lever le mode avion depuis le volet des réglages rapides, l'app restant
    affichée, ou revenir dans l'app : voir R-S5), en priorité :
    - démarrage en mode avion après plus d'une heure d'inactivité ;
