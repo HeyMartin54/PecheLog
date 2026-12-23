@@ -1,8 +1,9 @@
 # Passation — refonte du mode hors-ligne de PêcheLog
 
 > À donner tel quel au prochain modèle / à la prochaine session.
-> Branche d'origine : `claude/affectionate-curie-utsmwc` (pas de PR ouverte). Rien n'a été fusionné dans la branche
-> par défaut (`master`). Depuis le 22 décembre 2026, ce chantier est aussi dans `claude/youthful-lovelace-nv8sy5`.
+> Branche d'origine : `claude/affectionate-curie-utsmwc` (figée à `3ae91be`). Ce chantier a été réuni avec le
+> catalogue de leurres dans `claude/youthful-lovelace-nv8sy5`, puis fusionné dans la branche par défaut (`master`)
+> par la PR nº 4, le 23 décembre 2026, à la demande de l'utilisateur après son essai de l'APK `f4a2708a` sur téléphone.
 
 ## ⚠️ Fusion du 22 décembre 2026 avec le catalogue commun de leurres
 
