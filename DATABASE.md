@@ -60,6 +60,7 @@ CREATE TABLE user_lures (
   size        TEXT,
   color       TEXT,
   notes       TEXT,
+  photo_url   TEXT,                       -- adresse publique de la photo (bucket catch-media)
   created_at  TIMESTAMPTZ DEFAULT now(),
   updated_at  TIMESTAMPTZ DEFAULT now()
 );

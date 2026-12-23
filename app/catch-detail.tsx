@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -17,6 +17,7 @@ import {
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -24,10 +25,18 @@ import LocationPickerMap from '@/components/LocationPickerMap';
 import LurePicker from '@/components/LurePicker';
 import ShareCatchCard from '@/components/ShareCatchCard';
 import { buildCatchShareMessage, shareCatchText } from '@/lib/shareCatch';
-import { fetchWithTimeout } from '@/lib/net';
+import { withTimeout } from '@/lib/net';
+import { dismissAndroidPickers, pickAndroidDateTime } from '@/lib/androidDateTimePicker';
 import { supabase } from '@/lib/supabase';
 import { uploadMediaFile } from '@/lib/uploadMedia';
-import { loadCatchesCache } from '@/lib/catchCache';
+import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
+import { applyServerCatch, removeLocalCatch } from '@/lib/catchStore';
+import { fetchWeatherForMoment, type FormWeather } from '@/lib/catchWeather';
+import { discardPendingCatch, requestWeatherBackfill } from '@/lib/offlineSync';
+import { requestSync } from '@/lib/syncEngine';
+import { generateUuid } from '@/lib/uuid';
+import { getQueueItem, removeQueueItem, resolveMediaUri, subscribeQueue } from '@/lib/offlineQueue';
+import { useCatches } from '@/lib/hooks/useCatches';
 import { useCatchMediaUrls } from '@/lib/hooks/useCatchMediaUrls';
 import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
 import { useAuth } from '@/contexts/AuthContext';
@@ -43,92 +52,17 @@ function windDegToCompass(deg: number): string {
   return dirs[Math.round(deg / 45) % 8];
 }
 
-type WeatherData = {
-  tempC: number | null;
-  windKmh: number | null;
-  windDeg: number | null;
-  conditions: string | null;
-  conditionsIcon: string;
-};
-
-function getWeatherConditionFr(main: string, cloudiness: number): { label: string; icon: string } {
-  switch (main) {
-    case 'Clear': return { label: 'Ensoleillé', icon: '☀️' };
-    case 'Clouds':
-      if (cloudiness < 25) return { label: 'Peu nuageux', icon: '🌤' };
-      if (cloudiness < 75) return { label: 'Partiellement nuageux', icon: '⛅' };
-      return { label: 'Nuageux', icon: '☁️' };
-    case 'Rain':
-    case 'Drizzle': return { label: 'Pluie', icon: '🌧' };
-    case 'Thunderstorm': return { label: 'Orage', icon: '⛈' };
-    case 'Snow': return { label: 'Neige', icon: '🌨' };
-    case 'Mist':
-    case 'Fog':
-    case 'Haze': return { label: 'Brume', icon: '🌫' };
-    default: return { label: main, icon: '🌡' };
-  }
-}
-
-async function fetchWeatherFromOpenWeather(lat: number, lon: number): Promise<WeatherData | null> {
-  const apiKey = process.env.EXPO_PUBLIC_OPENWEATHER_API_KEY;
-  if (!apiKey) return null;
-  try {
-    const res = await fetchWithTimeout(
-      `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&units=metric&appid=${apiKey}`,
-      {},
-      8000,
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const tempC = typeof data?.main?.temp === 'number' ? data.main.temp : null;
-    const windMs = typeof data?.wind?.speed === 'number' ? data.wind.speed : null;
-    const windKmh = windMs != null ? windMs * 3.6 : null;
-    const windDeg = typeof data?.wind?.deg === 'number' ? data.wind.deg : null;
-    const weatherMain: string = data?.weather?.[0]?.main ?? '';
-    const cloudiness: number = typeof data?.clouds?.all === 'number' ? data.clouds.all : 50;
-    const { label, icon } = weatherMain ? getWeatherConditionFr(weatherMain, cloudiness) : { label: null, icon: '🌡' };
-    return { tempC, windKmh, windDeg, conditions: label, conditionsIcon: icon };
-  } catch { return null; }
-}
-
 function dtFmtDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function dtFmtTime(d: Date): string {
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+/** Un lieu et un moment (à la minute, comme les sélecteurs) : voir refreshEditWeather. */
+function weatherKey(lat: number | null, lon: number | null, at: Date): string {
+  return `${lat},${lon},${Math.floor(at.getTime() / 60000)}`;
 }
 
-async function fetchWeatherForDatetime(lat: number, lon: number, datetime: Date): Promise<WeatherData | null> {
-  const diffMs = Date.now() - datetime.getTime();
-  const diffDays = diffMs / (1000 * 60 * 60 * 24);
-
-  if (diffMs < 60 * 60 * 1000) return fetchWeatherFromOpenWeather(lat, lon);
-
-  try {
-    const dateStr = datetime.toISOString().slice(0, 10);
-    const baseUrl = diffDays <= 92
-      ? `https://api.open-meteo.com/v1/forecast?past_days=${Math.ceil(diffDays)}&forecast_days=1`
-      : `https://archive-api.open-meteo.com/v1/archive?start_date=${dateStr}&end_date=${dateStr}`;
-    const url = `${baseUrl}&latitude=${lat}&longitude=${lon}&hourly=temperature_2m,windspeed_10m,winddirection_10m,cloudcover&timezone=auto`;
-    const res = await fetchWithTimeout(url, {}, 8000);
-    if (!res.ok) throw new Error(`Open-Meteo ${res.status}`);
-    const data = await res.json();
-    const times: string[] = data.hourly?.time ?? [];
-    const targetHour = datetime.getHours();
-    const idx = times.findIndex((t) => t.startsWith(dateStr) && new Date(t).getHours() === targetHour);
-    if (idx === -1) throw new Error('Heure non trouvée');
-    const tempC = data.hourly.temperature_2m?.[idx] ?? null;
-    const windKmh = data.hourly.windspeed_10m?.[idx] ?? null;
-    const windDeg = data.hourly.winddirection_10m?.[idx] ?? null;
-    const cloudiness: number = data.hourly.cloudcover?.[idx] ?? 50;
-    const weatherMain = cloudiness < 20 ? 'Clear' : cloudiness < 70 ? 'Clouds' : 'Overcast';
-    const { label, icon } = getWeatherConditionFr(weatherMain, cloudiness);
-    return { tempC, windKmh, windDeg, conditions: label, conditionsIcon: icon };
-  } catch (e) {
-    console.warn('[Weather] Open-Meteo historique échoué, fallback courant', e);
-    return fetchWeatherFromOpenWeather(lat, lon);
-  }
+function dtFmtTime(d: Date): string {
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 type CatchDetail = {
@@ -156,22 +90,57 @@ const SIZE_OPTIONS: SizeCategory[] = ['small', 'medium', 'large', 'trophy'];
 
 export default function CatchDetailScreen() {
   const router = useRouter();
+  // router.back() et router.push() agissent sur l'écran DU DESSUS, quel que
+  // soit celui qui les appelle. Après une attente (réseau, stockage), le
+  // pêcheur a pu quitter cet écran : on ne navigue que s'il est encore devant,
+  // sinon c'est l'écran ouvert depuis (un formulaire de prise en cours de
+  // saisie) qui serait fermé ou recouvert.
+  const navigation = useNavigation();
+  const isFocused = useIsFocused();
   const { id, edit } = useLocalSearchParams<{ id: string; edit?: string }>();
   const isWeb = Platform.OS === 'web';
-  const { user } = useAuth();
+  const { user, cachedUserId } = useAuth();
+  const knownUserId = user?.id ?? cachedUserId;
   const { settings, t, locale, fmtTemp, fmtWeight, fmtLength } = useSettings();
   const isConnected = useNetworkStatus();
   const insets = useSafeAreaInsets();
 
+  // ─── Source des données ────────────────────────────────────────────────────
+  // La prise est lue dans le magasin local (cache du serveur + file d'attente) :
+  // elle s'affiche tout de suite, avec ou sans réseau, y compris si elle n'a
+  // pas encore été synchronisée. Le serveur n'est consulté qu'en arrière-plan,
+  // pour rafraîchir la ligne et récupérer ses médias.
+  const { catches, loading: storeLoading } = useCatches();
+  const stored = useMemo(
+    () => (id ? catches.find((c) => c.id === id) ?? null : null),
+    [catches, id],
+  );
+  const isPending = stored?.pending === true;
+
   const [catch_, setCatch] = useState<CatchDetail | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [fromCache, setFromCache] = useState(false);
+  // Le serveur a-t-il été consulté (avec ou sans succès) pour cette prise ?
+  const [remoteTried, setRemoteTried] = useState(false);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [duplicating, setDuplicating] = useState(false);
   const editParamConsumed = useRef(false);
+  // Numéro de la dernière demande de météo (voir refreshEditWeather)
+  const weatherSeq = useRef(0);
+  // Lieu et moment auxquels appartient la météo affichée en édition (null :
+  // aucune, elle a été effacée)
+  const weatherOwner = useRef<string | null>(null);
+  // Identifiant de la copie en cours de création : le MÊME d'un essai à l'autre,
+  // pour qu'un deuxième appui après une réponse perdue ne crée pas deux copies.
+  const duplicateIdRef = useRef<string | null>(null);
+  const editingRef = useRef(false);
+  editingRef.current = editing;
+  const leavingRef = useRef(false);
+
+  // Modifier / supprimer / dupliquer exigent une session et le réseau. Une prise
+  // en attente n'existe pas encore côté serveur : lecture seule (ou retrait).
+  const readOnly = isPending || !user?.id || isConnected === false;
 
   // Partage
   const [showShareModal, setShowShareModal] = useState(false);
@@ -193,17 +162,27 @@ export default function CatchDetailScreen() {
   // adresses signées (jamais `getPublicUrl`). Donne l'adresse à passer à <Image>.
   const mediaUri = useCatchMediaUrls(mediaItems, isConnected);
   const [newMedia, setNewMedia] = useState<{ uri: string; type: 'photo' | 'video' }[]>([]);
+  // Fichiers locaux de la file d'attente pour cette prise : pas encore envoyés,
+  // ou refusés par le serveur (la prise elle-même peut déjà être synchronisée)
+  const [pendingMedia, setPendingMedia] = useState<
+    { id: string; uri: string; type: 'photo' | 'video'; refused: boolean; sent?: boolean }[]
+  >([]);
+  // Augmente quand les médias en file changent → la liste du serveur est relue
+  const [mediaVersion, setMediaVersion] = useState(0);
   const [notes, setNotes] = useState('');
   const [latitude, setLatitude] = useState<number | null>(null);
   const [longitude, setLongitude] = useState<number | null>(null);
   const [showLocationPicker, setShowLocationPicker] = useState(false);
   const [pickerCoord, setPickerCoord] = useState<{ latitude: number; longitude: number } | null>(null);
   const [showLurePicker, setShowLurePicker] = useState(false);
+  // Position du moment, pour ce qui s'exécute APRÈS une attente (le résultat
+  // d'un dialogue Android arrive bien après le rendu qui l'a ouvert)
+  const coordsRef = useRef<{ latitude: number | null; longitude: number | null }>({ latitude: null, longitude: null });
+  coordsRef.current = { latitude, longitude };
 
   // Date/heure éditable + météo associée
   const [editDateTime, setEditDateTime] = useState<Date>(() => new Date());
   const [showDateTimePicker, setShowDateTimePicker] = useState(false);
-  const [datePickerMode, setDatePickerMode] = useState<'date' | 'time'>('date');
   const [editTempC, setEditTempC] = useState<number | null>(null);
   const [editWindKmh, setEditWindKmh] = useState<number | null>(null);
   const [editWindDeg, setEditWindDeg] = useState<number | null>(null);
@@ -212,85 +191,139 @@ export default function CatchDetailScreen() {
   const [webDate, setWebDate] = useState(() => dtFmtDate(new Date()));
   const [webTime, setWebTime] = useState(() => dtFmtTime(new Date()));
 
+  // 1) Affichage immédiat depuis le magasin local. Une mise à jour arrivée
+  //    pendant une édition n'écrase pas ce que l'utilisateur est en train de saisir.
+  useEffect(() => {
+    if (!stored || editingRef.current) return;
+    const detail = stored as unknown as CatchDetail;
+    setCatch(detail);
+    populateForm(detail);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stored]);
+
+  // 2) Rafraîchissement depuis le serveur + médias, en arrière-plan et borné.
+  //    Le résultat passe par le magasin (→ effet 1) : une seule source de vérité.
   useEffect(() => {
     if (!id) return;
-    loadCatch();
-  }, [id, isConnected]);
+    if (!user?.id || isPending || isConnected === false) {
+      setRemoteTried(true);
+      return;
+    }
+    let cancelled = false;
+    setRemoteTried(false);
+    (async () => {
+      try {
+        const [catchRes, mediaRes] = await withTimeout(
+          Promise.all([
+            supabase.from('catches').select(CATCH_SELECT_ALL).eq('id', id).maybeSingle(),
+            supabase
+              .from('catch_media')
+              .select('id, media_type, storage_path, thumbnail_path, local_uri, uploaded')
+              .eq('catch_id', id)
+              .order('created_at'),
+          ]),
+          15000,
+          'détail de la prise',
+        );
+        if (cancelled) return;
+        if (!catchRes.error) {
+          if (catchRes.data) {
+            if (!editingRef.current) applyServerCatch(catchRes.data as unknown as CachedCatch);
+          } else {
+            // Le serveur confirme que la prise n'existe plus (supprimée ailleurs)
+            removeLocalCatch(id);
+          }
+        }
+        if (!mediaRes.error && mediaRes.data) setMediaItems(mediaRes.data as CatchMedia[]);
+      } catch (e) {
+        console.warn('[CatchDetail] Rafraîchissement impossible (données locales affichées)', e);
+      } finally {
+        if (!cancelled) setRemoteTried(true);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [id, user?.id, isPending, isConnected, mediaVersion]);
+
+  // 3) Fichiers locaux de la file d'attente, tant qu'ils ne sont pas envoyés —
+  //    que la prise soit encore en attente ou déjà synchronisée. Les prises
+  //    partent AVANT leurs photos : ne regarder la file que pour une prise en
+  //    attente faisait disparaître la photo dès la confirmation de la prise,
+  //    et une photo refusée par le serveur n'était jamais affichée.
+  //    L'écran suit la file : quand un envoi aboutit, ou quand l'élément
+  //    disparaît, la liste du serveur est relue (effet 2).
+  useEffect(() => {
+    if (!id) { setPendingMedia([]); return; }
+    let cancelled = false;
+    let known: string | null | undefined; // undefined = file pas encore lue
+    const read = () => {
+      getQueueItem(id).then((item) => {
+        if (cancelled) return;
+        const signature = item
+          ? item.media.map((m) => `${m.id}:${m.uploaded ? 1 : 0}:${m.blocked ? 1 : 0}`).join('|')
+          : null;
+        if (signature === known) return;
+        const firstRead = known === undefined;
+        known = signature;
+        const local: { id: string; uri: string; type: 'photo' | 'video'; refused: boolean; sent?: boolean }[] = [];
+        for (const m of item?.media ?? []) {
+          if (m.uploaded) continue; // envoyé : c'est la version du serveur qui s'affiche
+          const uri = resolveMediaUri(m.uri);
+          if (uri) local.push({ id: m.id, uri, type: m.type, refused: m.blocked === true });
+        }
+        // Une vignette DÉJÀ à l'écran dont le fichier vient d'être envoyé reste
+        // affichée (sans mention) jusqu'à ce que la liste du serveur la
+        // contienne : c'est alors la version du serveur qui la remplace (même
+        // identifiant, voir `localMedia`). Sinon la photo disparaissait entre la
+        // fin de l'envoi et la relecture du serveur — qui peut tarder, ou
+        // échouer, sur un signal faible.
+        setPendingMedia((shown) => [
+          ...local,
+          ...shown
+            .filter((p) => !local.some((l) => l.id === p.id))
+            .map((p) => ({ ...p, refused: false, sent: true })),
+        ]);
+        if (!firstRead) setMediaVersion((v) => v + 1);
+      });
+    };
+    read();
+    // Tout événement de la file est traité de la même façon : relire l'élément
+    const unsubscribe = subscribeQueue(() => read());
+    return () => { cancelled = true; unsubscribe(); };
+  }, [id]);
+
+  // 4) Introuvable partout (ni localement, ni sur le serveur) → retour
+  useEffect(() => {
+    if (!id || stored || catch_ || storeLoading || !remoteTried || leavingRef.current) return;
+    leavingRef.current = true;
+    if (isConnected === false || !user?.id) {
+      Alert.alert(t('detail.offlineTitle'), t('detail.offlineBody'));
+    } else {
+      Alert.alert(t('common.error'), t('detail.loadError'));
+    }
+    router.back();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, stored, catch_, storeLoading, remoteTried]);
+
+  // La prise a disparu du magasin alors qu'elle était affichée (supprimée sur
+  // un autre appareil) → on quitte l'écran. Si un autre écran est ouvert
+  // par-dessus (la copie d'une prise, en cours de modification), on attend
+  // d'être revenu devant : « retour » fermerait cet autre écran.
+  useEffect(() => {
+    if (!isFocused || !catch_ || stored || storeLoading || !remoteTried || leavingRef.current || deleting) return;
+    leavingRef.current = true;
+    router.back();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stored, catch_, storeLoading, remoteTried, isFocused]);
 
   // Arrivée depuis « Dupliquer » : ouvrir directement en mode édition (une seule fois)
   useEffect(() => {
-    if (catch_ && edit === '1' && !fromCache && !editParamConsumed.current) {
+    if (catch_ && edit === '1' && !readOnly && !editParamConsumed.current) {
       editParamConsumed.current = true;
       setEditing(true);
     }
-  }, [catch_, edit, fromCache]);
+  }, [catch_, edit, readOnly]);
 
-  async function loadCatch() {
-    setLoading(true);
-
-    // Hors-ligne : chercher dans le cache local
-    if (isConnected === false) {
-      if (user?.id) {
-        const cached = await loadCatchesCache(user.id);
-        const found = cached?.find((c) => c.id === id);
-        if (found) {
-          const detail = found as unknown as CatchDetail;
-          setCatch(detail);
-          populateForm(detail);
-          setFromCache(true);
-          setLoading(false);
-          return;
-        }
-      }
-      Alert.alert(t('detail.offlineTitle'), t('detail.offlineBody'));
-      router.back();
-      return;
-    }
-
-    setFromCache(false);
-    try {
-      const [catchRes, mediaRes] = await Promise.all([
-        supabase
-          .from('catches')
-          .select(
-            'id, species, lure, latitude, longitude, lake_name, depth_meters, depth_source, ' +
-            'temperature_c, wind_speed_kmh, wind_direction_deg, speed_kmh, weather_conditions, ' +
-            'size_category, weight_lbs, length_inches, notes, caught_at',
-          )
-          .eq('id', id)
-          .single(),
-        supabase
-          .from('catch_media')
-          .select('id, media_type, storage_path, thumbnail_path, local_uri, uploaded')
-          .eq('catch_id', id)
-          .order('created_at'),
-      ]);
-
-      if (catchRes.error || !catchRes.data) {
-        // Tentative de fallback sur le cache
-        if (user?.id) {
-          const cached = await loadCatchesCache(user.id);
-          const found = cached?.find((c) => c.id === id);
-          if (found) {
-            const detail = found as unknown as CatchDetail;
-            setCatch(detail);
-            populateForm(detail);
-            setFromCache(true);
-            return;
-          }
-        }
-        Alert.alert(t('common.error'), t('detail.loadError'));
-        router.back();
-        return;
-      }
-
-      setCatch(catchRes.data as unknown as CatchDetail);
-      populateForm(catchRes.data as unknown as CatchDetail);
-      setMediaItems((mediaRes.data ?? []) as CatchMedia[]);
-    } finally {
-      setLoading(false);
-    }
-  }
+  const loading = !catch_;
 
   function populateForm(data: CatchDetail) {
     setSpecies(data.species ?? '');
@@ -326,10 +359,13 @@ export default function CatchDetailScreen() {
     setEditWindKmh(data.wind_speed_kmh ?? null);
     setEditWindDeg(data.wind_direction_deg ?? null);
     setEditConditions(data.weather_conditions ?? null);
+    weatherOwner.current = weatherKey(data.latitude ?? null, data.longitude ?? null, dt);
   }
 
   function handleEditToggle() {
     if (editing && catch_) {
+      // Abandon : une réponse météo encore en route ne doit plus rien modifier
+      weatherSeq.current += 1;
       populateForm(catch_);
       setNewMedia([]);
     }
@@ -360,50 +396,73 @@ export default function CatchDetailScreen() {
     }
   };
 
+  const applyEditWeather = (weather: FormWeather | null) => {
+    setEditTempC(weather?.tempC ?? null);
+    setEditWindKmh(weather?.windKmh ?? null);
+    setEditWindDeg(weather?.windDeg ?? null);
+    setEditConditions(weather?.conditions ?? null);
+  };
+
+  /**
+   * Heure ou lieu modifiés : la météo enregistrée doit rester celle du moment
+   * et du lieu de la prise. La météo affichée appartient à un lieu et à un
+   * moment (weatherOwner) : dès qu'une demande en concerne d'autres, elle est
+   * effacée AVANT la recherche, et n'est remise qu'en cas de succès. Si la
+   * recherche échoue ou est impossible, la prise est donc enregistrée sans
+   * météo (la synchronisation la complétera) — jamais avec celle d'un autre
+   * moment ou d'un autre lieu, que la synchronisation ne corrigerait pas.
+   * Seule la réponse de la DERNIÈRE demande est appliquée.
+   */
+  const refreshEditWeather = async (lat: number, lon: number, at: Date = editDateTime) => {
+    const seq = ++weatherSeq.current;
+    const owner = weatherKey(lat, lon, at);
+    if (owner !== weatherOwner.current) {
+      applyEditWeather(null);
+      weatherOwner.current = null;
+    }
+    const weather = await fetchWeatherForMoment(lat, lon, at);
+    if (seq !== weatherSeq.current) return;
+    if (weather) {
+      applyEditWeather(weather);
+      weatherOwner.current = owner;
+    }
+  };
+
   const handleDateTimeCommit = async (dt: Date) => {
     setEditDateTime(dt);
     setWebDate(dtFmtDate(dt));
     setWebTime(dtFmtTime(dt));
-    if (latitude == null || longitude == null) return;
-    const weather = await fetchWeatherForDatetime(latitude, longitude, dt);
-    if (weather) {
-      setEditTempC(weather.tempC);
-      setEditWindKmh(weather.windKmh);
-      setEditWindDeg(weather.windDeg);
-      setEditConditions(weather.conditions);
-    }
+    const { latitude: lat, longitude: lon } = coordsRef.current;
+    if (lat == null || lon == null) return;
+    await refreshEditWeather(lat, lon, dt);
   };
 
-  const refreshEditWeather = async (lat: number, lon: number) => {
-    const w = await fetchWeatherForDatetime(lat, lon, editDateTime);
-    if (w) {
-      setEditTempC(w.tempC);
-      setEditWindKmh(w.windKmh);
-      setEditWindDeg(w.windDeg);
-      setEditConditions(w.conditions);
-    }
+  // iOS seulement (sélecteur intégré à l'écran)
+  const handlePickerChange = (_event: unknown, selected?: Date) => {
+    if (selected) handleDateTimeCommit(selected);
   };
 
-  const handlePickerChange = (_: any, selected?: Date) => {
-    if (Platform.OS === 'android') {
-      setShowDateTimePicker(false);
-      if (!selected) return;
-      if (datePickerMode === 'date') {
-        const merged = new Date(selected);
-        merged.setHours(editDateTime.getHours(), editDateTime.getMinutes(), 0, 0);
-        setEditDateTime(merged);
-        setDatePickerMode('time');
-        setShowDateTimePicker(true);
-      } else {
-        const merged = new Date(editDateTime);
-        merged.setHours(selected.getHours(), selected.getMinutes(), 0, 0);
-        handleDateTimeCommit(merged);
-        setDatePickerMode('date');
-      }
-    } else {
-      if (selected) handleDateTimeCommit(selected);
-    }
+  /**
+   * Android : date puis heure dans des dialogues ouverts par un APPEL (voir
+   * lib/androidDateTimePicker.ts). Le composant <DateTimePicker> rouvrait le
+   * dialogue à chaque nouveau rendu de l'écran, ce qui effaçait le choix en
+   * cours, et son résultat arrivait à la fonction d'un rendu périmé.
+   * Annuler au calendrier : rien ne change. Annuler à l'horloge : le jour
+   * choisi est gardé, avec l'heure inchangée.
+   * Aucun état « occupé » ne dépend de cet appel : si un dialogue est déjà
+   * ouvert, Android ne répond jamais au second.
+   */
+  const openAndroidDateTime = async () => {
+    const picked = await pickAndroidDateTime(editDateTime, { maximumDate: new Date() });
+    // Rien de choisi, ou édition terminée pendant que le dialogue était ouvert
+    if (!picked || !editingRef.current) return;
+    handleDateTimeCommit(picked);
   };
+  // Écran fermé alors que le dialogue de date est ouvert : le fermer aussi
+  // (le composant <DateTimePicker> le faisait en se démontant).
+  useEffect(() => () => {
+    if (Platform.OS === 'android') dismissAndroidPickers();
+  }, []);
 
   const pickMediaFile = async (useCamera: boolean) => {
     let result: ImagePicker.ImagePickerResult;
@@ -451,11 +510,15 @@ export default function CatchDetailScreen() {
 
     setSaving(true);
     try {
+      // Saisie en pieds. Le clavier numérique français propose la virgule :
+      // sans la remplacer, « 12,5 » était enregistré comme 12. Une saisie qui
+      // n'est pas un nombre est ignorée (pas de profondeur).
+      const depthFeet = parseFloat(depthMeters.replace(',', '.'));
       const updates = {
         species: species.trim(),
         lure: lure.trim() || null,
         lake_name: lakeName.trim() || null,
-        depth_meters: depthMeters !== '' ? parseFloat(depthMeters) * 0.3048 : null,
+        depth_meters: Number.isFinite(depthFeet) ? depthFeet * 0.3048 : null,
         size_category: sizeMode === 'approx' ? sizeCategory : null,
         weight_lbs:
           sizeMode === 'measures' && weightLbs !== ''
@@ -471,7 +534,8 @@ export default function CatchDetailScreen() {
         caught_at: editDateTime.toISOString(),
         temperature_c: editTempC,
         wind_speed_kmh: editWindKmh,
-        wind_direction_deg: editWindDeg,
+        // La colonne est INTEGER : une valeur décimale ferait échouer l'écriture
+        wind_direction_deg: editWindDeg != null ? Math.round(editWindDeg) : null,
         weather_conditions: editConditions,
       };
 
@@ -485,23 +549,45 @@ export default function CatchDetailScreen() {
         return;
       }
 
-      setCatch({ ...catch_, ...updates });
+      const updated = { ...catch_, ...updates };
+      setCatch(updated);
+      // Répercuter tout de suite sur l'accueil, la carte et les stats
+      const merged = { ...(stored ?? {}), ...updated } as unknown as CachedCatch;
+      applyServerCatch(merged);
 
-      // Upload des nouveaux médias ajoutés en mode édition
+      // Météo effacée (heure ou lieu changés sans pouvoir obtenir celle du
+      // moment) : la synchronisation la complétera dès que possible.
+      if (user?.id) {
+        requestWeatherBackfill(merged, user.id)
+          .then(() => requestSync('queue'))
+          .catch(() => undefined);
+      }
+
+      // Envoi des nouveaux médias ajoutés en mode édition. Un envoi en échec
+      // n'est JAMAIS abandonné en silence : le média reste dans la liste, le
+      // mode édition reste ouvert et l'utilisateur est prévenu (avant, la photo
+      // disparaissait de l'écran sans un mot et n'était jamais envoyée).
+      const failed: typeof newMedia = [];
       for (const item of newMedia) {
         try {
           const { storagePath } = await uploadMediaFile(item.uri, user!.id, catch_.id, item.type);
-          const { data: inserted } = await supabase
+          const { data: inserted, error: mediaError } = await supabase
             .from('catch_media')
             .insert({ catch_id: catch_.id, media_type: item.type, storage_path: storagePath, uploaded: true })
             .select()
             .single();
-          if (inserted) setMediaItems((prev) => [...prev, inserted as CatchMedia]);
+          if (mediaError || !inserted) throw mediaError ?? new Error('catch_media : aucune ligne créée');
+          setMediaItems((prev) => [...prev, inserted as CatchMedia]);
         } catch (mediaErr) {
           console.warn('[CatchDetail] Erreur upload media', mediaErr);
+          failed.push(item);
         }
       }
-      setNewMedia([]);
+      setNewMedia(failed);
+      if (failed.length > 0) {
+        Alert.alert(t('detail.mediaFailedTitle'), t('detail.mediaFailedBody', { n: failed.length }));
+        return;
+      }
       setEditing(false);
     } finally {
       setSaving(false);
@@ -514,7 +600,9 @@ export default function CatchDetailScreen() {
     try {
       // Copie tous les champs sauf l'id (et hors médias) → nouvelle prise éditable.
       // caught_at est conservé pour que l'utilisateur ajuste légèrement l'heure.
+      const newId = duplicateIdRef.current ?? (duplicateIdRef.current = generateUuid());
       const copy = {
+        id: newId,
         user_id: user.id,
         species: catch_.species,
         lure: catch_.lure,
@@ -535,28 +623,56 @@ export default function CatchDetailScreen() {
         caught_at: catch_.caught_at,
       };
 
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('catches')
         .insert(copy)
-        .select('id')
+        .select(CATCH_SELECT_ALL)
         .single();
+
+      if (error && (error as { code?: string }).code === '23505') {
+        // « Déjà là » : un essai précédent avait abouti sans que la réponse
+        // nous parvienne. On récupère cette copie au lieu d'en créer une autre.
+        ({ data, error } = await supabase
+          .from('catches')
+          .select(CATCH_SELECT_ALL)
+          .eq('id', newId)
+          .single());
+      }
 
       if (error || !data) {
         Alert.alert(t('common.error'), t('detail.duplicateError'));
         return;
       }
+      duplicateIdRef.current = null;
 
-      // Ouvre la nouvelle prise par-dessus l'originale, directement en édition.
-      router.push(`/catch-detail?id=${data.id}&edit=1`);
+      // La copie est connue localement avant même d'ouvrir son écran
+      const created = data as unknown as CachedCatch;
+      applyServerCatch(created);
+
+      // Ouvre la nouvelle prise par-dessus l'originale, directement en édition
+      // (sauf si cet écran a été quitté pendant la requête : la copie existe,
+      // elle est dans la liste).
+      if (navigation.isFocused()) router.push(`/catch-detail?id=${created.id}&edit=1`);
     } finally {
       setDuplicating(false);
     }
   }
 
+  // Un fichier de la file déjà présent dans la liste du serveur (même
+  // identifiant) n'est pas affiché une seconde fois.
+  const localMedia = pendingMedia.filter((p) => !mediaItems.some((m) => m.id === p.id));
+  // … mais son fichier local reste la solution de repli de la version du serveur :
+  // l'adresse signée de celle-ci se DEMANDE au serveur. Le temps de la réponse, ou
+  // sans réseau, la photo ne doit pas disparaître de l'écran.
+  const localUriById = new Map(pendingMedia.map((p) => [p.id, p.uri] as const));
+
   // Première photo de la prise, pour la carte visuelle de partage
-  // (adresse signée si elle est envoyée, sinon son fichier local).
+  // (adresse signée si elle est sur le serveur ; sinon la photo qui attend encore
+  // sur l'appareil).
   const sharePhoto = mediaItems.find((m) => m.media_type === 'photo');
-  const sharePhotoUri = sharePhoto ? mediaUri(sharePhoto, 'full') : null;
+  const sharePhotoUri = sharePhoto
+    ? (mediaUri(sharePhoto, 'full') ?? localUriById.get(sharePhoto.id) ?? null)
+    : (localMedia.find((m) => m.type === 'photo')?.uri ?? null);
 
   async function handleShareText() {
     if (!catch_) return;
@@ -599,12 +715,36 @@ export default function CatchDetailScreen() {
   async function handleDelete() {
     setDeleting(true);
     try {
+      // Prise jamais synchronisée : elle n'existe que dans la file locale
+      if (isPending) {
+        leavingRef.current = true;
+        // Pas un simple retrait de la file : si un envoi est en cours ou a déjà
+        // été tenté, la prise est peut-être sur le serveur — elle y sera
+        // supprimée aussi (sinon elle réapparaissait plus tard).
+        if (knownUserId) await discardPendingCatch(catch_!.id, knownUserId);
+        else await removeQueueItem(catch_!.id, { deleteMedia: true });
+        if (navigation.isFocused()) router.back();
+        return;
+      }
+
       const { error } = await supabase.from('catches').delete().eq('id', catch_!.id);
       if (error) {
         setConfirmDelete(false);
         Alert.alert(t('common.error'), t('detail.deleteError'));
       } else {
-        router.back();
+        leavingRef.current = true;
+        // Des photos de cette prise attendaient peut-être encore leur envoi :
+        // elles n'ont plus de destination (elles finiraient en « refusées »).
+        await removeQueueItem(catch_!.id, { deleteMedia: true }).catch(() => undefined);
+        removeLocalCatch(catch_!.id);
+        // Écran quitté pendant la requête : la suppression est faite, on ne
+        // touche pas à la navigation. Si un autre écran est seulement ouvert
+        // PAR-DESSUS (la copie d'une prise), celui-ci doit quand même se fermer
+        // quand il reviendra devant : on rend la main à l'effet « la prise a
+        // disparu du magasin » (sinon il restait affiché, modifiable, pour une
+        // prise qui n'existe plus).
+        if (navigation.isFocused()) router.back();
+        else leavingRef.current = false;
       }
     } finally {
       setDeleting(false);
@@ -643,10 +783,16 @@ export default function CatchDetailScreen() {
         <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
           <Text style={styles.backBtnText}>{t('detail.back')}</Text>
         </TouchableOpacity>
-        {fromCache ? (
+        {readOnly ? (
           <View style={styles.offlineBadge}>
-            <Ionicons name="cloud-offline-outline" size={12} color={colors.warning} />
-            <Text style={styles.offlineBadgeText}>{t('detail.readOnly')}</Text>
+            <Ionicons
+              name={isPending ? 'time-outline' : 'cloud-offline-outline'}
+              size={12}
+              color={colors.warning}
+            />
+            <Text style={styles.offlineBadgeText}>
+              {isPending ? t('sync.pendingBadge') : t('detail.readOnly')}
+            </Text>
           </View>
         ) : (
           <TouchableOpacity
@@ -773,7 +919,10 @@ export default function CatchDetailScreen() {
                   <>
                     <TouchableOpacity
                       style={styles.dateTimeButton}
-                      onPress={() => { setDatePickerMode('date'); setShowDateTimePicker(true); }}
+                      onPress={() => {
+                        if (Platform.OS === 'android') openAndroidDateTime();
+                        else setShowDateTimePicker(true);
+                      }}
                       activeOpacity={0.8}
                     >
                       <Text style={styles.dateTimeBtnIcon}>📅</Text>
@@ -790,8 +939,8 @@ export default function CatchDetailScreen() {
                     {showDateTimePicker && (
                       <DateTimePicker
                         value={editDateTime}
-                        mode={Platform.OS === 'ios' ? 'datetime' : datePickerMode}
-                        display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                        mode="datetime"
+                        display="spinner"
                         maximumDate={new Date()}
                         onChange={handlePickerChange}
                         locale={locale}
@@ -878,11 +1027,30 @@ export default function CatchDetailScreen() {
           )}
 
           {/* Thumbnails des médias */}
-          {(mediaItems.length > 0 || newMedia.length > 0 || editing) && (
+          {(mediaItems.length > 0 || newMedia.length > 0 || localMedia.length > 0 || editing) && (
             <View style={styles.mediaThumbnailRow}>
+              {localMedia.map((item) => (
+                <View key={`pending-${item.id}`} style={styles.mediaThumbnail}>
+                  <Image source={{ uri: item.uri }} style={styles.mediaThumbnailImg} />
+                  {item.type === 'video' && (
+                    <View style={styles.videoOverlay}>
+                      <Text style={styles.videoIcon}>▶</Text>
+                    </View>
+                  )}
+                  {!item.sent && (
+                    <View style={[styles.mediaStateBadge, item.refused && styles.mediaStateBadgeRefused]}>
+                      <Text style={styles.mediaStateText} numberOfLines={1}>
+                        {t(item.refused ? 'detail.mediaRefused' : 'detail.mediaWaiting')}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              ))}
               {mediaItems.map((item) => {
                 // null = rien à afficher (hors-ligne sans fichier local, vidéo sans vignette…)
-                const uri = mediaUri(item, 'thumbnail');
+                const uri =
+                  mediaUri(item, 'thumbnail') ??
+                  (item.media_type === 'photo' ? (localUriById.get(item.id) ?? null) : null);
                 return (
                   <View key={item.id} style={styles.mediaThumbnail}>
                     {uri ? (
@@ -1021,7 +1189,7 @@ export default function CatchDetailScreen() {
           </TouchableOpacity>
         )}
 
-        {!editing && !confirmDelete && !fromCache && (
+        {!editing && !confirmDelete && !readOnly && (
           <TouchableOpacity
             style={styles.duplicateBtn}
             onPress={handleDuplicate}
@@ -1036,7 +1204,8 @@ export default function CatchDetailScreen() {
           </TouchableOpacity>
         )}
 
-        {!editing && !confirmDelete && !fromCache && (
+        {/* Une prise en attente peut être retirée de la file (saisie par erreur) */}
+        {!editing && !confirmDelete && (!readOnly || isPending) && (
           <TouchableOpacity style={styles.deleteBtn} onPress={() => setConfirmDelete(true)}>
             <Text style={styles.deleteBtnText}>{t('detail.delete')}</Text>
           </TouchableOpacity>
@@ -1801,6 +1970,23 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 10,
     fontWeight: '700',
+  },
+  mediaStateBadge: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingVertical: 2,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    alignItems: 'center',
+  },
+  mediaStateBadgeRefused: {
+    backgroundColor: 'rgba(170, 30, 30, 0.85)',
+  },
+  mediaStateText: {
+    color: '#fff',
+    fontSize: 10,
+    fontWeight: '600',
   },
   mediaAddBtn: {
     width: 72,

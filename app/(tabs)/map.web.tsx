@@ -1,14 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
+// Feuille de style Leaflet embarquée dans le bundle (plus de chargement depuis
+// un CDN : la carte s'affiche même si unpkg.com est injoignable).
+import 'leaflet/dist/leaflet.css';
 
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
-import { useNetworkStatus } from '@/lib/hooks/useNetworkStatus';
+import { useCatches } from '@/lib/hooks/useCatches';
 import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
-import { supabase } from '@/lib/supabase';
-import { CATCH_SELECT_ALL, loadCatchesCache, saveCatchesCache } from '@/lib/catchCache';
+import {
+  clusterCatches,
+  isTightView,
+  quantizeDelta,
+  sortByRecent,
+  type Cluster as MapCluster,
+} from '@/lib/mapClusters';
 import {
   DEFAULT_MAP_CENTER,
   DEFAULT_QUICK_ZONE_RADIUS_IDX,
@@ -18,6 +26,8 @@ import {
   fetchZoneCatches,
   formatRadius,
   leaveZone,
+  loadCachedZoneCatches,
+  loadCachedZones,
   loadZones,
   makeCirclePolygon,
   pointInPolygon,
@@ -34,6 +44,7 @@ let Marker: any = null;
 let Popup: any = null;
 let useMap: any = null;
 let Polygon: any = null;
+let ZoomControl: any = null;
 
 if (typeof window !== 'undefined') {
   const RL = require('react-leaflet');
@@ -43,6 +54,7 @@ if (typeof window !== 'undefined') {
   Popup = RL.Popup;
   useMap = RL.useMap;
   Polygon = RL.Polygon;
+  ZoomControl = RL.ZoomControl;
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -57,6 +69,8 @@ type CatchPin = {
   weight_lbs: number | null;
   weather_conditions: string | null;
   caught_at: string;
+  /** Prise encore en file d'attente (pas confirmée par le serveur). */
+  pending?: boolean;
 };
 
 type FilterState = {
@@ -69,13 +83,7 @@ type FilterState = {
 
 type FilterPanel = 'search' | 'zones' | 'species' | 'lure' | 'dates' | 'weather' | null;
 
-type Cluster = {
-  id: string;
-  latitude: number;
-  longitude: number;
-  catches: CatchPin[];
-  speciesCounts: Record<string, number>;
-};
+type Cluster = MapCluster<CatchPin>;
 
 const EMPTY_FILTERS: FilterState = { species: [], lures: [], dateFrom: null, dateTo: null, weather: [] };
 
@@ -108,42 +116,11 @@ function toggleItem(arr: string[], item: string): string[] {
   return arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item];
 }
 
-function clusterCatches(catches: CatchPin[], latDelta: number, lngDelta: number): Cluster[] {
-  // Au zoom maximum, afficher tous les points individuellement
-  if (latDelta < 0.005) {
-    return catches.map((c) => ({
-      id: c.id,
-      latitude: c.latitude,
-      longitude: c.longitude,
-      catches: [c],
-      speciesCounts: { [c.species]: 1 },
-    }));
-  }
-  const latR = latDelta * 0.08;
-  const lngR = lngDelta * 0.08;
-  const visited = new Set<string>();
-  const clusters: Cluster[] = [];
-  for (const c of catches) {
-    if (visited.has(c.id)) continue;
-    const nearby = catches.filter((o) => {
-      if (visited.has(o.id)) return false;
-      return Math.abs(o.latitude - c.latitude) < latR && Math.abs(o.longitude - c.longitude) < lngR;
-    });
-    nearby.forEach((o) => visited.add(o.id));
-    const avgLat = nearby.reduce((s, o) => s + o.latitude, 0) / nearby.length;
-    const avgLng = nearby.reduce((s, o) => s + o.longitude, 0) / nearby.length;
-    const speciesCounts: Record<string, number> = {};
-    nearby.forEach((o) => { speciesCounts[o.species] = (speciesCounts[o.species] ?? 0) + 1; });
-    clusters.push({
-      id: nearby.map((o) => o.id).join('|'),
-      latitude: avgLat,
-      longitude: avgLng,
-      catches: nearby,
-      speciesCounts,
-    });
-  }
-  return clusters;
-}
+// Icônes mémorisées : recréer un divIcon à chaque rendu obligeait react-leaflet
+// à réécrire le DOM de TOUS les marqueurs à la moindre frappe ou au moindre
+// déplacement de la carte.
+const clusterIconCache = new Map<string, any>();
+const pinIconCache = new Map<string, any>();
 
 function makeClusterIcon(speciesCounts: Record<string, number>, getColor: (s: string) => string) {
   if (typeof window === 'undefined') return undefined;
@@ -158,6 +135,9 @@ function makeClusterIcon(speciesCounts: Record<string, number>, getColor: (s: st
   const pct1 = Math.round(cnt1 / total * 100);
   const label = total > 99 ? '99+' : String(total);
   const fontSize = total > 99 ? 11 : 14;
+  const signature = `${color1}|${multi ? color2 : ''}|${pct1}|${label}`;
+  const cached = clusterIconCache.get(signature);
+  if (cached) return cached;
   const segments = multi
     ? `<div style="flex:${pct1};background:${color1};border-radius:19px 0 0 19px;height:100%;"></div><div style="flex:${100 - pct1};background:${color2};border-radius:0 19px 19px 0;height:100%;"></div>`
     : `<div style="flex:1;background:${color1};border-radius:19px;height:100%;"></div>`;
@@ -167,7 +147,9 @@ function makeClusterIcon(speciesCounts: Record<string, number>, getColor: (s: st
       <span style="font-size:${fontSize}px;font-weight:800;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,0.7);">${label}</span>
     </div>
   </div>`;
-  return L.divIcon({ className: '', html, iconSize: [44, 44], iconAnchor: [22, 22] });
+  const icon = L.divIcon({ className: '', html, iconSize: [44, 44], iconAnchor: [22, 22], popupAnchor: [0, -22] });
+  clusterIconCache.set(signature, icon);
+  return icon;
 }
 
 // Icônes de dessin mémoïsées au niveau module (la couleur d'accent est constante) :
@@ -204,14 +186,81 @@ function getCircleCenterIcon(accent: string) {
 
 function makeIcon(color: string) {
   if (typeof window === 'undefined') return undefined;
+  const cached = pinIconCache.get(color);
+  if (cached) return cached;
   const L = require('leaflet');
-  return L.divIcon({
+  const icon = L.divIcon({
     className: '',
     html: `<div style="width:36px;height:36px;display:flex;align-items:center;justify-content:center;"><div style="width:26px;height:26px;border-top-left-radius:13px;border-top-right-radius:13px;border-bottom-right-radius:13px;border-bottom-left-radius:0;transform:rotate(-45deg);background:${color};box-shadow:0 2px 6px rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;"><div style="width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,0.85);"></div></div></div>`,
     iconSize: [36, 36],
     iconAnchor: [18, 36],
     popupAnchor: [0, -36],
   });
+  pinIconCache.set(color, icon);
+  return icon;
+}
+
+// ─── Fiche d'une prise (ou de plusieurs prises au même endroit) ───────────────
+
+function CatchPopup({ catches, canOpenDetail, onOpenDetail, t, locale, fmtWeight }: {
+  catches: CatchPin[];
+  canOpenDetail: boolean;
+  onOpenDetail: (id: string) => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+  locale: string;
+  fmtWeight: (lbs: number) => string;
+}) {
+  const [index, setIndex] = useState(0);
+  const count = catches.length;
+  const shown = catches[Math.min(index, count - 1)];
+  if (!shown) return null;
+  const pagerBtn: React.CSSProperties = {
+    width: 26, height: 26, borderRadius: 13, cursor: 'pointer', fontSize: 14, fontWeight: 700,
+    color: '#0D1E2F', background: 'rgba(13,30,47,0.08)', border: 'none',
+  };
+  return (
+    <div style={{ fontFamily: 'sans-serif', minWidth: 150 }}>
+      <strong style={{ fontSize: 14 }}>{shown.species}</strong>
+      {shown.pending && (
+        <div style={{ marginTop: 4, fontSize: 12, fontWeight: 600, color: '#B26A00' }}>
+          ⏳ {t('sync.pendingBadge')}
+        </div>
+      )}
+      {shown.lake_name && <div style={{ marginTop: 4, fontSize: 12 }}>📍 {shown.lake_name}</div>}
+      {shown.lure && <div style={{ fontSize: 12 }}>🪝 {shown.lure}</div>}
+      {shown.weight_lbs != null && <div style={{ fontSize: 12 }}>⚖️ {fmtWeight(shown.weight_lbs)}</div>}
+      <div style={{ marginTop: 4, fontSize: 11, color: '#888' }}>{formatDate(shown.caught_at, locale)}</div>
+      {canOpenDetail && (
+        <div
+          style={{ marginTop: 6, fontSize: 12, color: '#007AFF', fontWeight: 600, cursor: 'pointer' }}
+          onClick={() => onOpenDetail(shown.id)}
+        >
+          {t('map.viewDetail')}
+        </div>
+      )}
+      {count > 1 && (
+        <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            style={pagerBtn}
+            aria-label={t('map.stackPrev')}
+            onClick={(e) => { e.stopPropagation(); setIndex((i) => (Math.min(i, count - 1) - 1 + count) % count); }}
+          >
+            ‹
+          </button>
+          <span style={{ fontSize: 11, fontWeight: 700, color: '#3A5068' }}>
+            {t('map.stackPosition', { i: Math.min(index, count - 1) + 1, n: count })}
+          </span>
+          <button
+            style={pagerBtn}
+            aria-label={t('map.stackNext')}
+            onClick={(e) => { e.stopPropagation(); setIndex((i) => (Math.min(i, count - 1) + 1) % count); }}
+          >
+            ›
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ─── MapController ────────────────────────────────────────────────────────────
@@ -255,16 +304,24 @@ export default function MapScreen() {
   const router = useRouter();
   const { user, cachedUserId } = useAuth();
   const { t, locale, fmtWeight } = useSettings();
-  const isConnected = useNetworkStatus();
 
-  const { getColor } = useSpeciesColors();
+  const { getColor, refresh: refreshColors } = useSpeciesColors();
 
   const leafletMapRef = useRef<any>(null);
 
-  const [catches, setCatches] = useState<CatchPin[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [fromCache, setFromCache] = useState(false);
-  const [leafletReady, setLeafletReady] = useState(false);
+  // ─── Prises : magasin local (cache + file d'attente) ──────────────────────
+  // Les marqueurs s'affichent immédiatement, avec ou sans réseau. La mise à jour
+  // depuis le serveur se fait en arrière-plan SANS démonter la carte (avant,
+  // chaque retour sur l'onglet la détruisait et la recréait).
+  const { catches: allCatches, fromCache } = useCatches();
+  const catches = useMemo(
+    () =>
+      allCatches.filter(
+        (c) => typeof c.latitude === 'number' && typeof c.longitude === 'number',
+      ) as CatchPin[],
+    [allCatches],
+  );
+
   const [satellite, setSatellite] = useState(false);
   const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
   const [openPanel, setOpenPanel] = useState<FilterPanel>(null);
@@ -298,70 +355,16 @@ export default function MapScreen() {
   const activeZone = mapSource !== 'mine' ? zones.find((z) => z.id === mapSource) ?? null : null;
   const isOwnActiveZone = activeZone != null && activeZone.owner_id === myId;
 
-  // ─── CSS Leaflet ────────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (document.getElementById('leaflet-css')) { setLeafletReady(true); return; }
-    const link = document.createElement('link');
-    link.id = 'leaflet-css';
-    link.rel = 'stylesheet';
-    link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
-    link.onload = () => setLeafletReady(true);
-    document.head.appendChild(link);
-  }, []);
-
-  // ─── Chargement ─────────────────────────────────────────────────────────────
-  const loadCatches = useCallback(async () => {
-    const userId = user?.id ?? cachedUserId;
-    if (!userId) return;
-    setLoading(true);
-
-    // Pas de session active ou hors-ligne → toujours utiliser le cache
-    if (!user?.id || isConnected === false) {
-      const cached = await loadCatchesCache(userId);
-      if (cached) {
-        setCatches(cached.filter(
-          (c) => typeof c.latitude === 'number' && typeof c.longitude === 'number',
-        ) as CatchPin[]);
-        setFromCache(true);
-      }
-      setLoading(false);
-      return;
-    }
-
-    setFromCache(false);
-    try {
-      const { data, error } = await supabase
-        .from('catches')
-        .select(CATCH_SELECT_ALL)
-        .eq('user_id', userId)
-        .order('caught_at', { ascending: false });
-      if (error) {
-        console.warn('[Map web]', error);
-        const cached = await loadCatchesCache(userId);
-        if (cached) {
-          setCatches(cached.filter(
-            (c) => typeof c.latitude === 'number' && typeof c.longitude === 'number',
-          ) as CatchPin[]);
-          setFromCache(true);
-        }
-        return;
-      }
-      setCatches(((data ?? []) as unknown as CatchPin[]).filter(
-        (c) => typeof c.latitude === 'number' && typeof c.longitude === 'number',
-      ));
-      await saveCatchesCache(userId, data as never);
-    } finally {
-      setLoading(false);
-    }
-  }, [user?.id, cachedUserId, isConnected]);
-
-  useFocusEffect(useCallback(() => { loadCatches().catch(console.warn); }, [loadCatches]));
+  // Couleurs personnalisées : relues à chaque retour sur la carte
+  useFocusEffect(useCallback(() => { refreshColors(); }, [refreshColors]));
 
   // ─── Zones : chargement + dessin (clic sur la carte Leaflet) ──────────────
 
   const refreshZones = useCallback(async () => {
     if (!myId) return;
+    // Zones mémorisées d'abord (immédiat), puis état du serveur s'il répond
+    const cached = await loadCachedZones(myId);
+    setZones((prev) => (prev.length === 0 ? cached : prev));
     const loaded = await loadZones(myId);
     setZones(loaded);
     setMapSource((prev) => (prev === 'mine' || loaded.some((z) => z.id === prev) ? prev : 'mine'));
@@ -394,12 +397,18 @@ export default function MapScreen() {
     let cancelled = false;
     (async () => {
       setZoneLoading(true);
+      const toPins = (rows: { latitude: number | null; longitude: number | null }[]) =>
+        rows.filter(
+          (c) => typeof c.latitude === 'number' && typeof c.longitude === 'number',
+        ) as unknown as CatchPin[];
       try {
+        // Dernier résultat connu d'abord, puis mise à jour si le serveur répond
+        const cached = await loadCachedZoneCatches(activeZone.id);
+        if (cancelled) return;
+        if (cached.length > 0) setZoneCatches(toPins(cached));
         const rows = await fetchZoneCatches(activeZone.id);
         if (cancelled) return;
-        setZoneCatches(rows.filter(
-          (c) => typeof c.latitude === 'number' && typeof c.longitude === 'number',
-        ) as unknown as CatchPin[]);
+        setZoneCatches(toPins(rows));
       } finally {
         if (!cancelled) setZoneLoading(false);
       }
@@ -598,8 +607,16 @@ export default function MapScreen() {
     let list = baseCatches;
     if (filters.species.length > 0) list = list.filter((c) => filters.species.includes(c.species));
     if (filters.lures.length > 0) list = list.filter((c) => c.lure && filters.lures.includes(c.lure));
-    if (filters.dateFrom) list = list.filter((c) => c.caught_at >= filters.dateFrom! + 'T00:00:00');
-    if (filters.dateTo) list = list.filter((c) => c.caught_at <= filters.dateTo! + 'T23:59:59');
+    // Journées entières en heure LOCALE (caught_at est stocké en UTC : comparer
+    // les textes décalait la limite de plusieurs heures).
+    if (filters.dateFrom) {
+      const from = new Date(`${filters.dateFrom}T00:00:00`).getTime();
+      list = list.filter((c) => new Date(c.caught_at).getTime() >= from);
+    }
+    if (filters.dateTo) {
+      const to = new Date(`${filters.dateTo}T23:59:59.999`).getTime();
+      list = list.filter((c) => new Date(c.caught_at).getTime() <= to);
+    }
     if (filters.weather.length > 0) list = list.filter((c) => c.weather_conditions && filters.weather.includes(c.weather_conditions));
     return list;
   }, [baseCatches, filters]);
@@ -608,16 +625,28 @@ export default function MapScreen() {
 
   const clusters = useMemo(
     () => clusterCatches(visibleCatches, mapBounds.lat, mapBounds.lng),
-    [visibleCatches, mapBounds],
+    [visibleCatches, mapBounds.lat, mapBounds.lng],
   );
+  const tightView = isTightView(mapBounds.lat);
 
+  // Taille de vue arrondie par paliers : les groupes ne sont recalculés que
+  // lorsque le zoom change vraiment, pas à chaque glissement de la carte.
   const handleBoundsChange = useCallback((latDelta: number, lngDelta: number) => {
-    setMapBounds({ lat: latDelta, lng: lngDelta });
+    const lat = quantizeDelta(latDelta);
+    const lng = quantizeDelta(lngDelta);
+    setMapBounds((prev) => (prev.lat === lat && prev.lng === lng ? prev : { lat, lng }));
   }, []);
 
-  if (loading || !leafletReady) {
-    return <View style={styles.center}><ActivityIndicator color={ACCENT} size="large" /></View>;
-  }
+  const openDetail = useCallback((id: string) => router.push(`/catch-detail?id=${id}`), [router]);
+
+  const fitAll = () => {
+    if (visibleCatches.length === 0 || !leafletMapRef.current) return;
+    const L = require('leaflet');
+    leafletMapRef.current.fitBounds(
+      L.latLngBounds(visibleCatches.map((c) => [c.latitude, c.longitude])),
+      { padding: [40, 40] },
+    );
+  };
 
   // ─── Panneau d'options ──────────────────────────────────────────────────────
   const renderPanel = () => {
@@ -888,8 +917,10 @@ export default function MapScreen() {
       {/* Carte */}
       <div style={{ flex: 1, width: '100%', height: '100%' }}>
         {MapContainer && (
-          <MapContainer center={[47.5, -71.5]} zoom={6} style={{ width: '100%', height: '100%' }}>
+          <MapContainer center={[47.5, -71.5]} zoom={6} zoomControl={false} style={{ width: '100%', height: '100%' }}>
             <TileLayer url={satellite ? TILES.satellite.url : TILES.standard.url} attribution={satellite ? TILES.satellite.attribution : TILES.standard.attribution} />
+            {/* En bas à gauche : en haut, les boutons étaient cachés par la barre de filtres */}
+            {ZoomControl && <ZoomControl position="bottomleft" />}
             <MapController catches={visibleCatches} onBoundsChange={handleBoundsChange} mapRef={leafletMapRef} />
 
             {/* Polygone de la zone affichée */}
@@ -942,22 +973,43 @@ export default function MapScreen() {
               const isCluster = cluster.catches.length > 1;
               const singleCatch = cluster.catches[0];
 
+              const canOpenDetail = !activeZone || isOwnActiveZone;
+
               if (!isCluster) {
                 return (
                   <Marker key={cluster.id} position={[cluster.latitude, cluster.longitude]} icon={makeIcon(getColor(singleCatch.species))}>
                     <Popup>
-                      <div style={{ fontFamily: 'sans-serif', minWidth: 140 }}>
-                        <strong style={{ fontSize: 14 }}>{singleCatch.species}</strong>
-                        {singleCatch.lake_name && <div style={{ marginTop: 4, fontSize: 12 }}>📍 {singleCatch.lake_name}</div>}
-                        {singleCatch.lure && <div style={{ fontSize: 12 }}>🪝 {singleCatch.lure}</div>}
-                        {singleCatch.weight_lbs != null && <div style={{ fontSize: 12 }}>⚖️ {fmtWeight(singleCatch.weight_lbs)}</div>}
-                        <div style={{ marginTop: 4, fontSize: 11, color: '#888' }}>{formatDate(singleCatch.caught_at, locale)}</div>
-                        {(!activeZone || isOwnActiveZone) && (
-                          <div style={{ marginTop: 6, fontSize: 12, color: '#007AFF', fontWeight: 600, cursor: 'pointer' }} onClick={() => router.push(`/catch-detail?id=${singleCatch.id}`)}>
-                            {t('map.viewDetail')}
-                          </div>
-                        )}
-                      </div>
+                      <CatchPopup
+                        catches={cluster.catches}
+                        canOpenDetail={canOpenDetail}
+                        onOpenDetail={openDetail}
+                        t={t}
+                        locale={locale}
+                        fmtWeight={fmtWeight}
+                      />
+                    </Popup>
+                  </Marker>
+                );
+              }
+
+              // Vue rapprochée : ces prises sont au même endroit, zoomer ne les
+              // séparerait pas → la fiche les fait défiler.
+              if (tightView) {
+                return (
+                  <Marker
+                    key={`${cluster.id}:stack`}
+                    position={[cluster.latitude, cluster.longitude]}
+                    icon={makeClusterIcon(cluster.speciesCounts, getColor)}
+                  >
+                    <Popup>
+                      <CatchPopup
+                        catches={sortByRecent(cluster.catches)}
+                        canOpenDetail={canOpenDetail}
+                        onOpenDetail={openDetail}
+                        t={t}
+                        locale={locale}
+                        fmtWeight={fmtWeight}
+                      />
                     </Popup>
                   </Marker>
                 );
@@ -1196,7 +1248,7 @@ export default function MapScreen() {
       {/* Indicateur données locales */}
       {fromCache && (
         <div style={{
-          position: 'absolute', bottom: 64, left: 14, zIndex: 1000,
+          position: 'absolute', bottom: 86, left: 14, zIndex: 1000,
           display: 'flex', alignItems: 'center', gap: 5,
           background: 'rgba(6,20,37,0.92)', borderRadius: 20,
           border: '1px solid rgba(245,166,35,0.4)',
@@ -1204,6 +1256,23 @@ export default function MapScreen() {
         }}>
           ☁️ {t('home.localData')}
         </div>
+      )}
+
+      {/* Recadrer sur toutes les prises affichées */}
+      {!drawing && visibleCatches.length > 0 && (
+        <button
+          onClick={fitAll}
+          title={t('map.fitAll')}
+          aria-label={t('map.fitAll')}
+          style={{
+            position: 'absolute', bottom: 68, right: 14, zIndex: 1000,
+            width: 38, height: 38, borderRadius: 19, cursor: 'pointer',
+            background: 'rgba(6,20,37,0.88)', color: '#fff', fontSize: 16,
+            border: '1px solid rgba(255,255,255,0.18)',
+          }}
+        >
+          ⤢
+        </button>
       )}
 
       {/* Bouton satellite */}

@@ -93,15 +93,15 @@ export default function LurePicker({
   }, [box.lures, haystacks, search]);
 
   // ── Création depuis le sélecteur ──────────────────────────────────────────
+  // Créer un leurre marche toujours, même sans réseau : sur l'eau, il doit être
+  // utilisable tout de suite dans la prise (il est alors gardé sur l'appareil).
+  const [createOffline, setCreateOffline] = useState(false);
   const openCreate = async () => {
-    if (!box.canWrite) {
+    if (!box.canCreate) {
       notify(t('lureBox.fail.no_session.title'), t('lureBox.fail.no_session.body'));
       return;
     }
-    if (!(await isOnline())) {
-      notify(t('lureBox.fail.offline.title'), t('lureBox.fail.offline.body'));
-      return;
-    }
+    setCreateOffline(!box.canWrite || !(await isOnline()));
     setShowForm(true);
   };
 
@@ -246,6 +246,7 @@ export default function LurePicker({
         <LureFormModal
           visible={showForm}
           catalogEnabled={box.catalogAvailable !== false}
+          offline={createOffline}
           initialModel={search.trim() || undefined}
           onSave={handleCreate}
           onUseExisting={handleUseExisting}

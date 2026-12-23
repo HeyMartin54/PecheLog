@@ -44,15 +44,15 @@ export default function MyLuresScreen() {
 
   const catalogEnabled = box.catalogAvailable !== false;
 
+  // Créer un leurre marche toujours : sans réseau (ou sans session), il est gardé
+  // sur l'appareil et envoyé plus tard — le formulaire se simplifie et le dit.
+  const [createOffline, setCreateOffline] = useState(false);
   const openCreate = async () => {
-    if (!box.canWrite) {
+    if (!box.canCreate) {
       notify(t('lureBox.fail.no_session.title'), t('lureBox.fail.no_session.body'));
       return;
     }
-    if (!(await isOnline())) {
-      notify(t('lureBox.fail.offline.title'), t('lureBox.fail.offline.body'));
-      return;
-    }
+    setCreateOffline(!box.canWrite || !(await isOnline()));
     setFormVisible(true);
   };
 
@@ -99,10 +99,16 @@ export default function MyLuresScreen() {
             <Text style={styles.rowNotes} numberOfLines={1}>{item.notes}</Text>
           )}
         </View>
-        {isPrivate && catalogEnabled && (
+        {item.pending ? (
           <View style={styles.privateBadge}>
-            <Text style={styles.privateBadgeText}>{t('lureDetail.private')}</Text>
+            <Text style={styles.privateBadgeText}>{t('sync.pendingShort')}</Text>
           </View>
+        ) : (
+          isPrivate && catalogEnabled && (
+            <View style={styles.privateBadge}>
+              <Text style={styles.privateBadgeText}>{t('lureDetail.private')}</Text>
+            </View>
+          )
         )}
         <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
       </TouchableOpacity>
@@ -180,6 +186,7 @@ export default function MyLuresScreen() {
       <LureFormModal
         visible={formVisible}
         catalogEnabled={catalogEnabled}
+        offline={createOffline}
         onSave={handleCreate}
         onUseExisting={handleUseExisting}
         onClose={() => setFormVisible(false)}

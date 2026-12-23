@@ -15,16 +15,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import LureFormModal from '@/components/LureFormModal';
 import LureSpecsView from '@/components/LureSpecsView';
 import { useSettings } from '@/contexts/SettingsContext';
-import { loadCatchesCache } from '@/lib/catchCache';
 import { confirmAction, notify } from '@/lib/dialogs';
+import { useCatches } from '@/lib/hooks/useCatches';
 import { lureOutcomeNotice, useLureBox } from '@/lib/hooks/useLureBox';
 import { useSpeciesColors } from '@/lib/hooks/useSpeciesColors';
-import {
-  catalogPhotoUrl,
-  fetchCatchesForLure,
-  getCatalogLure,
-  lurePhotoUrl,
-} from '@/lib/lureCatalog';
+import { catalogPhotoUrl, getCatalogLure, lurePhotoUrl } from '@/lib/lureCatalog';
 import {
   computeLureStats,
   formatDepthRange,
@@ -98,31 +93,15 @@ export default function LureDetailScreen() {
 
   const catalog: CatalogLure | null = boxLure ? (boxLure.catalog ?? null) : remoteCatalog;
 
-  // ── Mes résultats : cache d'abord (hors-ligne), puis lecture en ligne ──────
-  const [stats, setStats] = useState<LureStats | null>(null);
-  const statsUserId = box.userId;
+  // ── Mes résultats : calculés sur le magasin local des prises (useCatches) ──
+  // Mêmes prises que l'accueil, la carte et les stats : lues sur l'appareil
+  // (fonctionne hors-ligne), y compris celles qui attendent d'être envoyées.
+  const { catches } = useCatches();
   const statsLureName = boxLure?.name ?? null;
-  const canReadOnline = box.canWrite;
-
-  useEffect(() => {
-    if (!statsUserId || !statsLureName) {
-      setStats(null);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      const cached = await loadCatchesCache(statsUserId);
-      if (cancelled) return;
-      setStats(computeLureStats(cached ?? [], statsLureName));
-      if (!canReadOnline) return;
-      const fresh = await fetchCatchesForLure(statsUserId, statsLureName);
-      if (cancelled || !fresh) return;
-      setStats(computeLureStats(fresh, statsLureName));
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [statsUserId, statsLureName, canReadOnline]);
+  const stats = useMemo<LureStats | null>(
+    () => (statsLureName ? computeLureStats(catches, statsLureName) : null),
+    [catches, statsLureName],
+  );
 
   // ── Actions ───────────────────────────────────────────────────────────────
   const openForm = (publish: boolean) => {

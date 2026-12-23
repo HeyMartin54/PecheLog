@@ -1,6 +1,5 @@
-import { CATCH_SELECT_ALL, type CachedCatch } from '@/lib/catchCache';
 import { CATALOG_LURE_COLUMNS, normalizeLureText, type CatalogLure } from '@/lib/lureSpecs';
-import { isSchemaMissing, type UserLure } from '@/lib/lureStorage';
+import { isSchemaMissing, isTransientLureError, type UserLure } from '@/lib/lureStorage';
 import { isOnline, withTimeout } from '@/lib/net';
 import { supabase } from '@/lib/supabase';
 import { LURE_MEDIA_BUCKET } from '@/lib/uploadLureMedia';
@@ -228,6 +227,8 @@ export type PublishPayload = CatalogLureFields & {
 
 export type PublishFailure =
   | 'offline'
+  /** Pas de réponse du serveur (signal faible, délai, session pas encore restaurée) : réessayable. */
+  | 'network'
   | 'unavailable'
   | 'no_session'
   | 'invalid'
@@ -248,6 +249,7 @@ export type PublishResult =
 
 function rpcFailure(error: { code?: string | null; message?: string | null }): PublishFailure {
   if (isSchemaMissing(error)) return 'unavailable';
+  if (isTransientLureError(error)) return 'network';
   const msg = error.message ?? '';
   if (msg.includes('not_authenticated')) return 'no_session';
   if (msg.includes('already_in_box')) return 'already_in_box';
@@ -294,7 +296,7 @@ export async function publishLure(payload: PublishPayload): Promise<PublishResul
     };
   } catch (e) {
     console.warn('[Catalog] publishLure network error:', e);
-    return { ok: false, reason: 'error' };
+    return { ok: false, reason: 'network' };
   }
 }
 
@@ -335,7 +337,7 @@ export async function addCatalogLureToBox(catalogLureId: string): Promise<AddToB
     };
   } catch (e) {
     console.warn('[Catalog] addCatalogLureToBox network error:', e);
-    return { ok: false, reason: 'error' };
+    return { ok: false, reason: 'network' };
   }
 }
 
@@ -343,8 +345,20 @@ export type UpdateCatalogResult =
   | { ok: true; catalog: CatalogLure }
   | {
       ok: false;
-      reason: 'offline' | 'unavailable' | 'duplicate' | 'not_allowed' | 'invalid' | 'error';
+      reason: 'offline' | 'network' | 'unavailable' | 'duplicate' | 'not_allowed' | 'invalid' | 'error';
     };
+
+function updateFailure(error: { code?: string | null; message?: string | null }): Exclude<
+  UpdateCatalogResult,
+  { ok: true }
+>['reason'] {
+  if (isSchemaMissing(error)) return 'unavailable';
+  if (isTransientLureError(error)) return 'network';
+  if (error.code === '23505') return 'duplicate';
+  if (error.code === '42501') return 'not_allowed';
+  if (error.code === '23514' || error.code === '22P02' || error.code === '22003') return 'invalid';
+  return 'error';
+}
 
 /**
  * Modifie une fiche du catalogue (créateur ou administrateur seulement).
@@ -383,14 +397,9 @@ export async function updateCatalogLure(
       'updateCatalogLure',
     );
     if (error) {
-      if (isSchemaMissing(error)) return { ok: false, reason: 'unavailable' };
-      if (error.code === '23505') return { ok: false, reason: 'duplicate' };
-      if (error.code === '42501') return { ok: false, reason: 'not_allowed' };
-      if (error.code === '23514' || error.code === '22P02' || error.code === '22003') {
-        return { ok: false, reason: 'invalid' };
-      }
-      console.warn('[Catalog] updateCatalogLure error:', error.message);
-      return { ok: false, reason: 'error' };
+      const reason = updateFailure(error);
+      if (reason === 'error') console.warn('[Catalog] updateCatalogLure error:', error.message);
+      return { ok: false, reason };
     }
     // Aucune ligne retournée : les règles d'accès ont écarté la fiche.
     const rows = (data ?? []) as unknown[];
@@ -399,36 +408,41 @@ export async function updateCatalogLure(
     return { ok: true, catalog };
   } catch (e) {
     console.warn('[Catalog] updateCatalogLure network error:', e);
-    return { ok: false, reason: 'error' };
+    return { ok: false, reason: 'network' };
   }
 }
 
-// ─── Mes prises avec un leurre (« Mes résultats ») ────────────────────────────
-
 /**
- * Mes prises enregistrées avec ce nom de leurre. Retourne null si la lecture
- * n'a pas pu se faire (l'appelant garde alors ce qu'il a calculé depuis le cache).
+ * Inscrit la photo de référence d'une fiche (créateur ou administrateur seulement),
+ * sans toucher à ses autres champs. Sert quand la photo est envoyée APRÈS la
+ * création de la fiche : le leurre est utilisable tout de suite, la photo suit.
  */
-export async function fetchCatchesForLure(
-  userId: string,
-  lureName: string,
-): Promise<CachedCatch[] | null> {
+export async function setCatalogLurePhoto(
+  id: string,
+  photoPath: string,
+): Promise<UpdateCatalogResult> {
   try {
-    if (!(await isOnline())) return null;
+    if (!(await isOnline())) return { ok: false, reason: 'offline' };
     const { data, error } = await withTimeout(
       supabase
-        .from('catches')
-        .select(CATCH_SELECT_ALL)
-        .eq('user_id', userId)
-        .eq('lure', lureName)
-        .order('caught_at', { ascending: false })
-        .limit(1000),
+        .from('lure_catalog')
+        .update({ photo_path: photoPath })
+        .eq('id', id)
+        .select(CATALOG_LURE_COLUMNS),
       TIMEOUT_MS,
-      'fetchCatchesForLure',
+      'setCatalogLurePhoto',
     );
-    if (error || !data) return null;
-    return data as unknown as CachedCatch[];
-  } catch {
-    return null;
+    if (error) {
+      const reason = updateFailure(error);
+      if (reason === 'error') console.warn('[Catalog] setCatalogLurePhoto error:', error.message);
+      return { ok: false, reason };
+    }
+    const rows = (data ?? []) as unknown[];
+    const catalog = rows.length > 0 ? toCatalogLure(rows[0]) : null;
+    if (!catalog) return { ok: false, reason: 'not_allowed' };
+    return { ok: true, catalog };
+  } catch (e) {
+    console.warn('[Catalog] setCatalogLurePhoto network error:', e);
+    return { ok: false, reason: 'network' };
   }
 }
