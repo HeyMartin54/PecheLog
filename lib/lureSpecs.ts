@@ -101,6 +101,25 @@ export type LureDraft = {
   localPhotoUri: string | null | undefined;
 };
 
+/**
+ * Valeurs proposées pour une nouvelle fiche (ex. par l'IA à partir d'une photo) :
+ * le formulaire s'ouvre pré-rempli, tout reste modifiable. Unités de stockage
+ * (mètres, km/h) ; un texte vide ou null = rien de proposé.
+ */
+export type LurePrefill = {
+  brand: string;
+  model: string;
+  size: string;
+  color: string;
+  category: string | null;
+  depthMinM: number | null;
+  depthMaxM: number | null;
+  speedMinKmh: number | null;
+  speedMaxKmh: number | null;
+  targetSpecies: string[];
+  usageNotes: string;
+};
+
 /** Signature de la fonction de traduction fournie par useSettings(). */
 export type Translate = (key: string, vars?: Record<string, string | number>) => string;
 

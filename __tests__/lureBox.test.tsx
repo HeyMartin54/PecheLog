@@ -44,6 +44,11 @@ import { isUuid } from '@/lib/uuid';
 
 const net = NetInfo as unknown as { __setState: (s: object) => void; __reset: () => void };
 const upload = uploadFileToStorage as jest.Mock;
+const manipulator = jest.requireMock('expo-image-manipulator') as {
+  __calls: { uri: string; resize: unknown; options: { format?: string } }[];
+  __failOn: (uri: string) => void;
+  __reset: () => void;
+};
 const PHOTO = 'file:///data/user/0/com.pechelog.app/cache/ImagePicker/leurre.jpg';
 const NETWORK_FAILURE = {
   data: null,
@@ -186,6 +191,7 @@ beforeEach(async () => {
   mockAuth.cachedUserId = USER;
   upload.mockReset();
   upload.mockResolvedValue(undefined);
+  manipulator.__reset();
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 
@@ -462,12 +468,25 @@ describe('boîte à leurres : photo', () => {
     await flush();
 
     expect(upload).toHaveBeenCalledTimes(1);
-    expect(upload.mock.calls[0][0]).toBe(PHOTO);
+    // C'est la photo PRÉPARÉE (réduite, réenregistrée sans les données de l'appareil) qui part
+    expect(upload.mock.calls[0][0]).toBe(`${PHOTO}.prepared.jpg`);
+    expect(manipulator.__calls[0]).toMatchObject({ uri: PHOTO, options: { format: 'jpeg' } });
     expect(upload.mock.calls[0][1]).toMatch(new RegExp(`^lures/${USER}/\\d+-[a-z0-9]{6}\\.jpg$`));
     expect(upload.mock.calls[0][3]).toBe('lure-media'); // bucket public des leurres, pas celui des prises
     expect(String(box.lures[0].photo_url)).toContain(`/lure-media/lures/${USER}/`);
     expect(serverLures()[0].photo_url).toBe(box.lures[0].photo_url);
     expect((await getCachedLures(USER))[0].photo_url).toBe(box.lures[0].photo_url);
+  });
+
+  it('photo impossible à préparer : le fichier choisi est envoyé tel quel (comme avant), le leurre a sa photo', async () => {
+    manipulator.__failOn(PHOTO);
+    await open();
+
+    await create({ name: 'Cuillère maison', localPhotoUri: PHOTO });
+    await flush();
+
+    expect(upload.mock.calls[0][0]).toBe(PHOTO);
+    expect(String(box.lures[0].photo_url)).toContain(`/lure-media/lures/${USER}/`);
   });
 
   it('hors-ligne : rien n\'est tenté, le leurre reste utilisable sans photo et l\'utilisateur est prévenu', async () => {

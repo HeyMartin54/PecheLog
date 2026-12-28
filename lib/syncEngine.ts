@@ -1,6 +1,7 @@
 import { AppState, type AppStateStatus } from 'react-native';
 
 import { refreshCatches } from '@/lib/catchStore';
+import { processLureIntake } from '@/lib/lureIntake';
 import { syncPendingLures } from '@/lib/lureStorage';
 import { isStateConnected, mayReachNetwork, subscribeNetwork } from '@/lib/net';
 import { getQueueSummary, subscribeQueue } from '@/lib/offlineQueue';
@@ -172,6 +173,12 @@ async function runOnce(reason: SyncReason): Promise<EngineResult> {
   } catch (e) {
     console.warn('[SyncEngine] Envoi des leurres en erreur', e);
   }
+
+  // Photos de leurres importées qui attendent leur envoi : lancé SANS attendre.
+  // Un lot peut compter des dizaines de photos ; le passage, lui, doit rendre la
+  // main vite (une prise saisie pendant ce temps attend la fin du passage). La
+  // file des photos a ses propres réessais (lib/lureIntake.ts).
+  void processLureIntake(userId).catch(() => undefined);
 
   // Récupérer ce qui a changé côté serveur (autre appareil, édition web…).
   // Les prises envoyées à l'instant sont DÉJÀ dans le cache local : inutile de

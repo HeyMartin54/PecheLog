@@ -7,6 +7,7 @@ import {
   fetchIsAdmin,
   publicLureMediaUrl,
   publishLure,
+  publishLureFromDraft,
   setCatalogLurePhoto,
   storagePathFromPublicUrl,
   updateCatalogLure,
@@ -36,6 +37,7 @@ import {
   type PrivateLureFields,
   type UserLure,
 } from '@/lib/lureStorage';
+import { prepareLurePhoto } from '@/lib/lurePhoto';
 import { isOnline } from '@/lib/net';
 import { isLocalLurePhoto, uploadLureMedia } from '@/lib/uploadLureMedia';
 import { generateUuid } from '@/lib/uuid';
@@ -335,7 +337,16 @@ async function attachPhoto(
 ): Promise<boolean> {
   try {
     if (!(await isOnline())) return false;
-    const { storagePath } = await uploadLureMedia(localUri, userId);
+    // Photo réduite et réenregistrée avant l'envoi : plus légère, et sans les
+    // données de l'appareil (position GPS) — le bucket est public par adresse.
+    // Si la préparation échoue, on envoie le fichier du sélecteur, comme avant.
+    let fileUri = localUri;
+    try {
+      fileUri = (await prepareLurePhoto(localUri)).uri;
+    } catch (e) {
+      console.warn('[Lures] préparation de la photo impossible, fichier d\'origine envoyé:', e);
+    }
+    const { storagePath } = await uploadLureMedia(fileUri, userId);
     const photoUrl = publicLureMediaUrl(storagePath);
 
     const current = currentLures(userId).find((l) => l.id === lureId);
@@ -681,6 +692,61 @@ async function addFromCatalog(userId: string, catalogLureId: string): Promise<Lu
     lure: result.lure,
     boxExisting: result.boxExisting,
     linkedExisting: result.linkedExisting,
+  };
+}
+
+/**
+ * Publie le leurre d'une PHOTO IMPORTÉE (brouillon — voir lib/lureDrafts.ts) et
+ * l'ajoute à ma boîte. Demande une session et le réseau : la fiche et sa photo
+ * vont au catalogue commun.
+ *   • `linkLureId` : un de mes leurres privés à associer à cette fiche — son nom
+ *     est conservé, les prises déjà enregistrées lui restent donc attachées ;
+ *   • sans choix explicite, un leurre privé qui porte déjà ce nom est relié de même.
+ * Appelé par le magasin des brouillons (lib/hooks/useLureDrafts.ts).
+ */
+export async function publishLurePhotoDraft(
+  userId: string,
+  hasSession: boolean,
+  image: { id: string; storage_path: string },
+  draft: LureDraft,
+  options: { linkLureId?: string | null } = {},
+): Promise<LureOutcome> {
+  if (!hasSession) return { ok: false, reason: 'no_session' };
+  if (!(await isOnline())) return { ok: false, reason: 'offline' };
+
+  const name = cleanText(draft.name);
+  const notes = cleanOrNull(draft.notes);
+  const wanted = normalizeLureText(name);
+  const privates = currentLures(userId).filter((l) => !l.catalog_lure_id);
+  const chosen =
+    (options.linkLureId ? privates.find((l) => l.id === options.linkLureId) : undefined) ??
+    (wanted !== '' ? privates.find((l) => normalizeLureText(l.name) === wanted) : undefined);
+  // Un leurre encore « en attente » n'existe que sur l'appareil : il ne peut pas
+  // être relié côté serveur — le leurre publié le remplace dans la liste.
+  const linked = chosen && !chosen.pending ? chosen : undefined;
+  const replaced = chosen?.pending ? chosen : undefined;
+
+  const result = await publishLureFromDraft(image.id, {
+    ...catalogFieldsFromDraft(draft),
+    label: replaced?.name ?? (name || null),
+    photo_url: publicLureMediaUrl(image.storage_path),
+    ...(linked ? { user_lure_id: linked.id } : {}),
+    // Avec un leurre existant, on ne touche à ses notes que si on en a saisi.
+    ...(!linked || notes != null ? { notes: notes ?? replaced?.notes ?? null } : {}),
+  });
+  if (!result.ok) {
+    if (result.reason === 'unavailable' && state.userId === userId) setState({ catalogAvailable: false });
+    return { ok: false, reason: result.reason };
+  }
+
+  if (state.userId === userId && state.catalogAvailable !== true) setState({ catalogAvailable: true });
+  applyLocal(userId, (list) => replaceLure(list, replaced?.id ?? null, result.lure));
+  return {
+    ok: true,
+    lure: result.lure,
+    wasExisting: result.wasExisting,
+    boxExisting: result.boxExisting,
+    linkedExisting: !!linked,
   };
 }
 

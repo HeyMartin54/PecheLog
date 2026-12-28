@@ -253,7 +253,8 @@ function rpcFailure(error: { code?: string | null; message?: string | null }): P
   const msg = error.message ?? '';
   if (msg.includes('not_authenticated')) return 'no_session';
   if (msg.includes('already_in_box')) return 'already_in_box';
-  if (msg.includes('lure_not_found')) return 'not_found';
+  // Leurre de ma boîte introuvable, ou photo importée déjà publiée / rejetée.
+  if (msg.includes('lure_not_found') || msg.includes('draft_not_found')) return 'not_found';
   if (
     msg.includes('model_required') ||
     msg.includes('invalid_payload') ||
@@ -284,18 +285,52 @@ export async function publishLure(payload: PublishPayload): Promise<PublishResul
       if (reason === 'error') console.warn('[Catalog] publishLure error:', error.message);
       return { ok: false, reason };
     }
-    const result = (data ?? {}) as Record<string, unknown>;
-    const catalog = toCatalogLure(result.catalog);
-    const lure = toUserLureFromRpc(result.user_lure, catalog);
-    if (!lure) return { ok: false, reason: 'error' };
-    return {
-      ok: true,
-      lure,
-      wasExisting: result.was_existing === true,
-      boxExisting: result.box_existing === true,
-    };
+    return publishResult(data);
   } catch (e) {
     console.warn('[Catalog] publishLure network error:', e);
+    return { ok: false, reason: 'network' };
+  }
+}
+
+function publishResult(data: unknown): PublishResult {
+  const result = (data ?? {}) as Record<string, unknown>;
+  const catalog = toCatalogLure(result.catalog);
+  const lure = toUserLureFromRpc(result.user_lure, catalog);
+  if (!lure) return { ok: false, reason: 'error' };
+  return {
+    ok: true,
+    lure,
+    wasExisting: result.was_existing === true,
+    boxExisting: result.box_existing === true,
+  };
+}
+
+/**
+ * Publie le leurre d'une PHOTO IMPORTÉE (brouillon de lure_images). Même charge
+ * utile que publishLure ; côté serveur, dans la même transaction, la photo du
+ * brouillon devient la photo de la fiche et une photo de référence du leurre.
+ * Rejouable : un brouillon déjà publié rend le même leurre.
+ *   'not_found' = la photo n'est plus un brouillon (publiée ou rejetée ailleurs).
+ */
+export async function publishLureFromDraft(
+  imageId: string,
+  payload: PublishPayload,
+): Promise<PublishResult> {
+  try {
+    if (!(await isOnline())) return { ok: false, reason: 'offline' };
+    const { data, error } = await withTimeout(
+      supabase.rpc('publish_lure_from_draft', { p_image_id: imageId, p_payload: payload }),
+      15000,
+      'publishLureFromDraft',
+    );
+    if (error) {
+      const reason = rpcFailure(error);
+      if (reason === 'error') console.warn('[Catalog] publishLureFromDraft error:', error.message);
+      return { ok: false, reason };
+    }
+    return publishResult(data);
+  } catch (e) {
+    console.warn('[Catalog] publishLureFromDraft network error:', e);
     return { ok: false, reason: 'network' };
   }
 }

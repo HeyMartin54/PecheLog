@@ -55,3 +55,47 @@ jest.mock('expo-file-system/legacy', () => {
     __reset() { files.clear(); dirs.clear(); },
   };
 });
+
+// ─── Préparation des photos (réduction + réenregistrement) ───────────────────
+// Rend un fichier « <source>.prepared.jpg » aux dimensions réduites, et garde la
+// trace de ce qui a été demandé. __failOn(uri) simule une image illisible.
+jest.mock('expo-image-manipulator', () => {
+  const state = { calls: [], failing: new Set(), sizes: new Map() };
+  const manipulate = (uri) => {
+    const context = {
+      resizeTo: null,
+      resize(size) { context.resizeTo = size; return context; },
+      renderAsync: async () => {
+        if (state.failing.has(uri)) throw new Error(`image illisible ${uri}`);
+        let { width, height } = state.sizes.get(uri) ?? { width: 3000, height: 4000 };
+        if (context.resizeTo?.width) {
+          height = Math.round((height * context.resizeTo.width) / width);
+          width = context.resizeTo.width;
+        } else if (context.resizeTo?.height) {
+          width = Math.round((width * context.resizeTo.height) / height);
+          height = context.resizeTo.height;
+        }
+        return {
+          width,
+          height,
+          saveAsync: async (options) => {
+            const result = { uri: `${uri}.prepared.jpg`, width, height };
+            state.calls.push({ uri, resize: context.resizeTo, options, result });
+            return result;
+          },
+        };
+      },
+    };
+    return context;
+  };
+  return {
+    __esModule: true,
+    SaveFormat: { JPEG: 'jpeg', PNG: 'png', WEBP: 'webp' },
+    ImageManipulator: { manipulate },
+    /** Tests : ce qui a été préparé. */
+    __calls: state.calls,
+    __setSize(uri, width, height) { state.sizes.set(uri, { width, height }); },
+    __failOn(uri) { state.failing.add(uri); },
+    __reset() { state.calls.length = 0; state.failing.clear(); state.sizes.clear(); },
+  };
+});

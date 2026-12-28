@@ -20,6 +20,7 @@ type Row = Record<string, unknown>;
 type PgError = { message: string; code: string; details?: string | null; hint?: string };
 type Result = { data: unknown; error: PgError | null; status: number; count?: number | null };
 type Op = 'select' | 'insert' | 'upsert' | 'update' | 'delete';
+export type FunctionReply = { status: number; body: unknown };
 
 export const SESSION_MISSING_MESSAGE = 'SESSION_MISSING';
 
@@ -56,6 +57,12 @@ export const server = {
   /** Demandes d'adresses signées reçues par le Storage */
   signedUrlRequests: [] as { bucket: string; paths: string[] }[],
   /**
+   * Fonctions serveur (Edge Functions) : nom → réponse HTTP. Une fonction non
+   * déclarée « n'est pas déployée » (404 de la passerelle). Journal : table
+   * `fn:<nom>`, op `select`.
+   */
+  functions: {} as Record<string, (body: unknown) => FunctionReply | Promise<FunctionReply>>,
+  /**
    * Appelé quand la réponse est PRÊTE, avant qu'elle soit remise (si renseigné
    * au moment où la requête part) : le serveur a déjà exécuté la requête ;
    * retourner une promesse retient la réponse, qui garde l'état de ce moment-là.
@@ -74,6 +81,7 @@ export const server = {
     this.onRequest = null;
     this.rpc = {};
     this.signedUrlRequests = [];
+    this.functions = {};
     this.onResponse = null;
   },
   rows(table: string): Row[] {
@@ -288,9 +296,39 @@ async function callRpc(name: string, args: Row): Promise<Result> {
   return handler(args);
 }
 
+/**
+ * Appel d'une fonction serveur, avec les mêmes formes de résultat que supabase-js :
+ * { data, error: null } pour un 2xx ; sinon `error.context` est la réponse HTTP
+ * (status, json()) ; sans réponse du tout (réseau), `error` n'a pas de `context`.
+ */
+async function invokeFunction(name: string, options: { body?: unknown } = {}) {
+  const table = `fn:${name}`;
+  server.log.push({ table, op: 'select', payload: options.body });
+  if (server.onRequest) await server.onRequest(table, 'select');
+  if (server.latencyMs > 0) await new Promise((r) => setTimeout(r, server.latencyMs));
+
+  if (!server.online) {
+    return { data: null, error: { name: 'FunctionsFetchError', message: 'Failed to send a request to the Edge Function' } };
+  }
+  const handler = server.functions[name];
+  const reply: FunctionReply = handler
+    ? await handler(options.body)
+    : { status: 404, body: { code: 'NOT_FOUND', message: 'Requested function was not found' } };
+  if (reply.status >= 200 && reply.status < 300) return { data: reply.body, error: null };
+  return {
+    data: null,
+    error: {
+      name: 'FunctionsHttpError',
+      message: 'Edge Function returned a non-2xx status code',
+      context: { status: reply.status, json: async () => reply.body },
+    },
+  };
+}
+
 export const supabase = {
   from: (table: string) => new Builder(table),
   rpc: (name: string, args: Row = {}): PromiseLike<Result> => callRpc(name, args),
+  functions: { invoke: invokeFunction },
   storage: {
     from: (bucket: string) => ({
       getPublicUrl: (path: string) => ({
