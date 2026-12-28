@@ -195,9 +195,11 @@ dispensés des deux derniers. Un appel refusé n'est pas compté.
   **pas** la clé `service_role`.
 - Secret **`ANTHROPIC_API_KEY`** : saisi par le propriétaire dans Supabase › Edge Functions › Secrets — jamais
   dans le dépôt ni dans l'app. Sans lui : `503 ai_not_configured`, et **rien n'est réservé ni compté**.
+  Clé présente mais refusée par le service (invalide, crédit épuisé) : `503 ai_key_rejected` — l'analyse a déjà
+  été comptée, l'app cesse donc d'envoyer des photos jusqu'à « Réessayer ».
 - Réponses : `200 { status: 'done' | 'empty', reason?, image, remaining_today }` · `400 invalid_request` ·
   `401 not_authenticated` · `404 draft_not_found` · `409 ai_attempts_exceeded` · `429 ai_quota_exceeded` ·
-  `503 ai_not_configured | ai_busy | not_installed` ·
+  `503 ai_not_configured | ai_key_rejected | ai_busy | not_installed` ·
   `502 ai_unavailable | ai_bad_answer | ai_request_refused | photo_unavailable | database_unavailable`.
 
 Sans la fonction, ou sans la clé, l'import de photos fonctionne quand même : les fiches se remplissent à la main.

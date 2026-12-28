@@ -59,6 +59,14 @@ const OFFLINE_PAUSE_MS = 60 * 1000;
  */
 const SERVER_ANALYSIS_MS = 100 * 1000;
 const REREAD_MS = 30 * 1000;
+/**
+ * Échecs d'analyse consécutifs avant de conclure que le service ne répond plus.
+ * Sans cet arrêt, une panne générale (crédit épuisé, service en dérangement) ferait
+ * passer TOUT le lot : deux essais perdus par photo, et tout à redemander à la main.
+ */
+const FAILURES_BEFORE_STOP = 3;
+/** Arrêt sans reprise automatique : seul « Réessayer » (ou un nouveau lancement de l'app) relance. */
+const STOPPED = Number.MAX_SAFE_INTEGER;
 /** Une lecture réseau plus récente que ceci n'est pas refaite (sauf demande explicite). */
 const FRESH_MS = 15000;
 
@@ -229,6 +237,7 @@ const sessionTries = new Map<string, number>();
 /** Heure (de l'appareil) d'une demande restée sans réponse, par brouillon. */
 const lostAnswerAt = new Map<string, number>();
 let pausedUntil = 0;
+let consecutiveFailures = 0;
 let resumeTimer: ReturnType<typeof setTimeout> | null = null;
 let rereadTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -238,6 +247,7 @@ function resetAnalysis(): void {
   sessionTries.clear();
   lostAnswerAt.clear();
   pausedUntil = 0;
+  consecutiveFailures = 0;
   if (resumeTimer) {
     clearTimeout(resumeTimer);
     resumeTimer = null;
@@ -280,6 +290,24 @@ function pauseAnalysis(ms: number): void {
   }, ms + 50);
 }
 
+/** Le service d'IA ne répond plus correctement : on cesse de lui envoyer des photos, et on le dit. */
+function stopAnalysis(): void {
+  pausedUntil = STOPPED;
+  if (resumeTimer) {
+    clearTimeout(resumeTimer);
+    resumeTimer = null;
+  }
+  if (state.ai !== 'unavailable') setState({ ai: 'unavailable' });
+}
+
+/** Un échec de plus. Rend vrai si la limite est atteinte (les analyses sont alors arrêtées). */
+function countFailure(): boolean {
+  consecutiveFailures += 1;
+  if (consecutiveFailures < FAILURES_BEFORE_STOP) return false;
+  stopAnalysis();
+  return true;
+}
+
 function needsAnalysis(draft: LurePhotoDraft): boolean {
   if (draft.ai_status !== 'none' && draft.ai_status !== 'failed') return false;
   if (draft.ai_attempts >= AUTO_ANALYSIS_ATTEMPTS) return false;
@@ -311,6 +339,9 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
   if (result.ok) {
     const updated = result.draft;
     lostAnswerAt.delete(draftId);
+    consecutiveFailures = 0;
+    // Une réponse correcte prouve que le service fonctionne : un arrêt décidé entre-temps est levé.
+    if (pausedUntil === STOPPED) pausedUntil = 0;
     if (state.ai !== 'ok') setState({ ai: 'ok' });
     if (updated) setDrafts(userId, (list) => upsertDraft(list, updated));
     else void refreshFromNetwork(userId, true);
@@ -330,8 +361,17 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
       setState({ ai: 'quota' });
       pauseAnalysis(AI_RECHECK_MS);
       break;
+    case 'ai_rejected':
+      // La clé est refusée APRÈS la réservation : chaque essai est compté. On n'y revient pas tout seul.
+      setDrafts(userId, (list) =>
+        list.map((d) =>
+          d.id === draftId && d.ai_status !== 'done' ? { ...d, ai_status: 'failed', ai_attempts: d.ai_attempts + 1 } : d,
+        ),
+      );
+      stopAnalysis();
+      break;
     case 'ai_busy':
-      pauseAnalysis(BUSY_PAUSE_MS);
+      if (!countFailure()) pauseAnalysis(BUSY_PAUSE_MS);
       break;
     case 'attempts':
       sessionTries.set(draftId, SESSION_TRIES);
@@ -348,6 +388,7 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
             : d,
         ),
       );
+      countFailure();
       break;
     case 'no_session':
       pauseAnalysis(NETWORK_PAUSE_MS);
@@ -397,6 +438,7 @@ function renewSessionTries(): void {
 /** Redemande l'IA maintenant (bouton « Réessayer »), y compris après une indisponibilité. */
 function resumeAnalysis(draftId?: string): void {
   pausedUntil = 0;
+  consecutiveFailures = 0;
   if (resumeTimer) {
     clearTimeout(resumeTimer);
     resumeTimer = null;

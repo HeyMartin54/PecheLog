@@ -104,7 +104,10 @@ function replyForRpcFailure(failure: { status: number; code: string | null; mess
 }
 
 const REPLY_FOR_MODEL_FAILURE: Record<ModelFailureKind, HttpReply> = {
-  not_configured: { status: 503, body: { error: 'ai_not_configured' } },
+  // Clé refusée par le service (invalide, sans droit, crédit épuisé). Distinct de « clé
+  // absente » : ici l'analyse a déjà été réservée et comptée — l'app ne doit pas
+  // revenir d'elle-même, elle userait un essai par photo pour rien.
+  not_configured: { status: 503, body: { error: 'ai_key_rejected' } },
   busy: { status: 503, body: { error: 'ai_busy' } },
   refused_request: { status: 502, body: { error: 'ai_request_refused' } },
   unavailable: { status: 502, body: { error: 'ai_unavailable' } },

@@ -253,7 +253,8 @@ export type AnalysisFailure =
   | 'offline'
   | 'network' // pas de réponse à temps — l'analyse a pu aboutir quand même côté serveur
   | 'no_session'
-  | 'ai_unavailable' // fonction non déployée, clé de l'IA absente, script SQL absent
+  | 'ai_unavailable' // fonction non déployée, clé de l'IA absente, script SQL absent — rien n'a été compté
+  | 'ai_rejected' // la clé de l'IA est refusée par le service : chaque nouvel essai serait compté pour rien
   | 'ai_busy' // service surchargé : réessayer un peu plus tard
   | 'quota' // plafond quotidien atteint
   | 'attempts' // cette photo a déjà été analysée trop de fois
@@ -270,7 +271,10 @@ function analysisFailure(status: number, code: string): AnalysisFailure {
   if (status === 404) return code === 'draft_not_found' ? 'not_found' : 'ai_unavailable';
   if (status === 429) return 'quota';
   if (status === 409) return 'attempts';
-  if (status === 503) return code === 'ai_busy' ? 'ai_busy' : 'ai_unavailable';
+  if (status === 503) {
+    if (code === 'ai_busy') return 'ai_busy';
+    return code === 'ai_key_rejected' ? 'ai_rejected' : 'ai_unavailable';
+  }
   return 'failed';
 }
 

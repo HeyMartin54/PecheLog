@@ -5,6 +5,50 @@
 > catalogue de leurres dans `claude/youthful-lovelace-nv8sy5`, puis fusionné dans la branche par défaut (`master`)
 > par la PR nº 4, le 23 décembre 2026, à la demande de l'utilisateur après son essai de l'APK `f4a2708a` sur téléphone.
 
+## 🪝 Leurres, Phase 2 — « Leurres par photo » (28 décembre 2026)
+
+Branche `claude/youthful-lovelace-nv8sy5`, repartie de `master` (`1a5b7b5`) après la fusion de la PR nº 4.
+Décrite dans `CLAUDE.md` (section « 🪝 Leurres », « Phase 2 ») et `DATABASE.md`. L'utilisateur a dit avoir **déjà
+des photos de tous ses leurres** : la saisie est donc un import en lot depuis la galerie, pas une prise de vues
+en rafale dans l'app.
+
+**Ce qui a été vérifié, et comment** (rien sur un appareil) :
+
+| Vérification | Résultat |
+|---|---|
+| `npm test` | 605 tests réussis (30 fichiers) |
+| `npx tsc --noEmit` | seule l'erreur antérieure d'`ExternalLink.tsx` |
+| Script SQL sur un PostgreSQL local (exécuté trois fois, dont une sur une base avec des données) | 105 contrôles : droits de chaque rôle, plafonds, rejeu, reprise des photos |
+| Fonction `lure-vision` sous Deno, contre les vraies fonctions SQL (PostgREST local) et une doublure du service d'IA | 33 contrôles : qui peut appeler, proposition, « rien à proposer », pannes du service, clé absente, plafonds |
+| Scénario navigateur de l'import (vrai écran, vraie fonction, photos réellement stockées) | 102 contrôles : envoi sans données GPS, proposition, vérification, hors-ligne, IA indisponible, script absent |
+| Scénario navigateur du catalogue (Phase 1) et scénario hors-ligne du dépôt (`e2e/`) | 158 sur 158 et 25 sur 25 : rien n'a régressé |
+| Bundles web et Android | compilés |
+| Essai à blanc du script sur le projet Supabase réel (transaction annulée, règles jouées comme de vrais comptes) | réussi ; rien n'est resté (vérifié en lecture seule) |
+
+Le banc d'essai local (PostgreSQL, PostgREST, Deno, doublure du service d'IA, scénarios Playwright) n'est **pas**
+dans le dépôt, comme pour la Phase 1 : il vivait dans le dossier de travail de la session.
+
+**Ce qui n'a PAS été vérifié** :
+- un vrai appel au service d'IA (aucune clé au moment d'écrire) : la qualité des propositions sur de vraies photos
+  de leurres et le coût réel par photo sont des estimations ;
+- sur un téléphone : la sélection multiple dans la galerie, la préparation des photos (`expo-image-manipulator`,
+  orientation des photos prises en portrait, mémoire sur un lot de 40), l'envoi natif d'un lot ;
+- l'hypothèse « une photo = un leurre » avec les photos de l'utilisateur. Si ses photos montrent plusieurs leurres,
+  l'IA répond « plusieurs leurres » et ne propose rien : il faudra alors découper les photos (à concevoir).
+
+**Pour essayer sur le téléphone**, dans l'ordre :
+1. côté serveur : script `supabase/lure_images_migration.sql` et fonction `lure-vision` — leur état est dans le
+   tableau de `CLAUDE.md`, « 🛠 Appliquer un changement sur Supabase » ;
+2. la clé d'API de l'IA, créée par l'utilisateur et saisie par lui dans Supabase (Edge Functions › Secrets, nom
+   `ANTHROPIC_API_KEY`). Sans elle l'import fonctionne, sans proposition ;
+3. une **nouvelle compilation** de l'APK (nouveau module natif `expo-image-manipulator`) — avec l'accord de l'utilisateur ;
+4. Réglages › Mes leurres › « Ajouter par photos ».
+
+**Limites connues**
+- Une photo écartée reste dans le bucket (aucune suppression depuis l'app) ; elle n'est plus listée nulle part.
+- Web : la copie locale d'une photo en attente ne survit pas au rechargement de la page.
+- Pas de bouton pour redemander l'IA sur une photo dont la proposition existe déjà (on corrige à la main).
+
 ## ⚠️ Fusion du 22 décembre 2026 avec le catalogue commun de leurres
 
 La branche `claude/youthful-lovelace-nv8sy5` réunit maintenant **ce chantier en entier** (jusqu'à son dernier

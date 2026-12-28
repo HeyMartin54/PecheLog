@@ -542,8 +542,9 @@ vérification  ─▶ LureFormModal (mode « review ») ─▶ publish_lure_from
   `publish_lure_from_draft` sont rejouables.
 - **Coût borné.** Chaque analyse est réservée par `begin_lure_analysis` AVANT l'appel à l'IA : 5 par photo, 150 par
   utilisateur et par jour, 2 000 par jour au total (administrateurs dispensés des deux derniers). Ordre de grandeur :
-  0,06 ¢ par photo (`claude-haiku-5-5`). Une demande restée sans réponse (signal faible) n'est **pas** refaite
-  aussitôt — elle serait payée deux fois : le brouillon est relu d'abord (`SERVER_ANALYSIS_MS`).
+  0,1 ¢ par photo, ou moins (`claude-haiku-5-5`) — estimation, pas encore mesurée sur de vraies photos. Une demande restée sans réponse (signal faible) n'est **pas** refaite
+  aussitôt — elle serait payée deux fois : le brouillon est relu d'abord (`SERVER_ANALYSIS_MS`). Après trois échecs
+  de suite (service en panne, crédit épuisé), l'app cesse d'envoyer des photos jusqu'à « Réessayer » : le lot n'y passe pas.
 - **Le formulaire ouvert n'appartient qu'à l'utilisateur** : une proposition qui arrive pendant la vérification ne
   remplit le formulaire que si rien n'y a été saisi ; une photo qui sort de la liste ne le ferme pas.
 

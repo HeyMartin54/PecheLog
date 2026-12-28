@@ -350,7 +350,7 @@ describe('lure-vision : déroulement d\'une analyse', () => {
   });
 
   it.each([
-    ['not_configured', 503, 'ai_not_configured'],
+    ['not_configured', 503, 'ai_key_rejected'],
     ['busy', 503, 'ai_busy'],
     ['refused_request', 502, 'ai_request_refused'],
     ['unavailable', 502, 'ai_unavailable'],

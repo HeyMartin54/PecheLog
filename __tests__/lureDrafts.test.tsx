@@ -389,6 +389,82 @@ describe('brouillons : proposition de l\'IA', () => {
     expect(drafts.drafts[0]).toMatchObject({ ai_status: 'failed', ai_attempts: 2 });
   });
 
+  it('panne générale du service d\'IA : après trois échecs de suite, plus aucune photo n\'est envoyée (le lot n\'y passe pas)', async () => {
+    installDrafts();
+    installVision((imageId) => {
+      const found = serverDrafts().find((r) => r.id === imageId)!;
+      found.ai_status = 'failed';
+      found.ai_attempts = Number(found.ai_attempts) + 1;
+      return { status: 502, body: { error: 'ai_request_refused' } }; // ex. crédit épuisé
+    });
+    for (let n = 1; n <= 12; n += 1) serverDrafts().push(row(n));
+
+    await open();
+    await flush(250);
+
+    const calls = analysisCalls();
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(calls).toBeLessThanOrEqual(4); // deux partent ensemble : au plus un de trop
+    expect(drafts.ai).toBe('unavailable');
+    expect(drafts.analyzingIds).toEqual([]);
+    // Les autres photos n'ont rien perdu (au plus quatre essais, sur quatre photos différentes)
+    expect(drafts.drafts.filter((d) => d.ai_attempts === 0).length).toBeGreaterThanOrEqual(8);
+    expect(drafts.drafts.every((d) => d.ai_attempts <= 1)).toBe(true);
+
+    await flush(200);
+    expect(analysisCalls()).toBe(calls); // et on n'y revient pas tout seul
+
+    // « Réessayer », une fois le service rétabli
+    installVision();
+    await act(async () => { drafts.retryAnalysis(); });
+    await flush(300);
+    expect(drafts.ai).toBe('ok');
+    expect(drafts.drafts.filter((d) => d.ai_status === 'done').length).toBe(12);
+  });
+
+  it('clé de l\'IA refusée par le service (analyse déjà comptée) : arrêt immédiat, sans nouvelle tentative automatique', async () => {
+    installDrafts();
+    installVision((imageId) => {
+      const found = serverDrafts().find((r) => r.id === imageId)!;
+      found.ai_status = 'failed';
+      found.ai_attempts = Number(found.ai_attempts) + 1;
+      return { status: 503, body: { error: 'ai_key_rejected' } };
+    });
+    for (let n = 1; n <= 6; n += 1) serverDrafts().push(row(n));
+
+    await open();
+    await flush(200);
+
+    expect(analysisCalls()).toBeLessThanOrEqual(2); // les deux premières, parties ensemble
+    expect(drafts.ai).toBe('unavailable');
+    expect(drafts.drafts.filter((d) => d.ai_attempts === 0).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('un échec isolé au milieu d\'un lot n\'arrête rien', async () => {
+    installDrafts();
+    let n = 0;
+    installVision((imageId) => {
+      n += 1;
+      const found = serverDrafts().find((r) => r.id === imageId)!;
+      found.ai_attempts = Number(found.ai_attempts) + 1;
+      if (n === 2) {
+        found.ai_status = 'failed';
+        return { status: 502, body: { error: 'ai_bad_answer' } };
+      }
+      found.ai_status = 'done';
+      found.ai_suggestion = XRAP;
+      return { status: 200, body: { status: 'done', image: { ...found }, remaining_today: 100 } };
+    });
+    for (let i = 1; i <= 6; i += 1) serverDrafts().push(row(i));
+
+    await open();
+    await flush(400);
+
+    expect(drafts.ai).toBe('ok');
+    expect(drafts.drafts.every((d) => d.ai_status === 'done')).toBe(true);
+    expect(analysisCalls()).toBe(7); // six photos, dont une analysée deux fois
+  });
+
   it('réponse perdue en route (signal faible) : l\'analyse n\'est PAS redemandée — elle serait payée deux fois', async () => {
     installDrafts();
     // Le serveur a fait le travail et rangé la proposition ; seule la réponse s'est perdue.
