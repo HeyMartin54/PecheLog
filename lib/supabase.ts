@@ -63,6 +63,10 @@ const AUTH_TIMEOUT_MS = 15_000;
 const DATA_TIMEOUT_MS = 20_000;
 // Web uniquement (le natif envoie par expo-file-system, avec sa propre surveillance).
 const UPLOAD_TIMEOUT_MS = 600_000;
+// Fonctions serveur (ex. lure-vision : lecture d'une photo par l'IA). Plus long que
+// le pire temps de traitement du serveur : une réponse abandonnée trop tôt est un
+// travail fait — et payé — pour rien.
+const FUNCTION_TIMEOUT_MS = 75_000;
 
 /** Erreur levée par la garde : aucune session utilisateur pour cette requête. */
 export const SESSION_MISSING_MESSAGE = 'SESSION_MISSING';
@@ -110,7 +114,9 @@ export async function supabaseFetch(input: RequestInfo | URL, init: RequestInit 
     ? AUTH_TIMEOUT_MS
     : isStorage && method !== 'GET'
       ? UPLOAD_TIMEOUT_MS
-      : DATA_TIMEOUT_MS;
+      : url.includes('/functions/v1/')
+        ? FUNCTION_TIMEOUT_MS
+        : DATA_TIMEOUT_MS;
 
   // Le signal de l'appelant (abortSignal de PostgREST) reste respecté : les deux
   // sources d'annulation sont fusionnées dans un seul contrôleur.

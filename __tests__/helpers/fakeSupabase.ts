@@ -20,6 +20,7 @@ type Row = Record<string, unknown>;
 type PgError = { message: string; code: string; details?: string | null; hint?: string };
 type Result = { data: unknown; error: PgError | null; status: number; count?: number | null };
 type Op = 'select' | 'insert' | 'upsert' | 'update' | 'delete';
+/** `status: 0` = la fonction a travaillé, mais sa réponse s'est perdue en route. */
 export type FunctionReply = { status: number; body: unknown };
 
 export const SESSION_MISSING_MESSAGE = 'SESSION_MISSING';
@@ -315,6 +316,9 @@ async function invokeFunction(name: string, options: { body?: unknown } = {}) {
     ? await handler(options.body)
     : { status: 404, body: { code: 'NOT_FOUND', message: 'Requested function was not found' } };
   if (reply.status >= 200 && reply.status < 300) return { data: reply.body, error: null };
+  if (reply.status === 0) {
+    return { data: null, error: { name: 'FunctionsFetchError', message: 'Failed to send a request to the Edge Function' } };
+  }
   return {
     data: null,
     error: {

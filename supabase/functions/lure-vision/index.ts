@@ -41,9 +41,12 @@ const LURE_MEDIA_BUCKET = 'lure-media';
 /** Au-delà, le modèle refuserait l'image ; l'app envoie des photos réduites, bien plus petites. */
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const RPC_TIMEOUT_MS = 10_000;
-const PHOTO_TIMEOUT_MS = 15_000;
-/** Une réponse du modèle arrive en quelques secondes ; au-delà, on rend la main à l'app. */
-const MODEL_TIMEOUT_MS = 45_000;
+const PHOTO_TIMEOUT_MS = 10_000;
+/**
+ * Une réponse du modèle arrive en quelques secondes. Le SDK fait au plus un nouvel
+ * essai : deux fois ce délai doit rester sous ce que l'app attend (75 s, lib/supabase.ts).
+ */
+const MODEL_TIMEOUT_MS = 30_000;
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',

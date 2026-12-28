@@ -122,6 +122,26 @@ describe('client Supabase : délais', () => {
     }
   });
 
+  it('laisse plus de temps à une fonction serveur (lecture d\'une photo par l\'IA), sans attendre indéfiniment', async () => {
+    jest.useFakeTimers();
+    try {
+      global.fetch = hangingFetch() as unknown as typeof fetch;
+      let settled = false;
+      const pending = supabaseFetch(`${SUPABASE_URL}/functions/v1/lure-vision`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer jwt' },
+      }).catch(() => { settled = true; });
+      // Le délai des données (20 s) ne s'applique pas : la réponse serait perdue, l'analyse payée pour rien
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(16_000);
+      await pending;
+      expect(settled).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('respecte aussi l\'annulation demandée par l\'appelant', async () => {
     global.fetch = hangingFetch() as unknown as typeof fetch;
     const controller = new AbortController();

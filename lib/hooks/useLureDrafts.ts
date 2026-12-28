@@ -24,6 +24,7 @@ import {
   type PickedPhoto,
 } from '@/lib/lureIntake';
 import type { CatalogLure, LureDraft } from '@/lib/lureSpecs';
+import { isOnline } from '@/lib/net';
 
 // ─── useLureDrafts — photos de leurres importées, à vérifier ─────────────────
 //
@@ -38,15 +39,26 @@ import type { CatalogLure, LureDraft } from '@/lib/lureSpecs';
 // déployée, clé absente, plafond du jour atteint), les brouillons restent là et se
 // remplissent à la main — rien ne bloque, et on n'insiste pas en boucle.
 
-/** Essais automatiques d'analyse par photo (le serveur en accepte 5 en tout). */
-const AUTO_ANALYSIS_ATTEMPTS = 2;
+/** Essais automatiques d'analyse par photo ; au-delà, c'est l'utilisateur qui redemande. */
+export const AUTO_ANALYSIS_ATTEMPTS = 2;
+/** Analyses d'une même photo acceptées par le serveur (begin_lure_analysis). */
+export const MAX_ANALYSIS_ATTEMPTS = 5;
 const ANALYSIS_CONCURRENCY = 2;
-/** Essais par photo dans une même session quand le serveur ne répond pas. */
+/** Demandes restées sans réponse, par photo, avant d'attendre le prochain retour sur l'écran. */
 const SESSION_TRIES = 2;
 /** IA indisponible : on revérifie au plus tôt après ce délai (ou sur demande). */
 const AI_RECHECK_MS = 10 * 60 * 1000;
 const BUSY_PAUSE_MS = 60 * 1000;
 const NETWORK_PAUSE_MS = 30 * 1000;
+const OFFLINE_PAUSE_MS = 60 * 1000;
+/**
+ * Une demande restée sans réponse (signal faible) a pu arriver au serveur, qui
+ * poursuit alors l'analyse — et la facture. On ne la redemande donc pas avant ce
+ * délai (plus long que le pire temps de traitement du serveur) : on RELIT d'abord
+ * le brouillon, où le serveur range son résultat.
+ */
+const SERVER_ANALYSIS_MS = 100 * 1000;
+const REREAD_MS = 30 * 1000;
 /** Une lecture réseau plus récente que ceci n'est pas refaite (sauf demande explicite). */
 const FRESH_MS = 15000;
 
@@ -209,19 +221,54 @@ subscribeLureIntake((event) => {
 
 // ─── Proposition de l'IA, en arrière-plan ─────────────────────────────────────
 
+/** Créneaux occupés (deux au plus). */
 const inAnalysis = new Set<string>();
+/** Demandes réellement parties : ce que l'écran montre comme « analyse en cours ». */
+const sentAnalysis = new Set<string>();
 const sessionTries = new Map<string, number>();
+/** Heure (de l'appareil) d'une demande restée sans réponse, par brouillon. */
+const lostAnswerAt = new Map<string, number>();
 let pausedUntil = 0;
 let resumeTimer: ReturnType<typeof setTimeout> | null = null;
+let rereadTimer: ReturnType<typeof setTimeout> | null = null;
 
 function resetAnalysis(): void {
   inAnalysis.clear();
+  sentAnalysis.clear();
   sessionTries.clear();
+  lostAnswerAt.clear();
   pausedUntil = 0;
   if (resumeTimer) {
     clearTimeout(resumeTimer);
     resumeTimer = null;
   }
+  if (rereadTimer) {
+    clearTimeout(rereadTimer);
+    rereadTimer = null;
+  }
+}
+
+/** Relit mes brouillons un peu plus tard, puis relance les analyses (fin de lecture). */
+function rereadLater(userId: string): void {
+  if (rereadTimer) return;
+  rereadTimer = setTimeout(() => {
+    rereadTimer = null;
+    if (state.userId !== userId || sessionUser !== userId) return;
+    void refreshFromNetwork(userId, true);
+  }, REREAD_MS);
+}
+
+/** L'analyse de ce brouillon est-elle peut-être encore en cours sur le serveur ? */
+function mayStillRunOnServer(draft: LurePhotoDraft): boolean {
+  const lost = lostAnswerAt.get(draft.id);
+  if (lost != null && Date.now() - lost < SERVER_ANALYSIS_MS) return true;
+  // App relancée en pleine analyse : demande toute récente d'après le serveur, encore
+  // sans résultat. (Horloge de l'appareil déréglée → l'écart est grand, on n'attend pas.)
+  if (draft.ai_status === 'none' && draft.ai_attempts > 0 && draft.ai_requested_at) {
+    const age = Date.now() - Date.parse(draft.ai_requested_at);
+    if (Number.isFinite(age) && Math.abs(age) < SERVER_ANALYSIS_MS) return true;
+  }
+  return false;
 }
 
 function pauseAnalysis(ms: number): void {
@@ -241,18 +288,29 @@ function needsAnalysis(draft: LurePhotoDraft): boolean {
 
 async function analyzeOne(userId: string, draftId: string): Promise<void> {
   inAnalysis.add(draftId);
-  if (state.userId === userId) setState({ analyzing: [...inAnalysis] });
+  const startedAt = Date.now();
   let result: Awaited<ReturnType<typeof analyzeLureDraft>>;
   try {
-    result = await analyzeLureDraft(draftId);
+    if (!(await isOnline())) {
+      // Rien ne part : pas d'« analyse en cours » affichée pour rien.
+      result = { ok: false, reason: 'offline' };
+    } else {
+      sentAnalysis.add(draftId);
+      if (state.userId === userId) setState({ analyzing: [...sentAnalysis] });
+      result = await analyzeLureDraft(draftId);
+    }
   } finally {
     inAnalysis.delete(draftId);
+    sentAnalysis.delete(draftId);
   }
   if (state.userId !== userId) return;
-  setState({ analyzing: [...inAnalysis] });
+  if (state.analyzing.length !== sentAnalysis.size || state.analyzing.includes(draftId)) {
+    setState({ analyzing: [...sentAnalysis] });
+  }
 
   if (result.ok) {
     const updated = result.draft;
+    lostAnswerAt.delete(draftId);
     if (state.ai !== 'ok') setState({ ai: 'ok' });
     if (updated) setDrafts(userId, (list) => upsertDraft(list, updated));
     else void refreshFromNetwork(userId, true);
@@ -278,7 +336,7 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
     case 'attempts':
       sessionTries.set(draftId, SESSION_TRIES);
       setDrafts(userId, (list) =>
-        list.map((d) => (d.id === draftId ? { ...d, ai_attempts: Math.max(d.ai_attempts, 5) } : d)),
+        list.map((d) => (d.id === draftId ? { ...d, ai_attempts: Math.max(d.ai_attempts, MAX_ANALYSIS_ATTEMPTS) } : d)),
       );
       break;
     case 'failed':
@@ -294,11 +352,18 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
     case 'no_session':
       pauseAnalysis(NETWORK_PAUSE_MS);
       break;
+    case 'offline':
+      // Rien n'est parti : on attend le réseau, sans compter d'essai.
+      pauseAnalysis(OFFLINE_PAUSE_MS);
+      break;
     default:
-      // Pas de réponse à temps : l'analyse a pu aboutir côté serveur — on relira.
+      // Demande partie, pas de réponse à temps : l'analyse a pu aboutir — ou se
+      // poursuit — côté serveur. On ne la redemande pas tout de suite (elle serait
+      // payée deux fois) : on relira d'abord le brouillon.
       sessionTries.set(draftId, (sessionTries.get(draftId) ?? 0) + 1);
+      lostAnswerAt.set(draftId, startedAt);
       pauseAnalysis(NETWORK_PAUSE_MS);
-      lastFetchAt = 0;
+      rereadLater(userId);
       break;
   }
 }
@@ -310,13 +375,23 @@ function pumpAnalysis(): void {
   if (Date.now() < pausedUntil) return;
 
   while (inAnalysis.size < ANALYSIS_CONCURRENCY) {
+    const waiting = state.drafts.filter((d) => needsAnalysis(d) && !inAnalysis.has(d.id));
+    const ready = waiting.filter((d) => !mayStillRunOnServer(d));
     // Les photos jamais analysées d'abord ; celles dont un essai a échoué ensuite :
     // une photo difficile ne retarde pas tout le lot, et son nouvel essai vient plus tard.
-    const waiting = state.drafts.filter((d) => needsAnalysis(d) && !inAnalysis.has(d.id));
-    const next = waiting.find((d) => d.ai_status === 'none') ?? waiting[0];
-    if (!next) return;
+    const next = ready.find((d) => d.ai_status === 'none') ?? ready[0];
+    if (!next) {
+      // Il ne reste que des demandes peut-être encore en cours sur le serveur : on relira.
+      if (waiting.length > 0) rereadLater(userId);
+      return;
+    }
     void analyzeOne(userId, next.id).then(pumpAnalysis, pumpAnalysis);
   }
+}
+
+/** Retour sur un écran des brouillons : les demandes restées sans réponse ont droit à de nouveaux essais. */
+function renewSessionTries(): void {
+  sessionTries.clear();
 }
 
 /** Redemande l'IA maintenant (bouton « Réessayer »), y compris après une indisponibilité. */
@@ -416,6 +491,7 @@ export function useLureDrafts() {
   useFocusEffect(
     useCallback(() => {
       if (!sessionUserId) return;
+      renewSessionTries();
       void runIntake(sessionUserId);
       void refreshFromNetwork(sessionUserId, false).then(pumpAnalysis);
     }, [sessionUserId]),

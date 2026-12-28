@@ -146,6 +146,8 @@ describe('import de photos : ajout à la file', () => {
     fs.__addFile(`${photo(1)}.prepared.jpg`);
     fs.__addFile(photo(2));
     fs.__addFile(`${photo(2)}.prepared.jpg`);
+    manipulator.__setSize(photo(1), 4000, 3000);
+    manipulator.__setSize(photo(2), 800, 600);
 
     await addPhotosToLureIntake(USER, [
       { uri: photo(1), width: 4000, height: 3000 },
@@ -179,6 +181,7 @@ describe('import de photos : ajout à la file', () => {
     fs.__addFile(photo(2));
     fs.__addFile(`${photo(2)}.prepared.jpg`);
     manipulator.__failOn(photo(1));
+    manipulator.__setSize(photo(2), 100, 100);
 
     const result = await addPhotosToLureIntake(USER, [{ uri: photo(1) }, { uri: photo(2), width: 100, height: 100 }]);
     await processLureIntake(USER);
@@ -193,6 +196,7 @@ describe('import de photos : ajout à la file', () => {
     const photos = [1, 2, 3].map((n) => {
       fs.__addFile(photo(n));
       fs.__addFile(`${photo(n)}.prepared.jpg`);
+      manipulator.__setSize(photo(n), 10, 10);
       return { uri: photo(n), width: 10, height: 10 };
     });
 

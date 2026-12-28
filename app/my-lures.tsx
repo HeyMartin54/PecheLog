@@ -16,6 +16,7 @@ import LureFormModal from '@/components/LureFormModal';
 import { useSettings } from '@/contexts/SettingsContext';
 import { notify } from '@/lib/dialogs';
 import { lureOutcomeNotice, useLureBox, type LureOutcome } from '@/lib/hooks/useLureBox';
+import { useLureDrafts } from '@/lib/hooks/useLureDrafts';
 import { lurePhotoUrl } from '@/lib/lureCatalog';
 import { formatLureSpecs, type CatalogLure, type LureDraft } from '@/lib/lureSpecs';
 import type { UserLure } from '@/lib/lureStorage';
@@ -31,6 +32,7 @@ export default function MyLuresScreen() {
   const insets = useSafeAreaInsets();
   const { t } = useSettings();
   const box = useLureBox();
+  const photoDrafts = useLureDrafts();
   const { refresh } = box;
 
   const [formVisible, setFormVisible] = useState(false);
@@ -115,19 +117,42 @@ export default function MyLuresScreen() {
     );
   };
 
+  // Photos importées qui attendent : leur envoi, ou ma vérification.
+  const photosWaiting = photoDrafts.drafts.length + photoDrafts.intake.length;
+
   const catalogEntry = catalogEnabled ? (
-    <TouchableOpacity
-      style={styles.catalogEntry}
-      onPress={() => router.push('/lure-catalog')}
-      activeOpacity={0.8}
-    >
-      <Text style={styles.catalogEntryIcon}>🌐</Text>
-      <View style={styles.rowInfo}>
-        <Text style={styles.catalogEntryTitle}>{t('catalog.title')}</Text>
-        <Text style={styles.rowNotes} numberOfLines={2}>{t('lures.catalogEntrySub')}</Text>
-      </View>
-      <Ionicons name="chevron-forward" size={18} color={colors.accent} />
-    </TouchableOpacity>
+    <>
+      <TouchableOpacity
+        style={styles.catalogEntry}
+        onPress={() => router.push('/lure-import')}
+        activeOpacity={0.8}
+        accessibilityRole="button"
+      >
+        <Text style={styles.catalogEntryIcon}>📷</Text>
+        <View style={styles.rowInfo}>
+          <Text style={styles.catalogEntryTitle}>{t('lureImport.entryTitle')}</Text>
+          <Text style={styles.rowNotes} numberOfLines={2}>{t('lureImport.entryBody')}</Text>
+        </View>
+        {photosWaiting > 0 && (
+          <View style={styles.countBadge}>
+            <Text style={styles.countBadgeText}>{photosWaiting}</Text>
+          </View>
+        )}
+        <Ionicons name="chevron-forward" size={18} color={colors.accent} />
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={styles.catalogEntry}
+        onPress={() => router.push('/lure-catalog')}
+        activeOpacity={0.8}
+      >
+        <Text style={styles.catalogEntryIcon}>🌐</Text>
+        <View style={styles.rowInfo}>
+          <Text style={styles.catalogEntryTitle}>{t('catalog.title')}</Text>
+          <Text style={styles.rowNotes} numberOfLines={2}>{t('lures.catalogEntrySub')}</Text>
+        </View>
+        <Ionicons name="chevron-forward" size={18} color={colors.accent} />
+      </TouchableOpacity>
+    </>
   ) : null;
 
   return (
@@ -248,6 +273,20 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.accentStrong,
     backgroundColor: colors.accentSubtle,
+  },
+  countBadge: {
+    minWidth: 24,
+    height: 24,
+    paddingHorizontal: 7,
+    borderRadius: radius.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accent,
+  },
+  countBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.bg,
   },
   catalogEntryIcon: {
     fontSize: 24,

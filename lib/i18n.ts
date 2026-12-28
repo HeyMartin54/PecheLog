@@ -384,6 +384,15 @@ const fr: Dict = {
   'lureForm.delete': 'Supprimer ce leurre',
   'lureForm.deleteConfirm': 'Supprimer "{name}" ? Cette action est irréversible.',
   'lureForm.titleNew': 'Nouveau leurre',
+  'lureForm.titleReview': 'Vérifier le leurre',
+  'lureForm.rejectPhoto': 'Écarter cette photo',
+  'lureForm.rejectTitle': 'Écarter cette photo ?',
+  'lureForm.rejectBody': "Elle ne sera pas ajoutée à votre boîte. Vos autres photos ne sont pas touchées.",
+  'lureForm.rejectConfirm': 'Écarter',
+  'lureForm.linkLabel': "Associer à un leurre que j'ai déjà (facultatif)",
+  'lureForm.linkHint':
+    "Choisissez-le si cette photo est celle d'un leurre déjà dans votre boîte : il garde son nom, et vos prises lui restent associées.",
+  'lureForm.linkChosen': '"{name}" garde son nom ; cette fiche et cette photo deviennent les siennes.',
   'lureForm.offlineHint':
     "Pas de réseau : le leurre sera enregistré sur cet appareil et envoyé plus tard. Sa fiche du catalogue et sa photo s'ajouteront une fois en ligne.",
   'lureForm.titleEdit': 'Modifier le leurre',
@@ -478,6 +487,61 @@ const fr: Dict = {
   'lureBox.linkedTitle': 'Leurre relié au catalogue',
   'lureBox.linkedBody':
     'Votre leurre "{name}" a été relié à la fiche du catalogue. Il garde son nom et vos prises restent associées.',
+
+  // ── Leurres par photo (import en lot + proposition de l'IA) ──
+  'lureImport.title': 'Leurres par photo',
+  'lureImport.entryTitle': 'Ajouter par photos',
+  'lureImport.entryBody': "Importez les photos de vos leurres : l'IA propose la fiche, vous confirmez.",
+  'lureImport.intro':
+    "Choisissez les photos de vos leurres — une photo par leurre. Chacune devient une fiche à vérifier : l'IA propose la marque, le modèle et les caractéristiques, et vous confirmez avant d'enregistrer.",
+  'lureImport.sharedNote':
+    '🌐 Chaque fiche confirmée, avec sa photo, rejoint le catalogue commun, visible par tous les utilisateurs. Vos notes restent privées.',
+  'lureImport.pick': 'Choisir des photos',
+  'lureImport.camera': 'Prendre une photo',
+  'lureImport.preparing': 'Préparation des photos : {done} / {total}',
+  'lureImport.unreadableTitle': 'Photos ignorées',
+  'lureImport.unreadableBody': "{count} photo(s) n'ont pas pu être lues et n'ont pas été ajoutées.",
+  'lureImport.sectionSending': "En attente d'envoi ({count})",
+  'lureImport.sectionReview': 'À vérifier ({count})',
+  'lureImport.reviewHint': 'Touchez une photo pour vérifier sa fiche.',
+  'lureImport.waiting': "En attente d'envoi",
+  'lureImport.err.file_missing': 'Photo introuvable sur cet appareil',
+  'lureImport.err.refused': 'Photo refusée par le serveur',
+  'lureImport.err.too_many_drafts': "Trop de photos à vérifier : publiez-en ou écartez-en d'abord",
+  'lureImport.remove': 'Retirer',
+  'lureImport.retry': 'Réessayer',
+  'lureImport.noSession':
+    'Session inactive : vos photos sont gardées sur cet appareil et partiront à la reconnexion.',
+  'lureImport.offline':
+    'Pas de réseau : vos photos sont gardées sur cet appareil et partiront au retour du signal.',
+  'lureImport.notReady':
+    "L'import par photo n'est pas encore activé sur le serveur. Vos photos sont gardées sur cet appareil.",
+  'lureImport.aiUnavailable':
+    "Proposition de l'IA indisponible pour le moment. Vous pouvez remplir les fiches à la main.",
+  'lureImport.aiQuota':
+    "Plafond d'analyses du jour atteint. Les autres photos seront analysées plus tard ; vous pouvez aussi remplir leur fiche à la main.",
+  'lureImport.analyzing': 'Analyse en cours…',
+  'lureImport.queued': "En attente d'analyse",
+  'lureImport.noProposal': "Sans proposition de l'IA",
+  'lureImport.failed': "Analyse impossible pour l'instant",
+  'lureImport.fillByHand': 'Fiche à remplir à la main',
+  'lureImport.unidentified': 'Leurre non identifié',
+  'lureImport.reason.several_lures': 'Plusieurs leurres sur la photo',
+  'lureImport.reason.no_lure': 'Aucun leurre reconnu',
+  'lureImport.reason.other': "Sans proposition de l'IA",
+  'lureImport.inCatalog': 'Déjà au catalogue',
+  'lureImport.unsure': 'À vérifier de près',
+  'lureImport.empty': 'Aucune photo en attente.',
+  'lureImport.notice.ai': "Proposition de l'IA d'après la photo. Vérifiez chaque valeur avant d'enregistrer.",
+  'lureImport.notice.aiUnsure':
+    "Proposition de l'IA, qui n'est pas sûre de la marque ni du modèle : vérifiez-les en priorité.",
+  'lureImport.notice.several':
+    "Plusieurs leurres sur cette photo : l'IA ne propose rien. Remplissez la fiche du leurre voulu, ou écartez la photo et reprenez-en une par leurre.",
+  'lureImport.notice.noLure':
+    "L'IA n'a pas reconnu de leurre sur cette photo. Remplissez la fiche à la main, ou écartez la photo.",
+  'lureImport.notice.none': "Pas de proposition de l'IA pour cette photo : remplissez la fiche à la main.",
+  'lureImport.notice.pending':
+    "Analyse de la photo en cours : la proposition de l'IA s'affichera ici, tant que vous n'avez rien saisi.",
 
   // ── Catalogue commun de leurres ──
   'catalog.title': 'Catalogue commun',
@@ -984,6 +1048,15 @@ const en: Dict = {
   'lureForm.delete': 'Delete this lure',
   'lureForm.deleteConfirm': 'Delete "{name}"? This action is irreversible.',
   'lureForm.titleNew': 'New lure',
+  'lureForm.titleReview': 'Review the lure',
+  'lureForm.rejectPhoto': 'Discard this photo',
+  'lureForm.rejectTitle': 'Discard this photo?',
+  'lureForm.rejectBody': 'It will not be added to your box. Your other photos are not affected.',
+  'lureForm.rejectConfirm': 'Discard',
+  'lureForm.linkLabel': 'Link to a lure I already have (optional)',
+  'lureForm.linkHint':
+    'Choose it if this photo shows a lure already in your box: it keeps its name, and your catches stay linked to it.',
+  'lureForm.linkChosen': '"{name}" keeps its name; this card and this photo become its own.',
   'lureForm.offlineHint':
     'No connection: the lure will be saved on this device and sent later. Its catalog card and photo can be added once online.',
   'lureForm.titleEdit': 'Edit lure',
@@ -1077,6 +1150,60 @@ const en: Dict = {
   'lureBox.linkedTitle': 'Lure linked to the catalog',
   'lureBox.linkedBody':
     'Your lure "{name}" was linked to the catalog card. It keeps its name and your catches stay linked.',
+
+  // ── Lures by photo (bulk import + AI proposal) ──
+  'lureImport.title': 'Lures by photo',
+  'lureImport.entryTitle': 'Add by photos',
+  'lureImport.entryBody': 'Import the photos of your lures: the AI proposes the card, you confirm.',
+  'lureImport.intro':
+    'Choose the photos of your lures — one photo per lure. Each becomes a card to review: the AI proposes the brand, model and specs, and you confirm before saving.',
+  'lureImport.sharedNote':
+    '🌐 Each confirmed card, with its photo, joins the shared catalog, visible to all users. Your notes stay private.',
+  'lureImport.pick': 'Choose photos',
+  'lureImport.camera': 'Take a photo',
+  'lureImport.preparing': 'Preparing photos: {done} / {total}',
+  'lureImport.unreadableTitle': 'Photos skipped',
+  'lureImport.unreadableBody': '{count} photo(s) could not be read and were not added.',
+  'lureImport.sectionSending': 'Waiting to be sent ({count})',
+  'lureImport.sectionReview': 'To review ({count})',
+  'lureImport.reviewHint': 'Tap a photo to review its card.',
+  'lureImport.waiting': 'Waiting to be sent',
+  'lureImport.err.file_missing': 'Photo not found on this device',
+  'lureImport.err.refused': 'Photo refused by the server',
+  'lureImport.err.too_many_drafts': 'Too many photos to review: publish or discard some first',
+  'lureImport.remove': 'Remove',
+  'lureImport.retry': 'Retry',
+  'lureImport.noSession':
+    'Session inactive: your photos are kept on this device and will be sent once you are signed in again.',
+  'lureImport.offline':
+    'No connection: your photos are kept on this device and will be sent when the signal returns.',
+  'lureImport.notReady':
+    'Import by photo is not enabled on the server yet. Your photos are kept on this device.',
+  'lureImport.aiUnavailable': 'The AI proposal is unavailable right now. You can fill in the cards by hand.',
+  'lureImport.aiQuota':
+    "Today's analysis limit is reached. The other photos will be analysed later; you can also fill in their card by hand.",
+  'lureImport.analyzing': 'Analysing…',
+  'lureImport.queued': 'Waiting for analysis',
+  'lureImport.noProposal': 'No AI proposal',
+  'lureImport.failed': 'Analysis not possible right now',
+  'lureImport.fillByHand': 'Card to fill in by hand',
+  'lureImport.unidentified': 'Lure not identified',
+  'lureImport.reason.several_lures': 'Several lures in the photo',
+  'lureImport.reason.no_lure': 'No lure recognised',
+  'lureImport.reason.other': 'No AI proposal',
+  'lureImport.inCatalog': 'Already in the catalog',
+  'lureImport.unsure': 'Check closely',
+  'lureImport.empty': 'No photo waiting.',
+  'lureImport.notice.ai': 'AI proposal based on the photo. Check every value before saving.',
+  'lureImport.notice.aiUnsure':
+    'AI proposal — it is not sure of the brand or the model: check those first.',
+  'lureImport.notice.several':
+    'Several lures in this photo: the AI proposes nothing. Fill in the card of the lure you want, or discard the photo and take one per lure.',
+  'lureImport.notice.noLure':
+    'The AI did not recognise a lure in this photo. Fill in the card by hand, or discard the photo.',
+  'lureImport.notice.none': 'No AI proposal for this photo: fill in the card by hand.',
+  'lureImport.notice.pending':
+    'The photo is being analysed: the AI proposal will appear here, as long as you have not typed anything.',
 
   // ── Shared lure catalog ──
   'catalog.title': 'Shared catalog',

@@ -127,6 +127,7 @@ function RootLayoutNav() {
               <Stack.Screen name="my-lures" options={{ headerShown: false }} />
               <Stack.Screen name="lure-detail" options={{ headerShown: false }} />
               <Stack.Screen name="lure-catalog" options={{ headerShown: false }} />
+              <Stack.Screen name="lure-import" options={{ headerShown: false }} />
               <Stack.Screen name="my-species" options={{ headerShown: false }} />
               <Stack.Screen name="log-catch" options={{ headerShown: false }} />
               <Stack.Screen name="modal" options={{ presentation: 'modal' }} />

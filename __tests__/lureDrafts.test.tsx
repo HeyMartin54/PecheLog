@@ -11,7 +11,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 import React from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 
-import { server, type FunctionReply } from './helpers/fakeSupabase';
+import { server } from './helpers/fakeSupabase';
+import { draftRow, installDraftFunctions, installVision, XRAP } from './helpers/lureDraftsServer';
 
 jest.mock('@/lib/supabase', () => require('./helpers/fakeSupabase'));
 jest.mock('@/lib/uploadMedia', () => ({
@@ -64,126 +65,9 @@ const goOnline = () => net.__setState({ isConnected: true, isInternetReachable: 
 const serverDrafts = () => server.rows('lure_images');
 const analysisCalls = () => server.count('fn:lure-vision', 'select');
 
-const XRAP = {
-  lure_count: 1,
-  brand: 'Rapala',
-  model: 'X-Rap',
-  size_label: '10 cm',
-  color_name: 'Perch',
-  category: 'Poisson nageur',
-  depth_min_m: 0.9144,
-  depth_max_m: 2.4384,
-  speed_min_kmh: 3,
-  speed_max_kmh: 6,
-  target_species: ['Doré jaune', 'Brochet'],
-  usage_notes: 'Traîne lente.',
-  identified_by: 'text',
-  confidence: 'high',
-};
-
-function row(n: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    id: `img-${n}`,
-    user_id: USER,
-    lure_id: null,
-    status: 'draft',
-    storage_path: `lures/${USER}/photo-${n}.jpg`,
-    ai_status: 'none',
-    ai_suggestion: null,
-    ai_model: null,
-    ai_attempts: 0,
-    ai_requested_at: null,
-    suggested_lure_id: null,
-    created_at: `2026-12-28T10:00:${String(n).padStart(2, '0')}Z`,
-    updated_at: '2026-12-28T10:00:00Z',
-    ...overrides,
-  };
-}
-
+const row = (n: number, overrides: Record<string, unknown> = {}) => draftRow(USER, n, overrides);
+const installDrafts = installDraftFunctions;
 const asDraft = (raw: Record<string, unknown>): LurePhotoDraft => toLurePhotoDraft(raw)!;
-
-/** Fonctions SQL de la Phase 2, en version de test. */
-function installDrafts() {
-  server.rpc.is_admin = () => ({ data: false, error: null, status: 200 });
-  server.rpc.create_lure_draft = (args) => {
-    const path = String(args.p_storage_path);
-    let existing = serverDrafts().find((r) => r.storage_path === path);
-    if (!existing) {
-      existing = row(serverDrafts().length + 1, { storage_path: path });
-      serverDrafts().push(existing);
-    }
-    return { data: { ...existing }, error: null, status: 200 };
-  };
-  server.rpc.reject_lure_draft = (args) => {
-    const found = serverDrafts().find((r) => r.id === args.p_image_id && r.status === 'draft');
-    if (!found) return { data: null, error: { message: 'draft_not_found', code: 'P0001' }, status: 400 };
-    found.status = 'rejected';
-    return { data: { ...found }, error: null, status: 200 };
-  };
-  server.rpc.publish_lure_from_draft = (args) => {
-    const found = serverDrafts().find((r) => r.id === args.p_image_id && r.status === 'draft');
-    if (!found) return { data: null, error: { message: 'draft_not_found', code: 'P0001' }, status: 400 };
-    const p = args.p_payload as Record<string, unknown>;
-    if (!String(p.model ?? '').trim()) {
-      return { data: null, error: { message: 'model_required', code: 'P0001' }, status: 400 };
-    }
-    const display = [p.brand, p.model, p.size_label, p.color_name].filter(Boolean).join(' ');
-    const card = {
-      id: `card-${server.rows('lure_catalog').length + 1}`,
-      brand: p.brand ?? null,
-      model: p.model,
-      size_label: p.size_label ?? null,
-      color_name: p.color_name ?? null,
-      display_name: display,
-      category: p.category ?? null,
-      target_species: p.target_species ?? [],
-      photo_path: found.storage_path,
-      created_by: server.sessionUserId,
-      status: 'active',
-    };
-    server.rows('lure_catalog').push(card);
-    const box = server.rows('user_lures');
-    let lure = p.user_lure_id ? box.find((r) => r.id === p.user_lure_id) : undefined;
-    if (lure) {
-      lure.catalog_lure_id = card.id;
-      lure.photo_url = p.photo_url ?? lure.photo_url;
-    } else {
-      lure = {
-        id: `box-${box.length + 1}`,
-        user_id: server.sessionUserId,
-        name: p.label ?? display,
-        size: card.size_label,
-        color: card.color_name,
-        notes: p.notes ?? null,
-        photo_url: p.photo_url ?? null,
-        created_at: '2026-12-28T11:00:00Z',
-        catalog_lure_id: card.id,
-      };
-      box.push(lure);
-    }
-    found.status = 'reference';
-    found.lure_id = card.id;
-    return {
-      data: { was_existing: false, box_existing: false, user_lure: { ...lure }, catalog: { ...card }, image: { ...found } },
-      error: null,
-      status: 200,
-    };
-  };
-}
-
-/** La fonction serveur « lure-vision » est déployée et l'IA répond. */
-function installVision(reply?: (imageId: string) => FunctionReply) {
-  server.functions['lure-vision'] = (body) => {
-    const imageId = String((body as { image_id?: string }).image_id);
-    if (reply) return reply(imageId);
-    const found = serverDrafts().find((r) => r.id === imageId);
-    if (!found) return { status: 404, body: { error: 'draft_not_found' } };
-    found.ai_status = 'done';
-    found.ai_suggestion = XRAP;
-    found.ai_attempts = Number(found.ai_attempts) + 1;
-    return { status: 200, body: { status: 'done', image: { ...found }, remaining_today: 149 } };
-  };
-}
 
 function lureDraft(overrides: Partial<LureDraft> = {}): LureDraft {
   return {
@@ -503,6 +387,73 @@ describe('brouillons : proposition de l\'IA', () => {
 
     expect(analysisCalls()).toBe(2); // essais automatiques : deux par photo
     expect(drafts.drafts[0]).toMatchObject({ ai_status: 'failed', ai_attempts: 2 });
+  });
+
+  it('réponse perdue en route (signal faible) : l\'analyse n\'est PAS redemandée — elle serait payée deux fois', async () => {
+    installDrafts();
+    // Le serveur a fait le travail et rangé la proposition ; seule la réponse s'est perdue.
+    installVision((imageId) => {
+      const found = serverDrafts().find((r) => r.id === imageId)!;
+      found.ai_status = 'done';
+      found.ai_suggestion = XRAP;
+      found.ai_attempts = Number(found.ai_attempts) + 1;
+      return { status: 0, body: null };
+    });
+    serverDrafts().push(row(1));
+
+    await open();
+    await flush(150);
+
+    expect(analysisCalls()).toBe(1);
+    expect(drafts.analyzingIds).toEqual([]);
+    expect(drafts.ai).not.toBe('unavailable');
+
+    // À la relecture suivante, la proposition rangée par le serveur est là — sans nouvel appel
+    await act(async () => { await drafts.refresh(); });
+    await flush(60);
+
+    expect(drafts.drafts[0].ai_status).toBe('done');
+    expect(draftProposedName(drafts.drafts[0])).toBe('Rapala X-Rap 10 cm Perch');
+    expect(analysisCalls()).toBe(1);
+  });
+
+  it('app relancée en pleine analyse : une demande toute récente n\'est pas refaite aussitôt', async () => {
+    installDrafts();
+    installVision();
+    serverDrafts().push(
+      row(1, { ai_attempts: 1, ai_requested_at: new Date(Date.now() - 5_000).toISOString() }),
+      // Demande ancienne restée sans résultat : celle-là est bien refaite
+      row(2, { ai_attempts: 1, ai_requested_at: new Date(Date.now() - 10 * 60_000).toISOString() }),
+    );
+
+    await open();
+    await flush(80);
+
+    const asked = server.log
+      .filter((l) => l.table === 'fn:lure-vision')
+      .map((l) => (l.payload as { image_id: string }).image_id);
+    expect(asked).toEqual(['img-2']);
+  });
+
+  it('sans réseau : rien n\'est demandé, aucun essai n\'est compté, et l\'analyse part au retour du réseau', async () => {
+    installDrafts();
+    installVision();
+    await setCachedLureDrafts(USER, [asDraft(row(1))]);
+    serverDrafts().push(row(1));
+    goOffline();
+
+    await open();
+    await flush(80);
+
+    expect(analysisCalls()).toBe(0);
+    expect(drafts.analyzingIds).toEqual([]);
+
+    goOnline();
+    await act(async () => { drafts.retryAnalysis(); });
+    await flush(80);
+
+    expect(analysisCalls()).toBe(1);
+    expect(drafts.drafts[0].ai_status).toBe('done');
   });
 
   it('une photo déjà analysée (proposition, ou « rien à proposer ») n\'est pas renvoyée à l\'IA', async () => {

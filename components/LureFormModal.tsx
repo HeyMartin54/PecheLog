@@ -37,6 +37,7 @@ import {
   validateLureDraft,
   type CatalogLure,
   type LureDraft,
+  type LurePrefill,
 } from '@/lib/lureSpecs';
 import type { UserLure } from '@/lib/lureStorage';
 import { colors, radius, spacing, typography } from '@/lib/theme';
@@ -47,6 +48,8 @@ import { colors, radius, spacing, typography } from '@/lib/theme';
 //   B. leurre lié à une fiche que je gère (créateur / admin) → fiche + partie privée
 //   C. leurre lié à la fiche d'un autre → fiche en lecture seule + partie privée
 //   D. ancien leurre privé             → champs d'origine, avec l'option « Publier »
+//   E. photo importée à vérifier (`review`) → comme A, pré-rempli par la proposition
+//      de l'IA ; la photo est déjà envoyée, elle ne se change pas ici
 // Si le catalogue n'est pas installé côté serveur (`catalogEnabled = false`), la
 // création retombe sur l'ancien formulaire (leurre privé).
 
@@ -93,6 +96,22 @@ const EMPTY_FORM: FormState = {
   notes: '',
 };
 
+/** Création à partir d'une photo importée (brouillon) — voir app/lure-import.tsx. */
+export type LureFormReview = {
+  /** Identifiant de la photo : quand il change, le formulaire repart de zéro. */
+  key: string;
+  /** Photo du brouillon, déjà dans le bucket : affichée, non modifiable. */
+  photoUrl: string;
+  /** Valeurs proposées (par l'IA), ou null s'il n'y en a pas. */
+  prefill: LurePrefill | null;
+  /** Message en tête du formulaire (d'où viennent les valeurs, quoi vérifier). */
+  notice?: string | null;
+  /** Mes leurres privés auxquels ce leurre peut être associé — leur nom est conservé. */
+  linkCandidates?: UserLure[];
+  /** Écarter cette photo. */
+  onReject?: () => void;
+};
+
 type Props = {
   visible: boolean;
   /** Leurre à modifier. Absent = création. */
@@ -111,22 +130,50 @@ type Props = {
   startPublishing?: boolean;
   /** Création : texte proposé comme modèle (ex. ce qui vient d'être cherché). */
   initialModel?: string;
+  /** Création à partir d'une photo importée : valeurs proposées, photo déjà envoyée. */
+  review?: LureFormReview;
   /**
    * Enregistre. Retourner `false` garde le formulaire ouvert (ex. refus du
    * serveur) pour que la saisie ne soit pas perdue.
+   * `linkLureId` (vérification d'une photo) : leurre privé à associer à la fiche.
    */
-  onSave: (draft: LureDraft, options: { publish: boolean }) => Promise<boolean> | boolean;
+  onSave: (
+    draft: LureDraft,
+    options: { publish: boolean; linkLureId?: string | null },
+  ) => Promise<boolean> | boolean;
   /** Création : l'utilisateur choisit une fiche existante au lieu d'en créer une. */
   onUseExisting?: (catalogLure: CatalogLure) => Promise<boolean> | boolean;
   onDelete?: () => void;
   onClose: () => void;
 };
 
-function buildInitialForm(lure: UserLure | undefined, initialModel: string | undefined): FormState {
-  if (!lure) return { ...EMPTY_FORM, model: initialModel ?? '' };
-  const c = lure.catalog ?? null;
+function buildInitialForm(
+  lure: UserLure | undefined,
+  initialModel: string | undefined,
+  prefill?: LurePrefill | null,
+): FormState {
   const feet = (m: number | null | undefined) => (m != null ? formatNumber(metersToFeet(m)) : '');
   const plain = (v: number | null | undefined) => (v != null ? formatNumber(v) : '');
+  if (!lure && prefill) {
+    return {
+      ...EMPTY_FORM,
+      // Le nom dans ma boîte suit la fiche tant qu'il n'est pas retouché.
+      name: composeLureName(prefill.brand, prefill.model, prefill.size, prefill.color),
+      brand: prefill.brand,
+      model: prefill.model,
+      size: prefill.size,
+      color: prefill.color,
+      category: prefill.category,
+      depthMin: feet(prefill.depthMinM),
+      depthMax: feet(prefill.depthMaxM),
+      speedMin: plain(prefill.speedMinKmh),
+      speedMax: plain(prefill.speedMaxKmh),
+      species: prefill.targetSpecies,
+      usageNotes: prefill.usageNotes,
+    };
+  }
+  if (!lure) return { ...EMPTY_FORM, model: initialModel ?? '' };
+  const c = lure.catalog ?? null;
   return {
     name: lure.name,
     brand: c?.brand ?? '',
@@ -153,6 +200,7 @@ export default function LureFormModal({
   offline = false,
   startPublishing = false,
   initialModel,
+  review,
   onSave,
   onUseExisting,
   onDelete,
@@ -177,19 +225,30 @@ export default function LureFormModal({
   const [publishing, setPublishing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [similar, setSimilar] = useState<CatalogLure[]>([]);
+  /** Vérification d'une photo : leurre privé de ma boîte à associer (null = aucun). */
+  const [linkLureId, setLinkLureId] = useState<string | null>(null);
 
   const initialForm = useRef<FormState>(EMPTY_FORM);
-  const wasVisible = useRef(false);
+  /** Ce pour quoi le formulaire est ouvert (null = fermé) : il se réinitialise quand cela change. */
+  const openedFor = useRef<string | null>(null);
+  /** Le formulaire a-t-il été rempli par une proposition (photo à vérifier) ? */
+  const prefillApplied = useRef(false);
+  const formRef = useRef<FormState>(EMPTY_FORM);
+  formRef.current = form;
+  const scrollRef = useRef<ScrollView>(null);
   // Un seul enregistrement à la fois : deux appuis rapprochés passent tous deux
   // avant que l'état `saving` ne soit rendu — une référence, elle, est immédiate.
   const savingRef = useRef(false);
   const similarTicket = useRef(0);
 
-  // (Ré)initialise le formulaire à l'OUVERTURE seulement : la liste des leurres
-  // peut être rafraîchie en arrière-plan sans effacer ce qui est en cours de saisie.
+  // (Ré)initialise le formulaire à l'OUVERTURE seulement (ou quand on passe à une
+  // autre photo à vérifier) : la liste des leurres et la proposition de l'IA
+  // peuvent être rafraîchies en arrière-plan sans effacer ce qui est en cours de saisie.
+  const reviewKey = review?.key ?? null;
   useEffect(() => {
-    if (visible && !wasVisible.current) {
-      const init = buildInitialForm(lure, initialModel);
+    const target = visible ? (reviewKey ?? 'form') : null;
+    if (target !== null && target !== openedFor.current) {
+      const init = buildInitialForm(lure, initialModel, review?.prefill);
       initialForm.current = init;
       setForm(init);
       setPhotoUri(undefined);
@@ -198,9 +257,30 @@ export default function LureFormModal({
       setSaving(false);
       savingRef.current = false;
       setSimilar([]);
+      setLinkLureId(null);
+      prefillApplied.current = !lure && !!review?.prefill;
+      // Photo suivante : on repart du haut (la photo, puis la proposition).
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
     }
-    wasVisible.current = visible;
-  }, [visible, lure, initialModel, startPublishing, catalogEnabled]);
+    openedFor.current = target;
+    // `review.prefill` est lu à l'ouverture ; il n'est volontairement pas une dépendance.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, reviewKey, lure, initialModel, startPublishing, catalogEnabled]);
+
+  // Photo ouverte AVANT la fin de son analyse : la proposition qui arrive remplit le
+  // formulaire seulement si rien n'y a encore été saisi.
+  const hasPrefill = !!review?.prefill;
+  useEffect(() => {
+    if (!visible || !hasPrefill || lure || prefillApplied.current) return;
+    const untouched = JSON.stringify(formRef.current) === JSON.stringify(initialForm.current);
+    prefillApplied.current = true;
+    if (!untouched) return;
+    const init = buildInitialForm(undefined, undefined, review?.prefill);
+    initialForm.current = init;
+    setForm(init);
+    setNameTouched(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, hasPrefill, reviewKey]);
 
   /** La partie « fiche du catalogue » est-elle saisie dans ce formulaire ? */
   const showCatalogFields =
@@ -214,8 +294,10 @@ export default function LureFormModal({
   const catalogName = composeLureName(form.brand, form.model, form.size, form.color);
 
   // ── Photo ─────────────────────────────────────────────────────────────────
-  const storedPhotoUrl = lurePhotoUrl(lure);
+  const storedPhotoUrl = review ? review.photoUrl : lurePhotoUrl(lure);
   const shownPhotoUri = photoUri === undefined ? storedPhotoUrl : photoUri;
+  const linkCandidates = review?.linkCandidates ?? [];
+  const linkedLure = linkLureId ? (linkCandidates.find((l) => l.id === linkLureId) ?? null) : null;
   // Fiche d'un autre : sa photo de référence ne se retire pas, seule la mienne.
   const canRemovePhoto =
     typeof photoUri === 'string' ||
@@ -352,7 +434,8 @@ export default function LureFormModal({
       targetSpecies: form.species,
       usageNotes: form.usageNotes,
       notes: form.notes,
-      localPhotoUri: photoUri,
+      // Photo à vérifier : elle est déjà sur le serveur, rien à envoyer d'ici.
+      localPhotoUri: review ? undefined : photoUri,
     };
   };
 
@@ -390,7 +473,7 @@ export default function LureFormModal({
     savingRef.current = true;
     setSaving(true);
     try {
-      await onSave(draft, { publish: isPrivateEdit && publishing });
+      await onSave(draft, { publish: isPrivateEdit && publishing, linkLureId: review ? linkLureId : undefined });
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -409,6 +492,18 @@ export default function LureFormModal({
       destructive: true,
     });
     if (confirmed) onDelete();
+  };
+
+  const handleReject = async () => {
+    if (!review?.onReject || saving) return;
+    const confirmed = await confirmAction({
+      title: t('lureForm.rejectTitle'),
+      message: t('lureForm.rejectBody'),
+      confirmLabel: t('lureForm.rejectConfirm'),
+      cancelLabel: t('common.cancel'),
+      destructive: true,
+    });
+    if (confirmed) review.onReject();
   };
 
   const handleClose = () => {
@@ -447,6 +542,44 @@ export default function LureFormModal({
     </View>
   );
 
+  const photoBlock = (
+    <View style={styles.fieldGroup}>
+      <Text style={styles.fieldLabel}>{t('lureForm.photo')}</Text>
+      {shownPhotoUri ? (
+        <View style={styles.photoRow}>
+          <Image
+            source={{ uri: shownPhotoUri }}
+            style={review ? styles.photoReview : styles.photoPreview}
+            resizeMode={review ? 'contain' : 'cover'}
+          />
+          {!review && (
+          <View style={styles.photoActions}>
+            <TouchableOpacity style={styles.photoActionBtn} onPress={choosePhotoSource} activeOpacity={0.8}>
+              <Text style={styles.photoActionText}>{t('lureForm.change')}</Text>
+            </TouchableOpacity>
+            {canRemovePhoto && (
+              <TouchableOpacity
+                style={styles.photoActionBtn}
+                onPress={() => setPhotoUri(null)}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.photoActionText, styles.photoRemoveText]}>
+                  {t('lureForm.removePhoto')}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          )}
+        </View>
+      ) : (
+        <TouchableOpacity style={styles.photoAddBtn} onPress={choosePhotoSource} activeOpacity={0.8}>
+          <Text style={styles.photoAddIcon}>📷</Text>
+          <Text style={styles.photoAddText}>{t('lureForm.addPhoto')}</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+
   return (
     <Modal
       visible={visible}
@@ -464,7 +597,7 @@ export default function LureFormModal({
             <Text style={styles.cancelText}>{t('common.cancel')}</Text>
           </TouchableOpacity>
           <Text style={styles.headerTitle}>
-            {isCreate ? t('lureForm.titleNew') : t('lureForm.titleEdit')}
+            {review ? t('lureForm.titleReview') : isCreate ? t('lureForm.titleNew') : t('lureForm.titleEdit')}
           </Text>
           <TouchableOpacity onPress={handleSave} hitSlop={hitSlop} disabled={saving}>
             {saving ? (
@@ -476,12 +609,21 @@ export default function LureFormModal({
         </View>
 
         <ScrollView
+          ref={scrollRef}
           contentContainerStyle={[styles.scrollContent, { paddingBottom: spacing.xl + insets.bottom }]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* Avis : ce qui est partagé */}
-          {showCatalogFields && (
+          {/* Photo à vérifier : la photo d'abord (c'est elle qu'on compare aux valeurs), puis leur origine */}
+          {!!review && photoBlock}
+          {!!review?.notice && (
+            <View style={[styles.notice, styles.noticeReview]}>
+              <Text style={styles.noticeText}>{review.notice}</Text>
+            </View>
+          )}
+
+          {/* Avis : ce qui est partagé (photo à vérifier : dit une fois, sur l'écran d'import) */}
+          {showCatalogFields && !review && (
             <View style={styles.notice}>
               <Text style={styles.noticeText}>
                 {isLinked ? t('lureForm.sharedEditNotice') : t('lureForm.sharedNotice')}
@@ -497,37 +639,7 @@ export default function LureFormModal({
           )}
 
           {/* Photo (pas en création sans réseau : elle ne pourrait pas être envoyée) */}
-          {!(offline && isCreate) && (
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>{t('lureForm.photo')}</Text>
-            {shownPhotoUri ? (
-              <View style={styles.photoRow}>
-                <Image source={{ uri: shownPhotoUri }} style={styles.photoPreview} resizeMode="cover" />
-                <View style={styles.photoActions}>
-                  <TouchableOpacity style={styles.photoActionBtn} onPress={choosePhotoSource} activeOpacity={0.8}>
-                    <Text style={styles.photoActionText}>{t('lureForm.change')}</Text>
-                  </TouchableOpacity>
-                  {canRemovePhoto && (
-                    <TouchableOpacity
-                      style={styles.photoActionBtn}
-                      onPress={() => setPhotoUri(null)}
-                      activeOpacity={0.8}
-                    >
-                      <Text style={[styles.photoActionText, styles.photoRemoveText]}>
-                        {t('lureForm.removePhoto')}
-                      </Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              </View>
-            ) : (
-              <TouchableOpacity style={styles.photoAddBtn} onPress={choosePhotoSource} activeOpacity={0.8}>
-                <Text style={styles.photoAddIcon}>📷</Text>
-                <Text style={styles.photoAddText}>{t('lureForm.addPhoto')}</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-          )}
+          {!review && !(offline && isCreate) && photoBlock}
 
           {/* C. Fiche d'un autre utilisateur — lecture seule */}
           {showReadOnlyCatalog && linkedCatalog && (
@@ -721,7 +833,35 @@ export default function LureFormModal({
             </>
           )}
 
-          {/* Nom dans ma boîte */}
+          {/* E. Photo à vérifier : associer à un leurre que j'ai déjà (son nom est conservé) */}
+          {!!review && linkCandidates.length > 0 && (
+            <View style={styles.fieldGroup}>
+              <Text style={styles.fieldLabel}>{t('lureForm.linkLabel')}</Text>
+              <View style={styles.chips}>
+                {linkCandidates.map((candidate) => {
+                  const selected = candidate.id === linkLureId;
+                  return (
+                    <TouchableOpacity
+                      key={candidate.id}
+                      style={[styles.chip, selected && styles.chipSelected]}
+                      onPress={() => setLinkLureId(selected ? null : candidate.id)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.chipText, selected && styles.chipTextSelected]} numberOfLines={1}>
+                        {candidate.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              <Text style={styles.hint}>
+                {linkedLure ? t('lureForm.linkChosen', { name: linkedLure.name }) : t('lureForm.linkHint')}
+              </Text>
+            </View>
+          )}
+
+          {/* Nom dans ma boîte (pas quand un leurre existant est associé : il garde le sien) */}
+          {!linkedLure && (
           <View style={styles.fieldGroup}>
             <Text style={styles.fieldLabel}>
               {showCatalogFields || isLinked ? t('lureForm.label') : t('lureForm.name')}
@@ -740,6 +880,7 @@ export default function LureFormModal({
             />
             {(showCatalogFields || isLinked) && <Text style={styles.hint}>{t('lureForm.labelHint')}</Text>}
           </View>
+          )}
 
           {/* D. Leurre privé : grosseur et couleur d'origine */}
           {!showCatalogFields && !isLinked && (
@@ -805,6 +946,18 @@ export default function LureFormModal({
             </View>
           )}
 
+          {/* E. Écarter la photo */}
+          {!!review?.onReject && (
+            <TouchableOpacity
+              style={styles.deleteBtn}
+              onPress={() => void handleReject()}
+              activeOpacity={0.8}
+              disabled={saving}
+            >
+              <Text style={styles.deleteBtnText}>{t('lureForm.rejectPhoto')}</Text>
+            </TouchableOpacity>
+          )}
+
           {/* Supprimer / retirer */}
           {!isCreate && onDelete && (
             <TouchableOpacity
@@ -866,6 +1019,11 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
     color: colors.textPrimary,
+  },
+  // Proposition de l'IA : un avis qui se distingue de l'information « partagé ».
+  noticeReview: {
+    backgroundColor: colors.surface2,
+    borderColor: colors.warning,
   },
   sectionTitle: {
     ...typography.h3,
@@ -973,6 +1131,15 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
+  },
+  // Photo à vérifier : grande, entière — c'est elle qu'on compare à la proposition.
+  photoReview: {
+    flex: 1,
+    height: 220,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
   },
   photoActions: {
     gap: spacing.sm,

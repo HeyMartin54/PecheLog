@@ -60,11 +60,15 @@ jest.mock('expo-file-system/legacy', () => {
 // Rend un fichier « <source>.prepared.jpg » aux dimensions réduites, et garde la
 // trace de ce qui a été demandé. __failOn(uri) simule une image illisible.
 jest.mock('expo-image-manipulator', () => {
-  const state = { calls: [], failing: new Set(), sizes: new Map() };
+  // Doublure : une image a une taille (3000 × 4000 par défaut), se réduit en gardant
+  // ses proportions, et se réenregistre sous `<source>.prepared.jpg`.
+  const state = { calls: [], failing: new Set(), sizes: new Map(), live: 0, released: 0 };
   const manipulate = (uri) => {
+    state.live += 1;
     const context = {
       resizeTo: null,
       resize(size) { context.resizeTo = size; return context; },
+      release() { state.live -= 1; state.released += 1; },
       renderAsync: async () => {
         if (state.failing.has(uri)) throw new Error(`image illisible ${uri}`);
         let { width, height } = state.sizes.get(uri) ?? { width: 3000, height: 4000 };
@@ -75,11 +79,15 @@ jest.mock('expo-image-manipulator', () => {
           width = Math.round((width * context.resizeTo.height) / height);
           height = context.resizeTo.height;
         }
+        state.live += 1;
         return {
           width,
           height,
+          release() { state.live -= 1; state.released += 1; },
           saveAsync: async (options) => {
             const result = { uri: `${uri}.prepared.jpg`, width, height };
+            // Le fichier produit a la taille de l'image rendue (pour une seconde passe).
+            state.sizes.set(result.uri, { width, height });
             state.calls.push({ uri, resize: context.resizeTo, options, result });
             return result;
           },
@@ -94,8 +102,10 @@ jest.mock('expo-image-manipulator', () => {
     ImageManipulator: { manipulate },
     /** Tests : ce qui a été préparé. */
     __calls: state.calls,
+    /** Tests : images encore en mémoire (non libérées). */
+    __live: () => state.live,
     __setSize(uri, width, height) { state.sizes.set(uri, { width, height }); },
     __failOn(uri) { state.failing.add(uri); },
-    __reset() { state.calls.length = 0; state.failing.clear(); state.sizes.clear(); },
+    __reset() { state.calls.length = 0; state.failing.clear(); state.sizes.clear(); state.live = 0; state.released = 0; },
   };
 });
