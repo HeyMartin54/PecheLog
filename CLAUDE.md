@@ -321,6 +321,7 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 | `lib/catchCache.ts` | Cache AsyncStorage des prises (`catches_cache_{userId}`), découpé en blocs (une ligne AsyncStorage est limitée en taille sur Android) |
 | `lib/tripStorage.ts` | Voyages (par compte) : lecture locale, envoi différé |
 | `lib/lureStorage.ts` + `lib/hooks/useLureBox.ts` | Leurres : boîte lue du cache (jamais vidée par une panne), leurre créé sans réseau gardé sur l'appareil (`pending`) et envoyé par `syncPendingLures` — voir « 🪝 Leurres » |
+| `lib/lureIntake.ts` + `lib/hooks/useLureDrafts.ts` | Photos de leurres importées : mises à l'abri sur l'appareil, envoyées au retour du réseau (sans doublon), brouillons lus du cache — voir « Phase 2 » |
 | `lib/settingsStorage.ts` | Unités : un changement fait hors-ligne est gardé et poussé plus tard ; le profil n'écrase jamais un choix local non envoyé |
 
 ### Authentification et hors-ligne
@@ -344,10 +345,17 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 - **Naviguer après une attente** : avant `router.back()` ou `router.push()` qui suit un `await`, vérifier que l'écran est toujours au premier plan (`navigation.isFocused()`), sinon c'est un AUTRE écran qui est fermé.
 - **Minuteurs en arrière-plan (Android)** : `setTimeout` ne se déclenche pas tant que l'app n'est pas au premier plan. Le moteur de synchro lance alors son passage sans minuteur ; un processus gelé ou tué par Android ne synchronise pas (le retour au premier plan le fait).
 - **Double appui** : l'état React n'est visible qu'au rendu suivant. Toute action qui crée une donnée (prise, voyage, leurre) est protégée par une référence synchrone (`useRef`).
+- **Images décodées** (`expo-image-manipulator`) : une photo de téléphone décodée occupe des dizaines de Mo. Libérer
+  (`release()`) le contexte et l'image dès la fin du traitement (`lib/lurePhoto.ts`) — attendre le ramasse-miettes
+  suffit à faire fermer l'app pendant un lot de photos.
+- **Fonctions serveur** : `supabaseFetch` leur laisse 75 s (une analyse par l'IA dépasse les 20 s des données). Une
+  réponse abandonnée trop tôt est un travail fait, et payé, pour rien.
+- **Tests d'écran et `act()`** : `act()` regroupe plusieurs changements d'état en un seul rendu ; un état qui ne
+  dure qu'un rendu (ex. un formulaire fermé puis rouvert) n'y est pas observable. Tester la règle qui l'empêche.
 - **Retour Android sur l'accueil** : l'écran de login est sous les onglets ; l'accueil intercepte « retour » pour quitter l'app.
 
 ### Tests
-- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, unités, météo d'une prise, GPS, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écrans natifs (carte, formulaire de prise, détail d'une prise, prise rapide). La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
+- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, import de photos de leurres et fonction serveur `lure-vision`, unités, météo d'une prise, GPS, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écrans natifs (carte, formulaire de prise, détail d'une prise, prise rapide, import de photos de leurres). La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
 - `e2e/` — scénario navigateur contre un faux serveur Supabase : en ligne → serveur injoignable → redémarrage → retour du réseau (voir l'en-tête de `e2e/offline-scenario.mjs`).
 
 ### Non implémenté ❌
@@ -375,7 +383,7 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
   - Stockage canonique inchangé (°C, lb, pouces) — conversion à l'affichage ET à la saisie via `lib/settingsStorage.ts`
   - Envoyées vers `profiles.units_*` dès que possible (un changement fait hors-ligne est gardé et poussé plus tard) ; récupérées du profil une seule fois, sur un appareil qui n'a encore aucun choix local
 - **Synchronisation** : prises et médias en attente (mis à jour en direct), bouton « Synchroniser maintenant » avec le résultat réel, éléments refusés par le serveur, avertissement avant déconnexion s'il reste des prises non envoyées ✅
-- **Équipement** : Mes leurres (`my-lures.tsx` → détail `lure-detail.tsx`, catalogue commun `lure-catalog.tsx`) + Espèces & marqueurs (`my-species.tsx`, couleurs custom) ✅
+- **Équipement** : Mes leurres (`my-lures.tsx` → détail `lure-detail.tsx`, catalogue commun `lure-catalog.tsx`, ajout par photos `lure-import.tsx`) + Espèces & marqueurs (`my-species.tsx`, couleurs custom) ✅
 - **Déconnexion** : bouton fonctionnel ✅
 
 ### Sections prévues non implémentées ❌
@@ -414,14 +422,14 @@ Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface, Jig, Leurre s
 
 ---
 
-## 🪝 Leurres : catalogue commun + boîte à leurres ✅ PHASE 1 IMPLÉMENTÉE
+## 🪝 Leurres : catalogue commun + boîte à leurres ✅ PHASES 1 ET 2 IMPLÉMENTÉES
 
 ### Trois notions distinctes
 | Notion | Table | Visibilité | Contenu |
 |--------|-------|-----------|---------|
 | **Fiche du catalogue** (le produit : marque + modèle + grosseur + couleur) | `lure_catalog` | commune à tous les utilisateurs connectés | identité, catégorie, profondeur visée, vitesse de traîne, espèces ciblées, conseil, photo de référence |
 | **Leurre de ma boîte** (« je le possède ») | `user_lures` + `catalog_lure_id` | privée | mon nom, ma photo, mes notes |
-| **Photo de référence + empreinte** | `lure_images` | — | ❌ Phase 2 (table pas encore créée) |
+| **Photo de leurre** : importée « à vérifier », puis photo de référence d'une fiche | `lure_images` | brouillon : son auteur · référence : tous | chemin du fichier, proposition de l'IA (✅ Phase 2). L'empreinte pour la reconnaissance : ❌ Phase 3 |
 
 - Les prises et les voyages référencent toujours le leurre **par son nom** (`catches.lure`, `trips.lures_selected`)
   = `user_lures.name`, « mon nom pour ce leurre ». **Le chemin d'enregistrement d'une prise n'a pas changé**
@@ -497,12 +505,83 @@ Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface, Jig, Leurre s
 > (bucket public des photos de leurres) et le compte du propriétaire dans `app_admins`. Leur état sur le projet
 > réel est tenu à jour dans « 🛠 Appliquer un changement sur Supabase ».
 
+### Phase 2 — « Leurres par photo » : import en lot + proposition de l'IA ✅
+
+**Principe** — le pêcheur a déjà des photos de ses leurres (ou les prend) : il en choisit plusieurs d'un coup,
+chacune devient une **fiche à vérifier** pré-remplie par l'IA, et il confirme. **Une photo = un leurre.**
+**L'IA propose, l'utilisateur dispose** : rien n'est publié sans relecture, et une valeur que l'IA ne connaît pas
+reste vide plutôt qu'inventée.
+
+```
+photo choisie ─▶ lib/lurePhoto.ts (1024 px, JPEG, sans données de l'appareil)
+              ─▶ lib/lureIntake.ts (file locale, copie à l'abri) ─▶ bucket lure-media ─▶ create_lure_draft
+brouillon     ─▶ fonction serveur lure-vision ─▶ begin_lure_analysis ─▶ IA ─▶ save_lure_analysis
+vérification  ─▶ LureFormModal (mode « review ») ─▶ publish_lure_from_draft ─▶ catalogue + ma boîte
+```
+
+**Flux utilisateur** (Réglages › Mes leurres › « 📷 Ajouter par photos », écran `lure-import`)
+1. « Choisir des photos » (sélection multiple, 40 par sélection) ou « Prendre une photo ».
+2. **En attente d'envoi** : la photo est visible tout de suite, avec ou sans réseau.
+3. **À vérifier** : la ligne dit toujours où en est la photo — nom proposé et caractéristiques, « Analyse en cours… »,
+   « Plusieurs leurres sur la photo », « Analyse impossible pour l'instant » (+ « Réessayer »), « Sans proposition de l'IA ».
+4. Toucher une photo ouvre le formulaire pré-rempli (profondeur en pieds), la photo en tête. Trois issues :
+   **Sauvegarder** (fiche au catalogue + leurre dans ma boîte, la photo devient la photo de la fiche — puis la photo
+   suivante s'ouvre, sans fermer le formulaire), **associer à un leurre privé que j'ai déjà** (il garde son nom, donc
+   ses prises), ou **Écarter cette photo**. Si la fiche existe déjà (« Déjà au catalogue »), le formulaire la propose :
+   la photo devient une photo de référence de plus pour cette fiche.
+
+**Règles de conception (à respecter)**
+- **L'IA est un plus, jamais un prérequis.** Fonction serveur non déployée, clé absente, plafond atteint : un
+  bandeau le dit, la fiche se remplit à la main, et l'app n'insiste pas (nouvelle vérification après 10 minutes ou
+  sur « Réessayer »).
+- **Confidentialité.** Le bucket est public par adresse : **toute** photo de leurre passe par `prepareLurePhoto`
+  avant l'envoi (réenregistrée → plus de position GPS). La photo d'origine n'est jamais envoyée ; une photo
+  illisible est refusée et signalée, pas envoyée telle quelle.
+- **Rien ne se perd, rien ne se double.** La photo est copiée sur l'appareil avant tout appel réseau ; le nom du
+  fichier dans le bucket vient de l'identifiant créé sur l'appareil ; `create_lure_draft` et
+  `publish_lure_from_draft` sont rejouables.
+- **Coût borné.** Chaque analyse est réservée par `begin_lure_analysis` AVANT l'appel à l'IA : 5 par photo, 150 par
+  utilisateur et par jour, 2 000 par jour au total (administrateurs dispensés des deux derniers). Ordre de grandeur :
+  0,06 ¢ par photo (`claude-haiku-5-5`). Une demande restée sans réponse (signal faible) n'est **pas** refaite
+  aussitôt — elle serait payée deux fois : le brouillon est relu d'abord (`SERVER_ANALYSIS_MS`).
+- **Le formulaire ouvert n'appartient qu'à l'utilisateur** : une proposition qui arrive pendant la vérification ne
+  remplit le formulaire que si rien n'y a été saisi ; une photo qui sort de la liste ne le ferme pas.
+
+**Hors-ligne** — choisir des photos marche toujours (file `@pechelog_lure_intake_v1`, copie dans `offline_media/`) ;
+elles partent au retour du réseau (moteur de synchronisation + réessais propres à la file), dans l'ordre. Vérifier et
+publier demandent une connexion. Web : la copie locale ne survit pas au rechargement de la page (comme les médias
+de prises) — la photo est alors signalée « introuvable sur cet appareil ».
+
+**Côté serveur** (détail dans DATABASE.md)
+- `supabase/lure_images_migration.sql` — tables `lure_images` et `lure_ai_usage`, fonctions `create_lure_draft`,
+  `begin_lure_analysis`, `save_lure_analysis`, `reject_lure_draft`, `publish_lure_from_draft`. Aucune écriture directe.
+- `supabase/functions/lure-vision/` — `index.ts` (branchement Deno : HTTP, base, bucket, SDK), `analyze.ts`
+  (déroulement, sans dépendance à Deno) et `proposal.ts` (schéma, consignes, nettoyage de la réponse) — ces deux
+  derniers sont testés par Jest. Déployée avec `--no-verify-jwt` (jetons ES256) : c'est la base qui authentifie,
+  chaque appel SQL portant le jeton de l'appelant. **Aucune clé `service_role`.**
+- Secret `ANTHROPIC_API_KEY` : saisi par le propriétaire dans Supabase (Edge Functions › Secrets).
+- Le modèle est UNE constante (`LURE_VISION_MODEL`, `proposal.ts`). Les catégories et les espèces du schéma sont
+  celles de l'app : `__tests__/lureVision.test.ts` échoue si les listes divergent.
+
+**Côté client**
+- `lib/hooks/useLureDrafts.ts` — **source unique** des photos importées (magasin au niveau du module) : `intake`
+  (en attente d'envoi), `drafts` (à vérifier), disponibilité de l'IA, analyses en arrière-plan (deux à la fois),
+  `addPhotos` / `publish` / `publishToExisting` / `reject` / `retryAnalysis`. **Tout écran passe par ce hook.**
+- `lib/lureIntake.ts` — file d'envoi ; `lib/lureDrafts.ts` — accès au serveur (brouillons, fonction `lure-vision`) et
+  lecture de la proposition (`draftPrefill`) ; `lib/lurePhoto.ts` — préparation d'une photo.
+- `publishLurePhotoDraft` (`lib/hooks/useLureBox.ts`) — publication : le leurre entre dans le magasin de la boîte.
+- `components/LureFormModal.tsx`, prop `review` — vérification d'une photo.
+- Tests : `lureVision` (fonction serveur), `lurePhoto`, `lureIntake`, `lureDrafts` (magasin),
+  `lureImportScreen.native` (écran et formulaire) ; serveur de test partagé `__tests__/helpers/lureDraftsServer.ts`.
+
+> ⚠️ **À confirmer sur appareil** : sélection multiple dans la galerie, préparation des photos (orientation des
+> photos prises en portrait), envoi natif d'un lot. Vérifié ici dans un navigateur, de bout en bout, avec la vraie
+> fonction serveur sous Deno et une doublure du service d'IA.
+> L'état des éléments côté serveur (script, fonction, clé) est tenu à jour dans « 🛠 Appliquer un changement sur Supabase ».
+
 ### Phases suivantes ❌ (pas commencées — chacune démarre après essai de la précédente sur appareil)
-- **Phase 2 — Saisie assistée par photo** : Edge Function `lure-vision` (la clé d'API reste côté serveur),
-  l'IA propose marque / modèle / caractéristiques, l'utilisateur confirme ; table `lure_images` + pgvector ;
-  prise de photos en rafale et file d'attente hors-ligne.
-- **Phase 3 — Reconnaissance par photo** : empreinte de chaque photo de référence, recherche par similarité
-  (ma boîte d'abord, puis le catalogue), bouton « 📷 Identifier » dans le sélecteur.
+- **Phase 3 — Reconnaissance par photo** : empreinte de chaque photo de référence (`lure_images`, pgvector),
+  recherche par similarité (ma boîte d'abord, puis le catalogue), bouton « 📷 Identifier » dans le sélecteur.
 - **Phase 4 — Conseils** (optionnel) : vitesse recommandée vs vitesse GPS, suggestions par espèce ciblée.
 - **Phase 5 — Reconnaissance sur l'appareil** (optionnel).
 
@@ -527,6 +606,7 @@ PecheLog/
 │   ├── my-lures.tsx           # ✅ Ma boîte à leurres (liste, création, accès au catalogue)
 │   ├── lure-detail.tsx        # ✅ Détail d'un leurre : fiche + « Mes résultats » (NOUVEAU)
 │   ├── lure-catalog.tsx       # ✅ Catalogue commun : recherche + « Ajouter à ma boîte » (NOUVEAU)
+│   ├── lure-import.tsx        # ✅ Leurres par photo : import en lot + vérification des propositions (Phase 2)
 │   ├── my-species.tsx         # ✅ Gestion espèces actives + couleurs marqueurs
 │   ├── login.tsx              # ✅ Écran de login OAuth
 │   ├── modal.tsx              # Route modale générique
@@ -553,6 +633,9 @@ PecheLog/
 │   ├── lureSpecs.ts           # ✅ Leurres : types, normalisation, unités, validation, stats (pur) (NOUVEAU)
 │   ├── lureCatalog.ts         # ✅ Catalogue commun de leurres (recherche, RPC, photos) (NOUVEAU)
 │   ├── lureStorage.ts         # ✅ Ma boîte : table user_lures + cache (jamais vidé), leurres créés hors-ligne
+│   ├── lurePhoto.ts           # ✅ Préparation d'une photo de leurre (1024 px, JPEG) — OBLIGATOIRE avant tout envoi
+│   ├── lureIntake.ts          # ✅ File d'envoi des photos de leurres importées (Phase 2)
+│   ├── lureDrafts.ts          # ✅ Brouillons (lure_images), fonction serveur lure-vision, lecture de la proposition
 │   ├── dialogs.ts             # ✅ notify / confirmAction (fonctionnent aussi sur le web) (NOUVEAU)
 │   ├── net.ts                 # ✅ fetchWithTimeout / isOnline / mayReachNetwork / withTimeout (OBLIGATOIRES)
 │   ├── locationSafe.ts        # ✅ getPositionSafe (OBLIGATOIRE, jamais getCurrentPositionAsync brut) ; watchFirstPosition (position qui arrive après la recherche)
@@ -581,7 +664,8 @@ PecheLog/
 │   │   ├── useActiveSpecies.ts# ✅ Espèces actives de l'utilisateur
 │   │   ├── useCustomSpecies.ts# ✅ Espèces personnalisées
 │   │   ├── useCatchMediaUrls.ts # ✅ Adresse d'affichage de chaque média d'une prise (NOUVEAU)
-│   │   └── useLureBox.ts      # ✅ Boîte à leurres : source unique pour tous les écrans (NOUVEAU)
+│   │   ├── useLureBox.ts      # ✅ Boîte à leurres : source unique pour tous les écrans (NOUVEAU)
+│   │   └── useLureDrafts.ts   # ✅ Photos de leurres importées : source unique (envoi, brouillons, analyses)
 │   │   # ❌ NON CRÉÉ : useSonar.ts (matériel requis)
 ├── contexts/
 │   ├── AuthContext.tsx        # ✅ Auth globale avec useAuth()
@@ -589,6 +673,7 @@ PecheLog/
 ├── assets/                    # Images, fonts
 ├── __tests__/                 # ✅ Tests Jest (npm test)
 ├── e2e/                       # ✅ Scénario navigateur + faux serveur Supabase
+├── supabase/                  # ✅ Scripts SQL versionnés + functions/lure-vision (fonction serveur, Deno)
 ├── CLAUDE.md                  # Ce fichier
 ├── DATABASE.md                # Schéma SQL complet
 └── prototype/
@@ -615,6 +700,7 @@ PecheLog/
 | expo-image-picker | — | Photos/vidéos |
 | expo-camera | — | Caméra |
 | react-native-reanimated | — | Animations |
+| expo-image-manipulator | ~14.0.8 | Réduction / réenregistrement des photos de leurres (module natif → nouvelle compilation) |
 
 ---
 
@@ -643,6 +729,8 @@ units_temp (C|F), units_weight (lb|kg), units_length (in|cm)
 - `user_lures` — ma boîte à leurres (privée) ; `catalog_lure_id` la relie à une fiche du catalogue ✅
 - `lure_catalog` — catalogue commun de leurres (identité, profondeur, vitesse, espèces ciblées) ✅
 - `app_admins` — administrateurs du catalogue (gérée dans le SQL Editor) ✅
+- `lure_images` — photos de leurres : brouillons importés (proposition de l'IA), photos de référence ✅ (Phase 2)
+- `lure_ai_usage` — compteur quotidien des analyses par l'IA, invisible pour l'app ✅ (Phase 2)
 - `lures` — ancienne table de 80 leurres pré-remplis, **dépréciée, lue par aucun écran**
 - `catch_media` — photos/vidéos ✅
 - `maps` / `map_shares` — définies dans DATABASE.md, **pas encore utilisées par le client** (partage à venir)
@@ -753,11 +841,15 @@ les scripts — en respectant ces règles, quel que soit l'outil :
     boîte à leurres liée au catalogue, détail avec « Mes résultats », recherche dans le catalogue.
     Scripts Supabase : voir leur état dans « 🛠 Appliquer un changement sur Supabase ».
 
+16. **Leurres par photo — Phase 2** — import en lot des photos de leurres, proposition de l'IA (marque, modèle,
+    profondeur, vitesse, espèces), vérification puis publication ; file d'envoi hors-ligne.
+    Côté serveur : voir l'état dans « 🛠 Appliquer un changement sur Supabase ».
+
 ### ❌ Pas encore commencé (et pourquoi)
-16. Leurres — Phase 2 (saisie assistée par photo, IA) et Phase 3 (reconnaissance par photo) — voir « 🪝 Leurres » ;
+17. Leurres — Phase 3 (reconnaissance par photo) — voir « 🪝 Leurres » ;
     chaque phase attend l'essai de la précédente sur appareil et demande une clé d'API côté serveur
-17. Sonar Bluetooth (Deeper PRO+) — nécessite `react-native-ble-plx` (non installé), un dev build EAS et le matériel pour tester
-18. Couche bathymétrique (MELCC) — nécessite les données GeoJSON externes
-19. Fond de carte hors-ligne (tuiles téléchargées) — demande un fournisseur de tuiles et des essais sur appareil
-20. WatermelonDB — installé mais non activé ; le cache AsyncStorage couvre les besoins actuels
-21. Publication EAS + soumission stores
+18. Sonar Bluetooth (Deeper PRO+) — nécessite `react-native-ble-plx` (non installé), un dev build EAS et le matériel pour tester
+19. Couche bathymétrique (MELCC) — nécessite les données GeoJSON externes
+20. Fond de carte hors-ligne (tuiles téléchargées) — demande un fournisseur de tuiles et des essais sur appareil
+21. WatermelonDB — installé mais non activé ; le cache AsyncStorage couvre les besoins actuels
+22. Publication EAS + soumission stores

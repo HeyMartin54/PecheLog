@@ -97,7 +97,7 @@ Colonnes ajoutées par les migrations (dossier `supabase/`) :
 | `speed_min_kmh`, `speed_max_kmh` | vitesse de traîne, **km/h**, 0–40 |
 | `target_species TEXT[]` | espèces ciblées (12 max) |
 | `usage_notes` | conseil d'utilisation (600 caractères max) |
-| `specs_source` (`user`/`ai`), `specs_verified` | origine des caractéristiques ; `false` = « IA – à vérifier » (Phase 2) |
+| `specs_source` (`user`/`ai`), `specs_verified` | origine des caractéristiques. `ai` = proposées par l'IA puis relues par l'auteur de la fiche (Phase 2 : `publish_lure_from_draft`) |
 | `photo_path` | chemin dans le bucket public `lure-media` (`lures/<userId>/<fichier>`), **jamais une URL** |
 | `created_by`, `status` (`active`/`merged`/`hidden`), `merged_into`, dates | propriété et modération |
 
@@ -141,6 +141,73 @@ select public.merge_lures('<id du doublon>', '<id à garder>');        -- fusion
 
 > L'ancienne table `lures` (`supabase/lures_migration.sql`, 80 leurres pré-remplis) n'est lue par aucun
 > écran : elle est **dépréciée** et peut rester en place.
+
+### Photos de leurres importées + proposition de l'IA (Phase 2) — `supabase/lure_images_migration.sql`
+
+> **Le script fait foi** — il n'est pas recopié ici. Ré-exécutable, une seule transaction : s'il échoue, rien
+> n'est modifié. Prérequis : les deux scripts de la Phase 1 (catalogue et bucket `lure-media`).
+> Il ne touche ni `catches`, ni `trips`, ni `catch_media`, ni `lure_catalog`, ni `user_lures`, ni `publish_lure()`.
+
+**`lure_images`** — une ligne par photo de leurre envoyée dans le bucket `lure-media`.
+
+| Colonnes | Détail |
+|----------|--------|
+| `user_id`, `storage_path` | auteur ; chemin du fichier (`lures/<userId>/<uuid>.jpg`). Le chemin est **unique** : rejouer un envoi ne crée pas de doublon |
+| `status` | `draft` photo importée, à vérifier (visible de son auteur seulement) · `reference` photo confirmée d'une fiche (`lure_id`), partagée comme la fiche · `rejected` écartée par son auteur |
+| `ai_status` | `none` pas encore analysée · `done` proposition dans `ai_suggestion` · `empty` rien à proposer (`ai_suggestion.reason` : `no_lure`, `several_lures`, `nothing_recognised`, `photo_unreadable`, `declined`) · `failed` échec, réessayable |
+| `ai_suggestion JSONB` | proposition de l'IA (6 000 octets au plus) : `brand`, `model`, `size_label`, `color_name`, `category`, `depth_min_m`, `depth_max_m`, `speed_min_kmh`, `speed_max_kmh`, `target_species[]`, `usage_notes`, `identified_by`, `confidence`, `lure_count`. Unités de stockage (mètres, km/h) |
+| `ai_model`, `ai_attempts`, `ai_requested_at` | modèle interrogé, nombre d'analyses de cette photo, dernière demande |
+| `suggested_lure_id` | fiche active du catalogue qui porte déjà le nom proposé (« Déjà au catalogue ») |
+
+Droits : **lecture** = mes photos (tous états), les photos `reference`, l'administrateur. **Aucune écriture
+directe** (ni `INSERT`, ni `UPDATE`, ni `DELETE`) : tout passe par les fonctions ci-dessous.
+
+**`lure_ai_usage(user_id, day, calls)`** — analyses par l'IA, par utilisateur et par jour (UTC). Garde-fou de
+coût. Invisible pour l'app (RLS sans policy, aucun privilège).
+
+**Fonctions** (SECURITY DEFINER, `search_path` vide, réservées aux utilisateurs connectés ; toutes lèvent
+`not_authenticated` sans utilisateur) :
+
+| Fonction | Rôle | Erreurs propres |
+|----------|------|-----------------|
+| `create_lure_draft(p_storage_path)` | enregistre comme brouillon une photo **déjà envoyée** dans MON dossier du bucket (le fichier doit y être) ; rejouable ; 500 brouillons au plus par compte | `invalid_photo_path`, `photo_not_found`, `too_many_drafts` |
+| `begin_lure_analysis(p_image_id)` | **réserve** une analyse avant tout appel à l'IA : le brouillon est à moi, les plafonds sont respectés. Rend le chemin du fichier — la fonction serveur n'analyse donc jamais une adresse fournie par l'app | `draft_not_found`, `ai_attempts_exceeded`, `ai_quota_exceeded` |
+| `save_lure_analysis(p_image_id, p_status, p_suggestion, p_model)` | range la proposition (`done`), l'absence de proposition (`empty`) ou l'échec (`failed` — n'efface jamais une proposition déjà obtenue) ; calcule `suggested_lure_id` | `invalid_payload`, `draft_not_found` |
+| `reject_lure_draft(p_image_id)` | écarte une photo (le fichier reste dans le bucket) ; rejouable | `draft_not_found` |
+| `publish_lure_from_draft(p_image_id, p_payload)` | même charge utile que `publish_lure`, qu'elle appelle. La photo de la fiche est **toujours** celle du brouillon ; `specs_source` = `ai` si une proposition avait été obtenue ; la fiche est marquée vérifiée (son auteur vient de la relire) ; la photo devient `reference`. Rejouable (`replayed: true`) | `draft_not_found`, `invalid_payload`, celles de `publish_lure` |
+
+Plafonds de `begin_lure_analysis` (constantes en tête de la fonction) : **5** analyses par photo ; **150** par
+utilisateur et par jour ; **2 000** par jour pour l'ensemble des utilisateurs (l'inscription est ouverte : sans ce
+plafond, des comptes créés en nombre feraient monter la facture). Les administrateurs (`app_admins`) sont
+dispensés des deux derniers. Un appel refusé n'est pas compté.
+
+**Fonction serveur `lure-vision`** — `supabase/functions/lure-vision/` (Deno). L'app envoie
+`POST { "action": "analyze", "image_id": "<uuid>" }` avec le jeton de l'utilisateur.
+
+1. `begin_lure_analysis` (avec le jeton reçu) → chemin du fichier, analyse réservée ;
+2. lecture de la photo dans le bucket public ;
+3. modèle `claude-haiku-5-5` (constante `LURE_VISION_MODEL`), réponse contrainte par un schéma JSON : catégories
+   et espèces limitées aux listes de l'app, profondeur demandée en pieds puis convertie en mètres ;
+4. `save_lure_analysis` — toujours, y compris en cas d'échec (`failed`).
+
+- Déployée **sans** vérification du jeton par la passerelle (`--no-verify-jwt` : les jetons du projet sont signés
+  ES256). C'est la base qui authentifie : chaque appel SQL porte le jeton de l'appelant. La fonction n'utilise
+  **pas** la clé `service_role`.
+- Secret **`ANTHROPIC_API_KEY`** : saisi par le propriétaire dans Supabase › Edge Functions › Secrets — jamais
+  dans le dépôt ni dans l'app. Sans lui : `503 ai_not_configured`, et **rien n'est réservé ni compté**.
+- Réponses : `200 { status: 'done' | 'empty', reason?, image, remaining_today }` · `400 invalid_request` ·
+  `401 not_authenticated` · `404 draft_not_found` · `409 ai_attempts_exceeded` · `429 ai_quota_exceeded` ·
+  `503 ai_not_configured | ai_busy | not_installed` ·
+  `502 ai_unavailable | ai_bad_answer | ai_request_refused | photo_unavailable | database_unavailable`.
+
+Sans la fonction, ou sans la clé, l'import de photos fonctionne quand même : les fiches se remplissent à la main.
+
+**Vérifier / modérer** (SQL Editor) :
+```sql
+select status, ai_status, count(*) from public.lure_images group by 1, 2;            -- état des photos
+select user_id, day, calls from public.lure_ai_usage order by day desc, calls desc;  -- analyses par jour
+update public.lure_images set status = 'rejected' where id = '<id>';                 -- écarter une photo
+```
 
 ### trips — Voyages de pêche
 ```sql
@@ -552,7 +619,7 @@ Deux buckets, parce que les deux contenus n'ont pas le même public :
 | Bucket | Visibilité | Contenu | Dossier | Créé par |
 |--------|-----------|---------|---------|----------|
 | `catch-media` | **privé** | photos / vidéos des prises | `<userId>/<catchId>/<fichier>` | Dashboard > Storage (Public : false, 50 Mo) |
-| `lure-media` | **public en lecture par adresse** | photos de leurres : ma photo (`user_lures.photo_url`) et la photo de référence d'une fiche (`lure_catalog.photo_path`, vue par tous) | `lures/<userId>/<fichier>` | `supabase/lure_media_bucket.sql` |
+| `lure-media` | **public en lecture par adresse** | photos de leurres : ma photo (`user_lures.photo_url`), la photo de référence d'une fiche (`lure_catalog.photo_path`, vue par tous) et les photos importées (`lure_images`, brouillons compris) | `lures/<userId>/<fichier>` | `supabase/lure_media_bucket.sql` |
 
 Règles sur `storage.objects` (état du projet réel, relevé le 22 décembre 2026) :
 
@@ -565,6 +632,10 @@ Règles sur `storage.objects` (état du projet réel, relevé le 22 décembre 20
 > **Public « par adresse »** : une photo de leurre est lisible par quiconque en possède l'adresse (longue et non
 > devinable, mais ce n'est pas un contrôle d'accès). Personne ne peut lister les fichiers d'un autre.
 > C'est voulu pour les leurres (catalogue partagé) et c'est pourquoi les photos de prises n'y sont **pas**.
+> Conséquences prises en compte par l'app : toute photo de leurre est **réenregistrée avant l'envoi**
+> (`lib/lurePhoto.ts` : 1024 px, JPEG) — elle ne porte donc plus les données de l'appareil, dont la position GPS
+> de la prise de vue ; et une photo **écartée** reste dans le bucket (aucune suppression depuis l'app) : elle
+> n'est plus listée nulle part, mais son adresse reste valable. La retirer se fait dans Supabase › Storage.
 
 > **Affichage des photos de prises — adresses signées.** `catch-media` étant privé, une adresse publique
 > (`getPublicUrl`) n'y fonctionne jamais : le serveur répond « Bucket not found ». L'app demande donc des

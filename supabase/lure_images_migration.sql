@@ -105,6 +105,10 @@ create table if not exists public.lure_ai_usage (
   primary key (user_id, day)
 );
 
+-- Total du jour, tous utilisateurs confondus (plafond global de begin_lure_analysis).
+create index if not exists lure_ai_usage_day_idx
+  on public.lure_ai_usage (day);
+
 alter table public.lure_ai_usage enable row level security;
 revoke all on table public.lure_ai_usage from anon, authenticated;
 grant all on table public.lure_ai_usage to service_role;
@@ -179,8 +183,14 @@ grant execute on function public.create_lure_draft(text) to authenticated, servi
 -- ─── 4. begin_lure_analysis — réserver une analyse par l'IA ───────────────────
 -- Appelée par la fonction serveur « lure-vision » AVANT d'interroger l'IA, avec
 -- le jeton de l'utilisateur. Vérifie que le brouillon est à lui, compte l'analyse
--- (quota quotidien ; les administrateurs en sont dispensés) et rend le chemin du
--- fichier : la fonction serveur n'analyse donc jamais une adresse fournie par l'app.
+-- et rend le chemin du fichier : la fonction serveur n'analyse donc jamais une
+-- adresse fournie par l'app.
+--
+-- Trois plafonds (les administrateurs sont dispensés des deux derniers) :
+--   • 5 analyses par photo ;
+--   • 150 analyses par utilisateur et par jour ;
+--   • 2000 analyses par jour pour l'ensemble des utilisateurs — l'inscription est
+--     ouverte : sans ce plafond, des comptes créés en nombre feraient monter la facture.
 --
 -- Retour  : { image_id, storage_path, attempts, remaining_today }
 -- Erreurs : not_authenticated, draft_not_found, ai_attempts_exceeded, ai_quota_exceeded
@@ -192,12 +202,15 @@ security definer
 set search_path = ''
 as $$
 declare
-  c_daily_limit  constant int := 150;  -- analyses par utilisateur et par jour (UTC)
-  c_max_attempts constant int := 5;    -- analyses d'une même photo
+  c_daily_limit  constant int := 150;   -- analyses par utilisateur et par jour (UTC)
+  c_global_limit constant int := 2000;  -- analyses par jour, tous utilisateurs confondus
+  c_max_attempts constant int := 5;     -- analyses d'une même photo
   v_uid   uuid := auth.uid();
+  v_today date := (now() at time zone 'utc')::date;
   v_row   public.lure_images%rowtype;
   v_admin boolean;
   v_calls int;
+  v_total bigint;
 begin
   if v_uid is null then
     raise exception 'not_authenticated';
@@ -217,13 +230,21 @@ begin
   v_admin := public.is_admin();
 
   insert into public.lure_ai_usage as u (user_id, day, calls)
-  values (v_uid, (now() at time zone 'utc')::date, 1)
+  values (v_uid, v_today, 1)
   on conflict (user_id, day) do update set calls = u.calls + 1
   returning u.calls into v_calls;
 
   -- Refus = exception : le compteur revient à sa valeur d'avant l'appel.
-  if not v_admin and v_calls > c_daily_limit then
-    raise exception 'ai_quota_exceeded';
+  if not v_admin then
+    if v_calls > c_daily_limit then
+      raise exception 'ai_quota_exceeded';
+    end if;
+    select coalesce(sum(u.calls), 0) into v_total
+    from public.lure_ai_usage u
+    where u.day = v_today;
+    if v_total > c_global_limit then
+      raise exception 'ai_quota_exceeded';
+    end if;
   end if;
 
   update public.lure_images i
@@ -462,7 +483,7 @@ grant execute on function public.publish_lure_from_draft(uuid, jsonb) to authent
 insert into public.lure_images (user_id, lure_id, status, storage_path)
 select c.created_by, c.id, 'reference', c.photo_path
 from public.lure_catalog c
-where c.photo_path is not null
+where c.photo_path ~ '^lures/[0-9a-f-]{36}/[A-Za-z0-9._-]{1,80}$'
   and c.status = 'active'
 on conflict (storage_path) do nothing;
 
