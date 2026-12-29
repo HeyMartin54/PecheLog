@@ -8,12 +8,14 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import * as FileSystem from 'expo-file-system/legacy';
+import { encode as encodeJpeg } from 'jpeg-js';
 import React from 'react';
 import { Alert, Modal, Text, TextInput } from 'react-native';
 import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 
 import { server, type FunctionReply } from './helpers/fakeSupabase';
 import { draftRow, installDraftFunctions, installVision, XRAP } from './helpers/lureDraftsServer';
+import { BLUE, GOLD, RED, ellipse, floorScene } from './helpers/lureSheetScene';
 
 // ─── Simulations ─────────────────────────────────────────────────────────────
 
@@ -59,7 +61,10 @@ import { uploadFileToStorage } from '@/lib/uploadMedia';
 
 const net = NetInfo as unknown as { __reset: () => void };
 const fs = FileSystem as unknown as { __addFile: (uri: string) => void; __reset: () => void };
-const manipulator = jest.requireMock('expo-image-manipulator') as { __reset: () => void };
+const manipulator = jest.requireMock('expo-image-manipulator') as {
+  __reset: () => void;
+  __setBase64: (uri: string, base64: string) => void;
+};
 const upload = uploadFileToStorage as jest.Mock;
 const pickLibrary = ImagePicker.launchImageLibraryAsync as jest.Mock;
 
@@ -195,6 +200,43 @@ describe('leurres par photo : import', () => {
     expect(allText()).not.toContain('lureImport.empty');
   });
 
+  it('une photo de plusieurs leurres est découpée : chaque leurre devient une fiche à vérifier', async () => {
+    installVision();
+    const sheet = 'file:///cache/ImagePicker/groupe.jpg';
+    // Ce que l'app lira de la photo : trois leurres posés sur un sol gris.
+    const scene = floorScene(480, 640);
+    ellipse(scene, 120, 110, 55, 20, RED);
+    ellipse(scene, 330, 300, 18, 50, GOLD);
+    ellipse(scene, 150, 500, 50, 18, BLUE);
+    manipulator.__setBase64(sheet, Buffer.from(encodeJpeg({ data: scene.data, width: 480, height: 640 }, 92).data).toString('base64'));
+    // Fichiers que l'outil d'image produira : les découpes, puis leur version préparée pour l'envoi.
+    for (const n of [0, 1, 2]) {
+      fs.__addFile(`${sheet}.crop${n}.jpg`);
+      fs.__addFile(`${sheet}.crop${n}.jpg.prepared.jpg`);
+    }
+    pickLibrary.mockResolvedValue({ canceled: false, assets: [{ uri: sheet, width: 3000, height: 4000 }] });
+    await renderScreen();
+
+    await press('lureImport.cutPhotos');
+    await flush(900);
+
+    // L'écran de découpe s'ouvre sur la photo, avec un cadre par leurre ; rien n'est encore envoyé.
+    expect(allText()).toContain('lureSheet.title');
+    expect(screen().root.findAll((n) => typeof n.type === 'string' && n.props.testID === 'lure-sheet-frame')).toHaveLength(3);
+    expect(upload).not.toHaveBeenCalled();
+
+    await press('lureSheet.import');
+    await flush(300);
+
+    // Trois photos de leurres — jamais la photo d'origine — suivent le chemin habituel.
+    expect(allText()).not.toContain('lureSheet.title');
+    expect(upload).toHaveBeenCalledTimes(3);
+    const sent = upload.mock.calls.map((c) => String(c[0]));
+    expect(sent.every((uri) => !uri.endsWith('groupe.jpg'))).toBe(true);
+    expect(serverDrafts()).toHaveLength(3);
+    expect(allText()).toContain('lureImport.sectionReview');
+  });
+
   it('sélection annulée : rien ne change', async () => {
     pickLibrary.mockResolvedValue({ canceled: true, assets: null });
     await renderScreen();
@@ -205,7 +247,7 @@ describe('leurres par photo : import', () => {
     expect(allText()).toContain('lureImport.empty');
   });
 
-  it('double appui sur « Choisir des photos » : un seul sélecteur s\'ouvre', async () => {
+  it('double appui sur le bouton des photos : un seul sélecteur s\'ouvre', async () => {
     let release: (value: unknown) => void = () => undefined;
     pickLibrary.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
     await renderScreen();

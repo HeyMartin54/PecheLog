@@ -496,10 +496,13 @@ const fr: Dict = {
   'lureImport.entryTitle': 'Ajouter par photos',
   'lureImport.entryBody': "Importez les photos de vos leurres : l'IA propose la fiche, vous confirmez.",
   'lureImport.intro':
-    "Choisissez les photos de vos leurres — une photo par leurre. Chacune devient une fiche à vérifier : l'IA propose la marque, le modèle et les caractéristiques, et vous confirmez avant d'enregistrer.",
+    "Choisissez les photos de vos leurres. Chaque leurre devient une fiche à vérifier : l'IA propose la marque, le modèle et les caractéristiques, et vous confirmez avant d'enregistrer.",
+  'lureImport.sheetNote':
+    "Plusieurs leurres sur la même photo ? Posés à l'écart les uns des autres sur une surface unie, l'app les trouve et découpe la photo : une photo par leurre.",
   'lureImport.sharedNote':
     '🌐 Chaque fiche confirmée, avec sa photo, rejoint le catalogue commun, visible par tous les utilisateurs. Vos notes restent privées.',
-  'lureImport.pick': 'Choisir des photos',
+  'lureImport.pick': "Photos d'un seul leurre",
+  'lureImport.cutPhotos': 'Photos de plusieurs leurres',
   'lureImport.camera': 'Prendre une photo',
   'lureImport.preparing': 'Préparation des photos : {done} / {total}',
   'lureImport.unreadableTitle': 'Photos ignorées',
@@ -528,6 +531,7 @@ const fr: Dict = {
   'lureImport.noProposal': "Sans proposition de l'IA",
   'lureImport.failed': "Analyse impossible pour l'instant",
   'lureImport.fillByHand': 'Fiche à remplir à la main',
+  'lureImport.severalHint': "À écarter, puis à découper : « Photos de plusieurs leurres »",
   'lureImport.unidentified': 'Leurre non identifié',
   'lureImport.reason.several_lures': 'Plusieurs leurres sur la photo',
   'lureImport.reason.no_lure': 'Aucun leurre reconnu',
@@ -539,12 +543,44 @@ const fr: Dict = {
   'lureImport.notice.aiUnsure':
     "Proposition de l'IA, qui n'est pas sûre de la marque ni du modèle : vérifiez-les en priorité.",
   'lureImport.notice.several':
-    "Plusieurs leurres sur cette photo : l'IA ne propose rien. Remplissez la fiche du leurre voulu, ou écartez la photo et reprenez-en une par leurre.",
+    "Plusieurs leurres sur cette photo : l'IA ne propose rien. Écartez-la et reprenez la photo d'origine avec « Photos de plusieurs leurres », ou remplissez ici la fiche du leurre voulu.",
   'lureImport.notice.noLure':
     "L'IA n'a pas reconnu de leurre sur cette photo. Remplissez la fiche à la main, ou écartez la photo.",
   'lureImport.notice.none': "Pas de proposition de l'IA pour cette photo : remplissez la fiche à la main.",
   'lureImport.notice.pending':
     "Analyse de la photo en cours : la proposition de l'IA s'affichera ici, tant que vous n'avez rien saisi.",
+
+  // ── Découpe d'une photo de plusieurs leurres ──
+  'lureSheet.title': 'Découper la photo',
+  'lureSheet.position': 'Photo {index} de {total}',
+  'lureSheet.searching': 'Recherche des leurres sur la photo…',
+  'lureSheet.unreadable': "Cette photo n'a pas pu être lue.",
+  'lureSheet.photoLabel': 'Photo à découper',
+  'lureSheet.tool.add': 'Ajouter',
+  'lureSheet.tool.remove': 'Retirer',
+  'lureSheet.tool.join': 'Réunir',
+  'lureSheet.hint.add':
+    "Touchez chaque leurre qui n'a pas de cadre. Un cadre contient plusieurs leurres ? Touchez chacun d'eux.",
+  'lureSheet.hint.none': "Aucun leurre trouvé automatiquement : touchez chaque leurre pour l'encadrer.",
+  'lureSheet.hint.remove': 'Touchez un cadre pour le retirer : plomb, émerillon, boîte…',
+  'lureSheet.hint.join': "Un leurre est coupé en deux cadres ? Touchez l'un, puis l'autre.",
+  'lureSheet.hint.joinSecond': "Touchez maintenant l'autre cadre du même leurre.",
+  'lureSheet.reset': 'Recommencer',
+  'lureSheet.clear': 'Tout retirer',
+  'lureSheet.zoomIn': 'Agrandir',
+  'lureSheet.zoomMore': 'Agrandir encore',
+  'lureSheet.zoomOut': 'Vue entière',
+  'lureSheet.import': 'Importer {count} leurres',
+  'lureSheet.importOne': 'Importer 1 leurre',
+  'lureSheet.skip': 'Passer cette photo',
+  'lureSheet.skipLast': 'Ne pas importer cette photo',
+  'lureSheet.cutting': 'Découpe des leurres : {done} / {total}',
+  'lureSheet.cutError': "La photo n'a pas pu être découpée. Réessayez.",
+  'lureSheet.lostTitle': 'Leurres non importés',
+  'lureSheet.lostBody': "{count} leurre(s) n'ont pas pu être découpés et n'ont pas été ajoutés.",
+  'lureSheet.leaveTitle': 'Abandonner la découpe ?',
+  'lureSheet.leaveBody': 'Les cadres que vous avez corrigés seront perdus.',
+  'lureSheet.leave': 'Abandonner',
 
   // ── Catalogue commun de leurres ──
   'catalog.title': 'Catalogue commun',
@@ -1162,10 +1198,13 @@ const en: Dict = {
   'lureImport.entryTitle': 'Add by photos',
   'lureImport.entryBody': 'Import the photos of your lures: the AI proposes the card, you confirm.',
   'lureImport.intro':
-    'Choose the photos of your lures — one photo per lure. Each becomes a card to review: the AI proposes the brand, model and specs, and you confirm before saving.',
+    'Choose the photos of your lures. Each lure becomes a card to review: the AI proposes the brand, model and specs, and you confirm before saving.',
+  'lureImport.sheetNote':
+    'Several lures in the same photo? Laid apart from one another on a plain surface, the app finds them and cuts the photo: one photo per lure.',
   'lureImport.sharedNote':
     '🌐 Each confirmed card, with its photo, joins the shared catalog, visible to all users. Your notes stay private.',
-  'lureImport.pick': 'Choose photos',
+  'lureImport.pick': 'Photos of a single lure',
+  'lureImport.cutPhotos': 'Photos of several lures',
   'lureImport.camera': 'Take a photo',
   'lureImport.preparing': 'Preparing photos: {done} / {total}',
   'lureImport.unreadableTitle': 'Photos skipped',
@@ -1193,6 +1232,7 @@ const en: Dict = {
   'lureImport.noProposal': 'No AI proposal',
   'lureImport.failed': 'Analysis not possible right now',
   'lureImport.fillByHand': 'Card to fill in by hand',
+  'lureImport.severalHint': 'Discard it, then cut it: "Photos of several lures"',
   'lureImport.unidentified': 'Lure not identified',
   'lureImport.reason.several_lures': 'Several lures in the photo',
   'lureImport.reason.no_lure': 'No lure recognised',
@@ -1204,12 +1244,43 @@ const en: Dict = {
   'lureImport.notice.aiUnsure':
     'AI proposal — it is not sure of the brand or the model: check those first.',
   'lureImport.notice.several':
-    'Several lures in this photo: the AI proposes nothing. Fill in the card of the lure you want, or discard the photo and take one per lure.',
+    'Several lures in this photo: the AI proposes nothing. Discard it and pick the original photo again with "Photos of several lures", or fill in here the card of the lure you want.',
   'lureImport.notice.noLure':
     'The AI did not recognise a lure in this photo. Fill in the card by hand, or discard the photo.',
   'lureImport.notice.none': 'No AI proposal for this photo: fill in the card by hand.',
   'lureImport.notice.pending':
     'The photo is being analysed: the AI proposal will appear here, as long as you have not typed anything.',
+
+  // ── Cutting a photo of several lures ──
+  'lureSheet.title': 'Cut the photo',
+  'lureSheet.position': 'Photo {index} of {total}',
+  'lureSheet.searching': 'Looking for the lures in the photo…',
+  'lureSheet.unreadable': 'This photo could not be read.',
+  'lureSheet.photoLabel': 'Photo to cut',
+  'lureSheet.tool.add': 'Add',
+  'lureSheet.tool.remove': 'Remove',
+  'lureSheet.tool.join': 'Join',
+  'lureSheet.hint.add': 'Tap each lure that has no frame. A frame holds several lures? Tap each of them.',
+  'lureSheet.hint.none': 'No lure found automatically: tap each lure to frame it.',
+  'lureSheet.hint.remove': 'Tap a frame to remove it: sinker, swivel, box…',
+  'lureSheet.hint.join': 'A lure is split into two frames? Tap one, then the other.',
+  'lureSheet.hint.joinSecond': 'Now tap the other frame of the same lure.',
+  'lureSheet.reset': 'Start over',
+  'lureSheet.clear': 'Remove all',
+  'lureSheet.zoomIn': 'Zoom in',
+  'lureSheet.zoomMore': 'Zoom in more',
+  'lureSheet.zoomOut': 'Whole photo',
+  'lureSheet.import': 'Import {count} lures',
+  'lureSheet.importOne': 'Import 1 lure',
+  'lureSheet.skip': 'Skip this photo',
+  'lureSheet.skipLast': 'Do not import this photo',
+  'lureSheet.cutting': 'Cutting out the lures: {done} / {total}',
+  'lureSheet.cutError': 'The photo could not be cut. Try again.',
+  'lureSheet.lostTitle': 'Lures not imported',
+  'lureSheet.lostBody': '{count} lure(s) could not be cut out and were not added.',
+  'lureSheet.leaveTitle': 'Abandon the cutting?',
+  'lureSheet.leaveBody': 'The frames you corrected will be lost.',
+  'lureSheet.leave': 'Abandon',
 
   // ── Shared lure catalog ──
   'catalog.title': 'Shared catalog',

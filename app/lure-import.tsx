@@ -14,6 +14,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import LureFormModal, { type LureFormReview } from '@/components/LureFormModal';
+import LureSheetCutter from '@/components/LureSheetCutter';
 import { useSettings } from '@/contexts/SettingsContext';
 import { notify } from '@/lib/dialogs';
 import { lureOutcomeNotice, useLureBox, type LureOutcome } from '@/lib/hooks/useLureBox';
@@ -39,7 +40,9 @@ import { resolveMediaUri } from '@/lib/offlineQueue';
 import { colors, radius, spacing, typography } from '@/lib/theme';
 
 // ─── Leurres par photo ────────────────────────────────────────────────────────
-// Le pêcheur choisit les photos de ses leurres (plusieurs à la fois). Chacune :
+// Le pêcheur choisit les photos de ses leurres (plusieurs à la fois). Une photo qui
+// montre plusieurs leurres est d'abord DÉCOUPÉE (components/LureSheetCutter.tsx) :
+// une photo par leurre. Ensuite, chaque photo de leurre :
 //   1. est mise à l'abri sur l'appareil et envoyée en arrière-plan (« En attente
 //      d'envoi ») — cela marche aussi sans réseau, l'envoi se fera plus tard ;
 //   2. devient une photo « À vérifier » : l'IA propose une fiche ;
@@ -49,6 +52,8 @@ import { colors, radius, spacing, typography } from '@/lib/theme';
 
 /** Photos par sélection : au-delà, le sélecteur du téléphone copie trop de fichiers d'un coup. */
 const PICK_LIMIT = 40;
+/** Photos de plusieurs leurres par sélection : chacune se découpe à l'écran, l'une après l'autre. */
+const SHEET_PICK_LIMIT = 10;
 
 const FAILURE_KEY: Record<DraftFailure, string> = {
   offline: 'offline',
@@ -106,6 +111,8 @@ export default function LureImportScreen() {
   shownId.current = selected?.id ?? null;
   // Un seul ajout à la fois (deux appuis rapprochés ouvriraient deux sélecteurs).
   const adding = useRef(false);
+  // Photos de plusieurs leurres en cours de découpe (liste vide : l'écran de découpe est fermé).
+  const [sheets, setSheets] = useState<PickedPhoto[]>([]);
 
   // ── Ajouter des photos ────────────────────────────────────────────────────
   const addPhotos = async (photos: PickedPhoto[]) => {
@@ -142,6 +149,36 @@ export default function LureImportScreen() {
     } finally {
       adding.current = false;
     }
+  };
+
+  /** Photos de plusieurs leurres : elles passent d'abord par l'écran de découpe. */
+  const pickSheets = async () => {
+    if (adding.current) return;
+    adding.current = true;
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: SHEET_PICK_LIMIT,
+        // La photo entière, sans recompression : chaque leurre n'en occupe qu'une petite partie.
+        quality: 1,
+        exif: false,
+      });
+      if (!result.canceled && result.assets.length > 0) {
+        setSheets(result.assets.map((a) => ({ uri: a.uri, width: a.width, height: a.height })));
+      }
+    } catch (e) {
+      console.warn('[LureImport] sélection:', e);
+      notify(t('common.error'), t('lureForm.photoError'));
+    } finally {
+      adding.current = false;
+    }
+  };
+
+  /** Les leurres découpés d'une photo entrent dans la file d'import, comme toute photo de leurre. */
+  const importSheetLures = async (photos: PickedPhoto[], onProgress: (done: number, total: number) => void) => {
+    const result = await drafts.addPhotos(photos, onProgress);
+    return { failed: result.failed };
   };
 
   const takePhoto = async () => {
@@ -296,7 +333,7 @@ export default function LureImportScreen() {
         break;
       case 'several_lures':
         title = t('lureImport.reason.several_lures');
-        subtitle = t('lureImport.fillByHand');
+        subtitle = t('lureImport.severalHint');
         break;
       case 'no_lure':
         title = t('lureImport.reason.no_lure');
@@ -420,6 +457,7 @@ export default function LureImportScreen() {
         ListHeaderComponent={
           <View style={styles.listHeader}>
             <Text style={styles.intro}>{t('lureImport.intro')}</Text>
+            <Text style={styles.intro}>{t('lureImport.sheetNote')}</Text>
             <Text style={styles.intro}>{t('lureImport.sharedNote')}</Text>
 
             <View style={styles.buttons}>
@@ -431,6 +469,15 @@ export default function LureImportScreen() {
                 accessibilityRole="button"
               >
                 <Text style={styles.primaryBtnText}>🖼  {t('lureImport.pick')}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.secondaryBtn, !!progress && styles.btnDisabled]}
+                onPress={() => void pickSheets()}
+                activeOpacity={0.8}
+                disabled={!!progress || !drafts.canImport}
+                accessibilityRole="button"
+              >
+                <Text style={styles.secondaryBtnText}>✂️  {t('lureImport.cutPhotos')}</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.secondaryBtn, !!progress && styles.btnDisabled]}
@@ -491,6 +538,8 @@ export default function LureImportScreen() {
           ) : null
         }
       />
+
+      <LureSheetCutter photos={sheets} onImport={importSheetLures} onClose={() => setSheets([])} />
 
       <LureFormModal
         visible={!!selected}

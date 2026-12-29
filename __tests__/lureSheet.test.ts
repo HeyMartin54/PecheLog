@@ -152,6 +152,23 @@ describe('photo de plusieurs leurres : proposition', () => {
     expect(result.boxes[0].x + result.boxes[0].width).toBeGreaterThan(215);
   });
 
+  it('deux leurres reliés par un passage ÉTROIT devant eux (une ombre, une queue qui chevauche) restent deux leurres', () => {
+    const scene = floorScene(W, H);
+    ellipse(scene, 200, 250, 60, 22, GOLD);
+    ellipse(scene, 200, 340, 60, 22, RED); // parallèle, en dessous
+    rectangle(scene, 196, 270, 204, 320, BLUE); // un passage de 9 pixels de large entre deux corps de 44
+
+    const result = scan(scene);
+
+    expect(result.boxes).toHaveLength(2);
+    const [top, bottom] = result.boxes;
+    expect(contains(top, 200, 250)).toBe(true);
+    expect(contains(bottom, 200, 340)).toBe(true);
+    // Aucun des deux cadres n'englobe l'autre leurre (le passage, lui, revient à l'un ou à l'autre).
+    expect(top.y + top.height).toBeLessThan(340);
+    expect(bottom.y).toBeGreaterThan(250);
+  });
+
   it('deux leurres côte à côte ne sont PAS réunis, même reliés par un hameçon (ils ne sont pas en enfilade)', () => {
     const scene = floorScene(W, H);
     ellipse(scene, 150, 300, 40, 12, GOLD);
@@ -352,16 +369,22 @@ describe('photo de plusieurs leurres : corrections de l\'utilisateur', () => {
     }
   });
 
-  it('un point touché à côté du ruban à mesurer ne s\'étend pas le long du ruban', () => {
+  it('un leurre posé SUR le ruban à mesurer : le toucher ne ramasse pas le ruban', () => {
     const scene = floorScene(W, H);
     rectangle(scene, 20, 300, 460, 314, YELLOW);
-    ellipse(scene, 240, 285, 30, 10, RED); // un leurre posé contre le ruban
+    ellipse(scene, 240, 293, 30, 10, RED); // il chevauche le ruban : l'analyse les voit comme un seul objet
     const result = scan(scene);
+    // Rien n'est proposé (le tout est long et étroit : du décor)…
+    expect(result.boxes).toEqual([]);
 
-    const selection = addLureAt(result, startSelection(result), { x: 240, y: 283 });
+    // …mais l'utilisateur peut encadrer le leurre d'un appui.
+    const selection = addLureAt(result, startSelection(result), { x: 240, y: 290 });
 
-    const frame = selectionFrames(result, selection).find((f) => contains(f, 240, 283)) as SheetRect;
-    expect(frame.width).toBeLessThan(120);
+    const frames = selectionFrames(result, selection);
+    expect(frames).toHaveLength(1);
+    expect(contains(frames[0], 240, 290)).toBe(true);
+    // Un cadre de la taille d'un leurre — pas le ruban, long de 440 pixels.
+    expect(frames[0].width).toBeLessThan(120);
   });
 });
 
