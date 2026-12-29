@@ -821,7 +821,7 @@ les scripts — en respectant ces règles, quel que soit l'outil :
 | `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ✅ **appliqué et vérifié** le 22 décembre 2026 ; compte Google du propriétaire ajouté à `app_admins` |
 | `supabase/lure_media_bucket.sql` (bucket public des photos de leurres) | ✅ **appliqué et vérifié** le 22 décembre 2026 (`catch-media` inchangé, toujours privé) |
 | `supabase/lure_images_migration.sql` (leurres, Phase 2 : photos importées, analyses) | ✅ **appliqué et vérifié** le 29 décembre 2026 (version du commit `308dd9b`) |
-| Fonction serveur `lure-vision` (`supabase/functions/lure-vision/`) | ✅ **déployée** le 29 décembre 2026 — version 1, sans vérification du jeton par la passerelle. À redéployer après toute modification de ses trois fichiers |
+| Fonction serveur `lure-vision` (`supabase/functions/lure-vision/`) | ✅ **déployée** le 29 décembre 2026 — **version 2** (fichiers du commit `216eab8` : consignes pour les photos découpées), sans vérification du jeton par la passerelle. À redéployer après toute modification de ses trois fichiers |
 | Secret `ANTHROPIC_API_KEY` (clé de l'IA, pour `lure-vision`) | ❌ **pas encore saisi** — à faire par le propriétaire dans Supabase › Edge Functions › Secrets. D'ici là la fonction répond `503 ai_not_configured` et l'import de photos fonctionne sans proposition |
 | Zones de partage — `shared_zones`, `zone_shares`, RPC (SQL dans DATABASE.md) | ❌ **absent du projet réel**, et pas encore de script versionné dans `supabase/` : la fonctionnalité « Zones » ne peut pas fonctionner tant que ce n'est pas fait |
 
@@ -869,7 +869,9 @@ les scripts — en respectant ces règles, quel que soit l'outil :
   `catch-media` toujours privé. Aucun fichier dans `lure-media` : rien n'a encore été envoyé depuis un téléphone.
 - De l'extérieur, en visiteur anonyme : les cinq fonctions et les deux tables répondent `42501`.
 - `lure-vision` : sans jeton → `401 not_authenticated` ; avec la seule clé publique → `503 ai_not_configured`
-  (pas de clé d'IA) ; demande mal formée → `400`. ⚠️ **Pas encore vérifié sur le projet réel** : un appel avec la
+  (pas de clé d'IA) ; demande mal formée → `400`. Mêmes réponses après le redéploiement en version 2 (29 décembre
+  2026, consignes pour les photos découpées) ; les secrets listés (noms seulement) ne comptent toujours pas
+  `ANTHROPIC_API_KEY`. ⚠️ **Pas encore vérifié sur le projet réel** : un appel avec la
   session d'un vrai compte (réservation, lecture de la photo, IA) — il faut la clé de l'IA et une photo envoyée.
 
 ### Relevé du projet réel (22 décembre 2026)
