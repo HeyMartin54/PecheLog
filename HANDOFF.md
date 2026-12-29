@@ -26,9 +26,11 @@ le chemin habituel. Décrite dans `CLAUDE.md` (« Photo de plusieurs leurres : l
 | Bundles web et Android | compilés |
 
 **Ce qui n'a PAS été vérifié** :
-- sur un téléphone : le temps de « Recherche des leurres… » (l'analyse tourne en JavaScript ; ~0,1 s ici sous Node,
-  sans doute quelques secondes sur le téléphone), la position des appuis sur la photo, la mémoire avec une photo
-  de 12 Mpx ou plus, l'orientation des photos prises en portrait ;
+- sur un téléphone : le temps de « Recherche des leurres… ». L'analyse tourne en JavaScript : ~0,15 s ici sous
+  Node, ~1 s avec son compilateur rapide désactivé (`node --jitless`, plus proche du moteur du téléphone) — donc
+  sans doute quelques secondes par photo sur un téléphone ; un appui de correction reste instantané (quelques ms) ;
+- sur un téléphone encore : la position des appuis sur la photo, la mémoire avec une photo de 12 Mpx ou plus,
+  l'orientation des photos prises en portrait ;
 - la réaction de l'IA aux photos découpées (morceaux de leurres voisins sur les bords) : ses consignes le
   prévoient, mais aucun appel réel n'a été fait (pas de clé) ;
 - d'autres surfaces que ce sol gris uni : les réglages ont été ajustés sur ces dix photos, et vérifiés sur des
