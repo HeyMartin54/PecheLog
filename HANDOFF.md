@@ -16,14 +16,27 @@ le chemin habituel. Décrite dans `CLAUDE.md` (« Photo de plusieurs leurres : l
 
 | Vérification | Résultat |
 |---|---|
-| `npm test` | 685 tests réussis (35 fichiers) — dont 24 sur l'analyse, 15 sur la lecture de l'image et la découpe, 17 sur l'écran |
-| Chaque protection cassée exprès, une à la fois (13) | toutes relevées par un test (deux tests trop faibles ont été renforcés) |
+| `npm test` | 700 tests réussis (35 fichiers) — dont 30 sur l'analyse et les corrections, 17 sur la lecture de l'image et la découpe, 24 sur l'écran |
+| Chaque protection cassée exprès, une à la fois (27) | toutes relevées par un test (trois tests trop faibles ont été renforcés ou ajoutés) |
 | `npx tsc --noEmit` | seule l'erreur antérieure d'`ExternalLink.tsx` |
 | L'analyse de l'app sur les dix photos de l'utilisateur (hors dépôt), résultat regardé photo par photo | tous les leurres encadrés un par un quand ils sont espacés (3 photos sur 3) ; environ 85 % sur l'ensemble — comptage à l'œil, pas un banc d'essai. Les leurres qui se touchent partagent un cadre ; cadres en trop : plombs, emballages |
-| Scénario navigateur de la découpe, avec deux vraies photos (vrai écran, photos réellement stockées) | 28 contrôles : cadres proposés, retirer, toucher chaque leurre d'un cadre commun, réunir, agrandir, « Recommencer », import ; 34 photos de leurres stockées, en JPEG, sans données de l'appareil |
+| Scénario navigateur de la découpe, avec deux vraies photos (vrai écran, photos réellement stockées) | 31 contrôles : cadres proposés, retirer, toucher chaque leurre d'un cadre commun (le cadre voisin ne bouge pas quand on en retire un), « Annuler », réunir, agrandir, « Recommencer », import ; 34 photos de leurres stockées, en JPEG, sans données de l'appareil |
 | Scénario navigateur de l'import photo par photo, du catalogue (Phase 1) et scénario hors-ligne du dépôt | 112, 158 et 25 : rien n'a régressé |
 | Fonction `lure-vision` sous Deno (consignes modifiées) contre une doublure du service d'IA | 38 contrôles |
 | Bundles web et Android | compilés |
+
+**Revue indépendante** (une seconde lecture du code de la découpe, sans connaître mes conclusions) : rien trouvé
+sur les indices, les coordonnées ni l'envoi de la photo d'origine ; sept constats, tous traités et couverts par un test :
+- retirer (ou réunir) un cadre rendait son contenu au cadre voisin posé à la main : impossible de séparer un
+  leurre du plomb qui le touche → ce qui est retiré reste « à personne » ;
+- « Passer », « Recommencer » et « Tout retirer » effaçaient les corrections d'un appui, et un import où rien
+  n'avait pu être découpé fermait quand même l'écran → bouton « Annuler », confirmation avant de quitter une photo
+  corrigée, écran maintenu si rien n'est importé ;
+- iOS : l'outil d'image redessine la photo entière à chaque opération (documenté ; photo très grande réduite d'abord) ;
+- navigateur : chaque image rendue restait en mémoire jusqu'au rechargement de la page → rendue explicitement ;
+- la copie de la photo de groupe faite par le sélecteur restait dans le cache de l'app → supprimée ;
+- l'analyse bloquait l'app pendant son calcul → elle rend la main entre ses étapes ;
+- « Passer » ou « retour » pendant un import, liste de photos remplacée pendant un import → sans effet.
 
 **Ce qui n'a PAS été vérifié** :
 - sur un téléphone : le temps de « Recherche des leurres… ». L'analyse tourne en JavaScript : ~0,15 s ici sous

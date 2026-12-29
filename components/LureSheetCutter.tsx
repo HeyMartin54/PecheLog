@@ -20,7 +20,9 @@ import { confirmAction, notify } from '@/lib/dialogs';
 import type { PickedPhoto } from '@/lib/lureIntake';
 import {
   addLureAt,
+  clearSelection,
   frameAt,
+  isCorrected,
   joinFramesAt,
   removeFrameAt,
   selectionFrames,
@@ -40,6 +42,9 @@ import { colors, radius, spacing, typography } from '@/lib/theme';
 // (file d'import, proposition de l'IA, vérification).
 //
 // Rien ne part d'ici vers le réseau, et la photo d'origine n'est jamais envoyée.
+//
+// Les corrections sont le travail de l'utilisateur (parfois des dizaines d'appuis) :
+// chacune s'annule (« Annuler »), et quitter la photo en ayant corrigé demande confirmation.
 
 type Tool = 'add' | 'remove' | 'join';
 
@@ -80,6 +85,8 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
   const [index, setIndex] = useState(0);
   const [stage, setStage] = useState<Stage>({ kind: 'opening' });
   const [selection, setSelection] = useState<SheetSelection | null>(null);
+  /** Sélections précédentes, pour « Annuler » (la plus récente en dernier). */
+  const [history, setHistory] = useState<SheetSelection[]>([]);
   const [tool, setTool] = useState<Tool>('add');
   const [zoom, setZoom] = useState(1);
   /** « Réunir » : le premier des deux cadres touchés. */
@@ -91,6 +98,9 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
 
   const visible = photos.length > 0;
   const photo = photos[index] ?? null;
+  // La photo affichée EN CE MOMENT (lue après une attente : elle a pu changer).
+  const shown = useRef<PickedPhoto | null>(null);
+  shown.current = photo;
 
   // Nouvelle liste de photos : on repart de la première.
   useEffect(() => {
@@ -103,6 +113,7 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
     let current = true;
     setStage({ kind: 'opening' });
     setSelection(null);
+    setHistory([]);
     setTool('add');
     setZoom(1);
     setJoinFrom(null);
@@ -123,10 +134,10 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
     );
     return () => {
       current = false;
-      if (previewUri.current) {
-        void discardSheetFiles([previewUri.current]);
-        previewUri.current = null;
-      }
+      // On quitte cette photo : son aperçu ne sert plus, ni la copie que le sélecteur de
+      // photos en avait faite dans le cache de l'app (jamais le fichier de la galerie).
+      void discardSheetFiles(previewUri.current ? [previewUri.current, photo.uri] : [photo.uri]);
+      previewUri.current = null;
     };
   }, [photo]);
 
@@ -145,22 +156,45 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
     else onClose();
   };
 
+  /** Des cadres corrigés à la main seraient perdus : on demande avant de quitter la photo. */
+  const mayLeave = async (): Promise<boolean> => {
+    if (!selection || !isCorrected(selection)) return true;
+    const asked = photo;
+    const leave = await confirmAction({
+      title: t('lureSheet.leaveTitle'),
+      message: t('lureSheet.leaveBody'),
+      confirmLabel: t('lureSheet.leave'),
+      cancelLabel: t('common.cancel'),
+      destructive: true,
+    });
+    // Pendant la question, la photo a pu changer ou un import démarrer : on ne touche plus à rien.
+    return leave && shown.current === asked && !busy.current;
+  };
+
   const close = async () => {
     if (busy.current) return;
-    // Des cadres corrigés à la main seraient perdus : on demande avant de fermer.
-    const corrected =
-      !!selection && (selection.points.length > 0 || selection.joined.length > 0 || selection.kept.includes(false));
-    if (corrected) {
-      const leave = await confirmAction({
-        title: t('lureSheet.leaveTitle'),
-        message: t('lureSheet.leaveBody'),
-        confirmLabel: t('lureSheet.leave'),
-        cancelLabel: t('common.cancel'),
-        destructive: true,
-      });
-      if (!leave) return;
-    }
-    onClose();
+    if (await mayLeave()) onClose();
+  };
+
+  /** « Passer cette photo » : rien n'en est importé. */
+  const skip = async () => {
+    if (busy.current) return;
+    if (await mayLeave()) next();
+  };
+
+  /** Applique une correction, en gardant de quoi l'annuler. */
+  const change = (to: SheetSelection) => {
+    if (!selection || to === selection) return;
+    setHistory((past) => [...past.slice(-199), selection]);
+    setSelection(to);
+  };
+
+  const undo = () => {
+    const previous = history[history.length - 1];
+    if (!previous) return;
+    setHistory(history.slice(0, -1));
+    setSelection(previous);
+    setJoinFrom(null);
   };
 
   // ── Un appui sur la photo ─────────────────────────────────────────────────
@@ -183,13 +217,13 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
     const point = { x: (px * scan.width) / displayWidth, y: (py * scan.height) / displayHeight };
 
     if (tool === 'add') {
-      setSelection(addLureAt(scan, selection, point));
+      change(addLureAt(scan, selection, point));
     } else if (tool === 'remove') {
-      setSelection(removeFrameAt(scan, selection, point));
+      change(removeFrameAt(scan, selection, point));
     } else if (!joinFrom) {
       if (frameAt(scan, selection, point)) setJoinFrom(point);
     } else {
-      setSelection(joinFramesAt(scan, selection, joinFrom, point));
+      change(joinFramesAt(scan, selection, joinFrom, point));
       setJoinFrom(null);
     }
   };
@@ -204,24 +238,30 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
     if (busy.current || stage.kind !== 'ready' || frames.length === 0) return;
     busy.current = true;
     const current = stage.sheet;
+    const mine = photo;
+    // Après chaque attente : l'écran montre-t-il encore CETTE photo ? Sinon on n'y touche plus.
+    const still = () => shown.current === mine;
+    const show = (step: 'cut' | 'store', done: number, total: number) => {
+      if (still()) setStage({ kind: 'working', sheet: current, step, done, total });
+    };
     let cut: PickedPhoto[] = [];
     try {
-      setStage({ kind: 'working', sheet: current, step: 'cut', done: 0, total: frames.length });
-      const result = await cutLureSheet(current, frames, (done, total) =>
-        setStage({ kind: 'working', sheet: current, step: 'cut', done, total }),
-      );
+      show('cut', 0, frames.length);
+      const result = await cutLureSheet(current, frames, (done, total) => show('cut', done, total));
       cut = result.photos;
-      setStage({ kind: 'working', sheet: current, step: 'store', done: 0, total: cut.length });
-      const stored = await onImport(cut, (done, total) =>
-        setStage({ kind: 'working', sheet: current, step: 'store', done, total }),
-      );
+      // Rien n'a pu être découpé (stockage plein, mémoire) : ce n'est pas un import réussi.
+      if (cut.length === 0) throw new Error('aucune découpe');
+      show('store', 0, cut.length);
+      const stored = await onImport(cut, (done, total) => show('store', done, total));
+      if (stored.failed >= cut.length) throw new Error('aucune photo mise à l\'abri');
       const lost = result.failed + stored.failed;
       if (lost > 0) notify(t('lureSheet.lostTitle'), t('lureSheet.lostBody', { count: lost }));
-      next();
+      if (still()) next();
     } catch (e) {
       console.warn('[LureSheet] découpe:', e);
       notify(t('common.error'), t('lureSheet.cutError'));
-      setStage({ kind: 'ready', sheet: current });
+      // L'écran reste ouvert, avec les cadres : on peut réessayer.
+      if (still()) setStage({ kind: 'ready', sheet: current });
     } finally {
       // Les découpes sont des fichiers de travail : la file d'import a fait ses propres copies.
       void discardSheetFiles(cut.map((p) => p.uri));
@@ -269,7 +309,7 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
         {stage.kind === 'unreadable' && (
           <View style={styles.centered}>
             <Text style={styles.centeredText}>{t('lureSheet.unreadable')}</Text>
-            <TouchableOpacity style={styles.secondaryBtn} onPress={next} accessibilityRole="button">
+            <TouchableOpacity style={styles.secondaryBtn} onPress={() => void skip()} accessibilityRole="button">
               <Text style={styles.secondaryBtnText}>
                 {index + 1 < photos.length ? t('lureSheet.skip') : t('common.close')}
               </Text>
@@ -300,6 +340,17 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
                   </TouchableOpacity>
                 );
               })}
+              <TouchableOpacity
+                style={[styles.tool, styles.undo, history.length === 0 && styles.btnDisabled]}
+                onPress={undo}
+                disabled={working || history.length === 0}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel={t('lureSheet.undo')}
+                testID="lure-sheet-undo"
+              >
+                <Ionicons name="arrow-undo" size={18} color={colors.textPrimary} />
+              </TouchableOpacity>
             </View>
             <Text style={styles.hint}>
               {tool === 'join' && joinFrom
@@ -362,9 +413,10 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
               ) : (
                 <>
                   <View style={styles.footerRow}>
+                    {/* Ces deux actions s'annulent comme les autres (« Annuler ») : pas de question. */}
                     <TouchableOpacity
                       onPress={() => {
-                        setSelection(startSelection(sheet.scan));
+                        change(startSelection(sheet.scan));
                         setJoinFrom(null);
                       }}
                       hitSlop={HIT_SLOP}
@@ -374,7 +426,7 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
                     </TouchableOpacity>
                     <TouchableOpacity
                       onPress={() => {
-                        setSelection({ kept: sheet.scan.boxes.map(() => false), points: [], joined: [] });
+                        change(clearSelection(sheet.scan));
                         setJoinFrom(null);
                       }}
                       hitSlop={HIT_SLOP}
@@ -409,7 +461,12 @@ export default function LureSheetCutter({ photos, onImport, onClose }: Props) {
                         : t('lureSheet.import', { count: frames.length })}
                     </Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={next} style={styles.skipBtn} hitSlop={HIT_SLOP} accessibilityRole="button">
+                  <TouchableOpacity
+                    onPress={() => void skip()}
+                    style={styles.skipBtn}
+                    hitSlop={HIT_SLOP}
+                    accessibilityRole="button"
+                  >
                     <Text style={styles.linkText}>
                       {index + 1 < photos.length ? t('lureSheet.skip') : t('lureSheet.skipLast')}
                     </Text>
@@ -495,6 +552,10 @@ const styles = StyleSheet.create({
   toolActive: {
     backgroundColor: colors.accent,
     borderColor: colors.accent,
+  },
+  undo: {
+    flex: 0,
+    width: 46,
   },
   toolText: {
     fontSize: 14,

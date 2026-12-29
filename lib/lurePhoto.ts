@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 
 // ─── Préparation d'une photo de leurre avant son envoi ───────────────────────
@@ -26,6 +27,18 @@ export function free(object: { release?: () => void } | null | undefined): void 
     object?.release?.();
   } catch {
     /* déjà libérée */
+  }
+  // Dans un navigateur, `release()` ne fait rien : chaque image rendue garde une copie
+  // (PNG) derrière une adresse « blob: », jusqu'au rechargement de la page. On la rend ici.
+  if (Platform.OS === 'web') {
+    const uri = (object as { uri?: unknown } | null | undefined)?.uri;
+    if (typeof uri === 'string' && uri.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(uri);
+      } catch {
+        /* adresse déjà rendue */
+      }
+    }
   }
 }
 

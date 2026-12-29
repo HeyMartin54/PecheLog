@@ -8,7 +8,7 @@ import { free } from '@/lib/lurePhoto';
 import {
   SHEET_SCAN_EDGE,
   cropRectFor,
-  scanLureSheet,
+  scanLureSheetGently,
   type SheetCrop,
   type SheetRect,
   type SheetScan,
@@ -22,8 +22,12 @@ import {
 //                            ─▶ une petite image (640 px), lue pixel par pixel ─▶ analyse
 //   découper photo d'origine ─▶ un fichier par cadre, à la PLEINE définition
 //
-// La photo d'origine n'est décodée qu'une fois par étape : une photo de téléphone
-// occupe des dizaines de Mo en mémoire, et la mémoire est rendue aussitôt.
+// Le FICHIER de la photo n'est lu et décodé qu'une fois par étape : une photo de
+// téléphone occupe des dizaines de Mo en mémoire, et la mémoire est rendue aussitôt.
+// (Sur iOS, l'outil redessine quand même l'image entière à chaque opération, pour
+// la remettre droite : compter deux fois la photo en mémoire pendant une découpe.)
+// Une photo plus grande que `WORK_EDGE` est d'abord réduite : la mémoire est bornée,
+// et chaque leurre garde bien plus de pixels qu'il n'en sera envoyé.
 // L'aperçu et l'image analysée sortent du même outil que les découpes : une photo
 // enregistrée « pivotée » par l'appareil est lue de la même façon partout — les
 // cadres tombent au bon endroit.
@@ -34,12 +38,17 @@ import {
 
 /** Plus grand côté de l'aperçu affiché pendant la découpe. */
 const PREVIEW_EDGE = 1600;
+/**
+ * Plus grand côté de l'image de travail (celle où les leurres sont découpés). Une photo
+ * de 12 Mpx (4000 × 3000) passe telle quelle ; une photo de 50 Mpx occuperait 200 Mo.
+ */
+export const WORK_EDGE = 4096;
 
 /** Une photo de plusieurs leurres, prête à être découpée. */
 export type LureSheet = {
   /** La photo d'origine. */
   uri: string;
-  /** Ses dimensions, telles que l'outil d'image la lit. */
+  /** Dimensions de l'image de travail (la photo, réduite si elle dépasse `WORK_EDGE`). */
   width: number;
   height: number;
   /** L'image à afficher (mêmes proportions, même orientation que l'analyse). */
@@ -85,22 +94,37 @@ function sizeOnWeb(uri: string): Promise<Size> {
   });
 }
 
+/** Rend la main à l'app (affichage, appuis) avant de poursuivre un long calcul. */
+const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
 /**
- * Donne accès à la photo d'origine le temps de `run`. Sur le téléphone, elle est
- * décodée UNE fois et gardée en mémoire : chaque découpe part de cette image, sans
- * relire le fichier. Dans un navigateur, l'outil ne sait pas repartir d'une image
- * déjà décodée sans la recopier : on lui redonne l'adresse du fichier.
+ * Donne accès à l'image de travail le temps de `run`. Sur le téléphone, le fichier est
+ * décodé UNE fois et l'image gardée en mémoire : chaque découpe part de cette image, sans
+ * relire le fichier. Dans un navigateur, l'outil ne sait pas repartir d'une image déjà
+ * décodée sans la recopier : on lui redonne l'adresse du fichier.
  */
 async function withSource<T>(uri: string, run: (source: Source, size: Size) => Promise<T>): Promise<T> {
   if (Platform.OS === 'web') return run(uri, await sizeOnWeb(uri));
 
   const context = ImageManipulator.manipulate(uri);
-  let full: ImageRef | null = null;
+  let work: ImageRef | null = null;
   try {
-    full = await context.renderAsync();
-    return await run(full, { width: full.width, height: full.height });
+    work = await context.renderAsync();
+    const fit = fitWithin({ width: work.width, height: work.height }, WORK_EDGE);
+    if (fit) {
+      // Photo très grande : on travaille sur une copie réduite, et l'original décodé est rendu tout de suite.
+      const reducer = ImageManipulator.manipulate(work);
+      try {
+        const reduced = await reducer.resize(fit).renderAsync();
+        free(work);
+        work = reduced;
+      } finally {
+        free(reducer);
+      }
+    }
+    return await run(work, { width: work.width, height: work.height });
   } finally {
-    free(full);
+    free(work);
     free(context);
   }
 }
@@ -125,8 +149,10 @@ async function render(
 }
 
 /** Réduction qui ramène le plus grand côté à `edge` (aucune si l'image est déjà plus petite). */
-const fitWithin = (size: Size, edge: number) =>
-  Math.max(size.width, size.height) <= edge ? null : size.width >= size.height ? { width: edge } : { height: edge };
+function fitWithin(size: Size, edge: number): { width: number } | { height: number } | null {
+  if (Math.max(size.width, size.height) <= edge) return null;
+  return size.width >= size.height ? { width: edge } : { height: edge };
+}
 
 /** Supprime des fichiers de travail (aperçu, découpes) : ils ne servent plus. */
 export async function discardSheetFiles(uris: string[]): Promise<void> {
@@ -171,6 +197,9 @@ export async function openLureSheet(uri: string): Promise<LureSheet> {
   await discardSheetFiles([opened.small.uri]);
   try {
     if (!opened.small.base64) throw new Error('image illisible');
+    // La suite est du calcul en JavaScript — quelques secondes sur un téléphone : on rend
+    // la main entre chaque étape, pour que l'écran (et son bouton « fermer ») réponde.
+    await pause();
     const pixels = decodeJpeg(base64ToBytes(opened.small.base64), {
       useTArray: true,
       formatAsRGBA: true,
@@ -178,12 +207,13 @@ export async function openLureSheet(uri: string): Promise<LureSheet> {
       maxResolutionInMP: 4,
       maxMemoryUsageInMB: 96,
     });
+    await pause();
     return {
       uri,
       width: opened.size.width,
       height: opened.size.height,
       preview: { uri: opened.preview.uri, width: opened.preview.width, height: opened.preview.height },
-      scan: scanLureSheet(pixels.data, pixels.width, pixels.height),
+      scan: await scanLureSheetGently(pixels.data, pixels.width, pixels.height, pause),
     };
   } catch (e) {
     await discardSheetFiles([opened.preview.uri]);

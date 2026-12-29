@@ -5,7 +5,7 @@
 import { Image, Platform } from 'react-native';
 import { encode as encodeJpeg } from 'jpeg-js';
 
-import { base64ToBytes, cutLureSheet, discardSheetFiles, openLureSheet } from '@/lib/lureSheetImage';
+import { WORK_EDGE, base64ToBytes, cutLureSheet, discardSheetFiles, openLureSheet } from '@/lib/lureSheetImage';
 import { BLUE, GOLD, RED, ellipse, floorScene } from './helpers/lureSheetScene';
 
 type Call = {
@@ -110,6 +110,27 @@ describe('ouvrir une photo de plusieurs leurres', () => {
     const small = await openLureSheet(PHOTO);
     expect(small.preview).toMatchObject({ width: 480, height: 640 });
     expect(manipulator.__calls.every((c) => c.resize === null)).toBe(true);
+  });
+
+  it('une photo très grande (50 Mpx) est d\'abord réduite : la mémoire est bornée, et l\'original rendu tout de suite', async () => {
+    manipulator.__setSize(PHOTO, 6120, 8160);
+
+    const sheet = await openLureSheet(PHOTO);
+
+    // L'image de travail, pas l'original : c'est dans celle-ci que les leurres seront découpés.
+    expect(sheet).toMatchObject({ width: 3072, height: WORK_EDGE });
+    expect(sheet.preview).toMatchObject({ width: 1200, height: 1600 });
+    expect(manipulator.__decoded).toEqual([PHOTO]);
+    expect(manipulator.__live()).toBe(0);
+
+    // La découpe se fait à la même échelle (1 pixel analysé = 6,4 pixels de l'image de travail)
+    // — la doublure refuserait une découpe calculée pour l'original, qui sortirait de l'image.
+    const result = await cutLureSheet(sheet, [{ x: 400, y: 560, width: 70, height: 60 }]);
+    expect(result).toMatchObject({ failed: 0 });
+    const crop = manipulator.__calls[manipulator.__calls.length - 1].crop;
+    expect((crop?.originX ?? 0) + (crop?.width ?? 0)).toBeLessThanOrEqual(3072);
+    expect(crop?.width).toBeGreaterThan(70 * 6.4);
+    expect(manipulator.__live()).toBe(0);
   });
 
   it('une photo illisible est refusée, sans rien laisser derrière elle', async () => {
@@ -229,21 +250,39 @@ describe('dans un navigateur', () => {
     jest.restoreAllMocks();
   });
 
-  it('l\'outil reçoit l\'adresse du fichier (il ne sait pas repartir d\'une image déjà décodée)', async () => {
+  it('l\'outil reçoit l\'adresse du fichier (il ne sait pas repartir d\'une image déjà décodée), et chaque image rendue est libérée', async () => {
     Platform.OS = 'web';
-    jest.spyOn(Image, 'getSize').mockImplementation(((_uri: string, ok: (w: number, h: number) => void) => ok(1500, 2000)) as never);
+    const getSize = jest
+      .spyOn(Image, 'getSize')
+      .mockImplementation(((_uri: string, ok: (w: number, h: number) => void) => ok(1500, 2000)) as never);
+    const revoke = jest.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     manipulator.__setSize(PHOTO, 1500, 2000);
 
     const sheet = await openLureSheet(PHOTO);
+    // Les dimensions viennent du navigateur, sans décoder la photo pour cela…
+    expect(getSize).toHaveBeenCalledWith(PHOTO, expect.any(Function), expect.any(Function));
     expect(sheet).toMatchObject({ width: 1500, height: 2000 });
     expect(sheet.preview).toMatchObject({ width: 1200, height: 1600 });
     expect(sheet.scan.boxes).toHaveLength(3);
+    // …et chaque opération repart du fichier : aperçu, image d'analyse.
+    expect(manipulator.__decoded).toEqual([PHOTO, PHOTO]);
 
     const result = await cutLureSheet(sheet, [{ x: 65, y: 90, width: 110, height: 40 }]);
     expect(result.photos).toHaveLength(1);
+    expect(manipulator.__decoded).toEqual([PHOTO, PHOTO, PHOTO]);
     // 1 pixel analysé = 3,125 pixels de cette photo-ci.
     const crop = manipulator.__calls[manipulator.__calls.length - 1].crop;
     expect(crop?.width).toBeGreaterThan(110 * 3.125);
     expect(manipulator.__live()).toBe(0);
+    // Dans un navigateur, libérer une image ne rend rien : son adresse « blob: » est rendue à la main.
+    expect(revoke.mock.calls.map((call) => call[0])).toEqual(['blob:rendered-1', 'blob:rendered-2', 'blob:rendered-3']);
+  });
+
+  it('sur le téléphone, aucune adresse « blob: » n\'est touchée', async () => {
+    const revoke = jest.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+    await openLureSheet(PHOTO);
+
+    expect(revoke).not.toHaveBeenCalled();
   });
 });

@@ -65,7 +65,7 @@ jest.mock('expo-file-system/legacy', () => {
 jest.mock('expo-image-manipulator', () => {
   const state = {
     calls: [], failing: new Set(), sizes: new Map(), base64: new Map(),
-    live: 0, released: 0, crops: 0, failingCrops: new Set(), decoded: [],
+    live: 0, released: 0, crops: 0, failingCrops: new Set(), decoded: [], rendered: 0,
   };
   // `source` : l'adresse d'un fichier, ou une image déjà décodée (rendue par renderAsync).
   const manipulate = (source) => {
@@ -106,9 +106,12 @@ jest.mock('expo-image-manipulator', () => {
           height = context.resizeTo.height;
         }
         state.live += 1;
+        state.rendered += 1;
         const image = {
           width,
           height,
+          // Dans un navigateur, l'image rendue est gardée derrière une adresse « blob: ».
+          uri: `blob:rendered-${state.rendered}`,
           __uri: uri,
           __released: false,
           release() { image.__released = true; state.live -= 1; state.released += 1; },
@@ -146,6 +149,7 @@ jest.mock('expo-image-manipulator', () => {
     __reset() {
       state.calls.length = 0; state.decoded.length = 0; state.failing.clear(); state.sizes.clear();
       state.base64.clear(); state.failingCrops.clear(); state.live = 0; state.released = 0; state.crops = 0;
+      state.rendered = 0;
     },
   };
 });

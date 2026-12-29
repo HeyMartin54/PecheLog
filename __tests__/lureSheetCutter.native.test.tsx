@@ -29,6 +29,7 @@ const manipulator = jest.requireMock('expo-image-manipulator') as {
   __live: () => number;
   __setBase64: (uri: string, base64: string) => void;
   __failOn: (uri: string) => void;
+  __failCrop: (index: number) => void;
   __reset: () => void;
 };
 const fs = FileSystem as unknown as { deleteAsync: jest.Mock; __reset: () => void };
@@ -260,13 +261,156 @@ describe('découpe d\'une photo de plusieurs leurres', () => {
 
     expect(onImport).toHaveBeenCalledTimes(1);
     expect(manipulator.__calls.filter((c) => c.crop)).toHaveLength(3);
-    // Pendant l'import : l'avancement est affiché, et un appui sur la photo ne change rien.
     expect(allText()).toContain('lureImport.preparing');
     expect(onClose).not.toHaveBeenCalled();
 
     await act(async () => release({ failed: 0 }));
     await flush();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('pendant un import, rien d\'autre n\'agit : ni un appui sur la photo, ni « retour », ni une seconde demande', async () => {
+    let release: (value: { failed: number }) => void = () => undefined;
+    onImport.mockImplementation(() => new Promise((resolve) => (release = resolve)));
+    await show([{ uri: PHOTO_A }, { uri: PHOTO_B }]);
+    // « Passer », tel qu'il était à l'écran au moment d'appuyer sur « Importer » (même instant).
+    const skipAsShown = button('lureSheet.skip').props.onPress as () => Promise<void>;
+
+    await press('lureSheet.import');
+    await flush(100);
+    expect(allText()).toContain('lureImport.preparing');
+
+    // Un appui sur la photo : la couche est désactivée, et même appelée elle ne pose aucun cadre.
+    const layer = root().findAll((n) => typeof n.type !== 'string' && n.props.testID === 'lure-sheet-photo')[0];
+    expect(layer.props.disabled).toBe(true);
+    await tap(400, 580);
+    expect(frames()).toHaveLength(3);
+    // Bouton « retour » d'Android, et « Passer » (appuyé dans le même instant que « Importer ») : sans effet.
+    await act(async () => {
+      await root().findByType(Modal).props.onRequestClose();
+      await skipAsShown();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(allText()).toContain('lureImport.preparing');
+
+    await act(async () => release({ failed: 0 }));
+    await flush(900);
+    // L'import terminé, la photo suivante s'ouvre — une seule fois.
+    expect(onImport).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(frames()).toHaveLength(3);
+    expect(allText()).not.toContain('lureImport.preparing');
+  });
+
+  it('la liste de photos remplacée pendant un import : l\'import qui se termine ne ferme pas la nouvelle photo', async () => {
+    let release: (value: { failed: number }) => void = () => undefined;
+    onImport.mockImplementation(() => new Promise((resolve) => (release = resolve)));
+    await show([{ uri: PHOTO_A }]);
+    await press('lureSheet.import');
+    await flush(100);
+
+    await act(async () => {
+      renderer?.update(<LureSheetCutter photos={[{ uri: PHOTO_B }]} onImport={onImport} onClose={onClose} />);
+    });
+    await flush(900);
+    await act(async () => release({ failed: 0 }));
+    await flush();
+
+    // L'ancien import n'a ni fermé l'écran ni remis « en cours » la photo affichée maintenant.
+    expect(onClose).not.toHaveBeenCalled();
+    expect(frames()).toHaveLength(3);
+    expect(allText()).not.toContain('lureImport.preparing');
+    expect(allText()).toContain('lureSheet.import');
+  });
+
+  it('« Annuler » défait la dernière correction, une à une — y compris « Tout retirer »', async () => {
+    await show([{ uri: PHOTO_A }]);
+    const undo = () => root().findAll((n) => typeof n.type !== 'string' && n.props.testID === 'lure-sheet-undo')[0];
+    const pressUndo = async () => {
+      await act(async () => {
+        undo().props.onPress();
+      });
+    };
+    expect(undo().props.disabled).toBe(true); // rien à annuler
+
+    await press('lureSheet.tool.remove');
+    await tap(120, 110);
+    expect(frames()).toHaveLength(2);
+    await press('lureSheet.tool.add');
+    await tap(400, 580);
+    expect(frames()).toHaveLength(3);
+    await press('lureSheet.clear');
+    expect(frames()).toHaveLength(0);
+
+    await pressUndo();
+    expect(frames()).toHaveLength(3);
+    await pressUndo();
+    expect(frames()).toHaveLength(2);
+    await pressUndo();
+    expect(frames()).toHaveLength(3);
+    expect(undo().props.disabled).toBe(true);
+    // Un appui qui ne change rien (à côté de tout cadre, avec « Retirer ») ne crée pas d'étape à annuler.
+    await press('lureSheet.tool.remove');
+    await tap(400, 600);
+    expect(undo().props.disabled).toBe(true);
+  });
+
+  it('« Passer cette photo » après des corrections : confirmation ; « Annuler » garde la photo et ses cadres', async () => {
+    await show([{ uri: PHOTO_A }, { uri: PHOTO_B }]);
+    await tap(400, 580);
+    expect(frames()).toHaveLength(4);
+
+    confirm = false;
+    await press('lureSheet.skip');
+    expect(Alert.alert).toHaveBeenCalledTimes(1);
+    expect(frames()).toHaveLength(4);
+
+    confirm = true;
+    await press('lureSheet.skip');
+    await flush(900);
+    // La photo suivante, avec sa proposition.
+    expect(frames()).toHaveLength(3);
+    expect(onImport).not.toHaveBeenCalled();
+  });
+
+  it('si AUCUN leurre n\'a pu être découpé, ce n\'est pas un import : l\'écran reste ouvert avec les cadres', async () => {
+    await show([{ uri: PHOTO_A }, { uri: PHOTO_B }]);
+    await tap(400, 580);
+    [0, 1, 2, 3].forEach((n) => manipulator.__failCrop(n));
+
+    await press('lureSheet.import');
+    await flush(100);
+
+    expect(onImport).not.toHaveBeenCalled();
+    expect(Alert.alert).toHaveBeenCalledWith('common.error', 'lureSheet.cutError');
+    expect(onClose).not.toHaveBeenCalled();
+    // Toujours la première photo, avec la correction de l'utilisateur.
+    expect(frames()).toHaveLength(4);
+    expect(manipulator.__live()).toBe(0);
+  });
+
+  it('si aucune photo n\'a pu être mise à l\'abri (stockage plein), l\'écran reste ouvert aussi', async () => {
+    onImport.mockResolvedValue({ failed: 3 });
+    await show([{ uri: PHOTO_A }]);
+
+    await press('lureSheet.import');
+    await flush(100);
+
+    expect(Alert.alert).toHaveBeenCalledWith('common.error', 'lureSheet.cutError');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(frames()).toHaveLength(3);
+  });
+
+  it('la copie de la photo faite par le sélecteur est supprimée du cache quand on quitte la photo', async () => {
+    await show([{ uri: PHOTO_A }, { uri: PHOTO_B }]);
+    expect(fs.deleteAsync.mock.calls.map((call) => call[0])).not.toContain(PHOTO_A);
+
+    await press('lureSheet.skip');
+    await flush(900);
+
+    const deleted = fs.deleteAsync.mock.calls.map((call) => call[0]);
+    expect(deleted).toContain(PHOTO_A);
+    expect(deleted).not.toContain(PHOTO_B); // celle-ci est à l'écran
   });
 
   it('plusieurs photos : elles se découpent l\'une après l\'autre ; « Passer » n\'importe rien', async () => {

@@ -315,11 +315,11 @@ function thicknessOf(mask: Uint8Array, w: number, h: number): Uint16Array {
 
 // ─── 1. Ce qui n'est pas le sol ───────────────────────────────────────────────
 
-function notFloor(
+function* notFloor(
   rgba: ArrayLike<number>,
   w: number,
   h: number,
-): { mask: Uint8Array; edge: Float32Array; edgeLevel: number } {
+): Generator<void, { mask: Uint8Array; edge: Float32Array; edgeLevel: number }, void> {
   const n = w * h;
   const L = Math.max(w, h);
   const cell = Math.max(8, Math.round(L * S.cell));
@@ -340,6 +340,7 @@ function notFloor(
   const floorL = floorOf(luma, w, h, cell);
   const floorA = floorOf(ca, w, h, cell);
   const floorB = floorOf(cb, w, h, cell);
+  yield;
 
   const colour = new Float32Array(n);
   for (let i = 0; i < n; i += 1) {
@@ -368,6 +369,7 @@ function notFloor(
 
   const colourLevel = Math.max(S.colourMin, outlierLevel(colour, S.colourK));
   const edgeLevel = Math.max(S.edgeMin, outlierLevel(edge, S.edgeK));
+  yield;
 
   // Un contour flou est large de plusieurs pixels : on n'en garde que la crête (là où il
   // est le plus fort, en travers du contour). Sinon deux leurres posés à quelques
@@ -707,17 +709,16 @@ function objectsIn(
   return { boxes: kept.map((k) => k.rect), owner: owners };
 }
 
-/**
- * Analyse une photo de plusieurs leurres. `rgba` : 4 octets par pixel, lignes de
- * haut en bas (image réduite : voir `SHEET_SCAN_EDGE`).
- */
-export function scanLureSheet(rgba: ArrayLike<number>, width: number, height: number): SheetScan {
+/** L'analyse, étape par étape : chaque `yield` est un endroit où l'app peut reprendre la main. */
+function* scanInSteps(rgba: ArrayLike<number>, width: number, height: number): Generator<void, SheetScan, void> {
   if (!(width > 0 && height > 0) || rgba.length < width * height * 4) {
     throw new Error('image invalide');
   }
-  const { mask, edge, edgeLevel } = notFloor(rgba, width, height);
+  const { mask, edge, edgeLevel } = yield* notFloor(rgba, width, height);
+  yield;
   const thick = thicknessOf(mask, width, height);
   const { boxes, owner } = objectsIn(mask, thick, width, height);
+  yield;
 
   // Coût de traversée (voir SheetScan.cost) : le plus fort de « contour net » (1 à quatre
   // fois le seuil des contours) et de « partie fine » (1 pour un fil, 1/4 à trois pixels du bord).
@@ -731,6 +732,36 @@ export function scanLureSheet(rgba: ArrayLike<number>, width: number, height: nu
   return { width, height, mask, owner, cost, boxes };
 }
 
+/**
+ * Analyse une photo de plusieurs leurres. `rgba` : 4 octets par pixel, lignes de
+ * haut en bas (image réduite : voir `SHEET_SCAN_EDGE`).
+ */
+export function scanLureSheet(rgba: ArrayLike<number>, width: number, height: number): SheetScan {
+  const steps = scanInSteps(rgba, width, height);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/**
+ * La même analyse, qui rend la main entre ses étapes (`pause`) : sur un téléphone elle
+ * dure quelques secondes, pendant lesquelles l'écran doit continuer de répondre.
+ */
+export async function scanLureSheetGently(
+  rgba: ArrayLike<number>,
+  width: number,
+  height: number,
+  pause: () => Promise<void>,
+): Promise<SheetScan> {
+  const steps = scanInSteps(rgba, width, height);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    await pause();
+  }
+}
+
 // ─── Corrections de l'utilisateur ─────────────────────────────────────────────
 // Trois gestes, tous d'un simple appui :
 //   • toucher un leurre qui n'a pas de cadre — ou chacun des leurres d'un cadre qui
@@ -739,35 +770,59 @@ export function scanLureSheet(rgba: ArrayLike<number>, width: number, height: nu
 //   • retirer un cadre (plomb, émerillon, boîte) ;
 //   • réunir deux cadres posés sur le même leurre (palette et corps d'une cuillère
 //     tournante dont l'axe, trop fin, n'a pas été vu).
+//
+// RÈGLE : retirer ou réunir des cadres ne change JAMAIS les autres cadres. Ce qui
+// est retiré reste « à personne » : un cadre voisin ne s'étend pas dessus (sinon on
+// ne pourrait pas séparer un leurre du plomb qui le touche).
+
+/** Ce que devient un cadre proposé. */
+export type BoxState =
+  | 'kept' // gardé tel quel
+  | 'taken' // repris à la main : ce qu'il couvrait revient aux points touchés
+  | 'removed'; // retiré : ce qu'il couvrait ne revient à personne
+
+/** Un point touché. `off` : son cadre a été retiré — il garde ce qu'il couvrait, sans donner de cadre. */
+export type SheetTouch = SheetPoint & { off?: boolean };
 
 export type SheetSelection = {
-  /** Pour chaque cadre proposé (`scan.boxes`) : est-il gardé ? */
-  kept: boolean[];
-  /** Points touchés par l'utilisateur : un leurre chacun. */
-  points: SheetPoint[];
-  /** Cadres réunis par l'utilisateur : des rectangles fixes. */
-  joined: SheetRect[];
+  /** Pour chaque cadre proposé (`scan.boxes`). */
+  boxes: BoxState[];
+  /** Points touchés par l'utilisateur : un leurre chacun. Jamais renumérotés. */
+  points: SheetTouch[];
+  /** Cadres réunis par l'utilisateur : des rectangles fixes (`off` : retiré). Jamais renumérotés. */
+  joined: (SheetRect & { off?: boolean })[];
 };
 
 /**
  * Un cadre à afficher et à découper. `id` : « a3 » (proposition n° 3), « m0 » (point
- * touché n° 0), « j1 » (cadres réunis n° 1) — stable tant que ce cadre n'est pas retiré.
+ * touché n° 0), « j1 » (cadres réunis n° 1) — il ne change pas tant que le cadre existe.
  */
 export type SheetFrame = SheetRect & { id: string; manual: boolean };
 
+/** La proposition telle quelle. */
 export function startSelection(scan: SheetScan): SheetSelection {
-  return { kept: scan.boxes.map(() => true), points: [], joined: [] };
+  return { boxes: scan.boxes.map(() => 'kept'), points: [], joined: [] };
+}
+
+/** Plus aucun cadre : l'utilisateur touchera lui-même chaque leurre. */
+export function clearSelection(scan: SheetScan): SheetSelection {
+  return { boxes: scan.boxes.map(() => 'removed'), points: [], joined: [] };
+}
+
+/** L'utilisateur a-t-il changé quelque chose à la proposition ? */
+export function isCorrected(selection: SheetSelection): boolean {
+  return selection.points.length > 0 || selection.joined.length > 0 || selection.boxes.some((b) => b !== 'kept');
 }
 
 const longSide = (scan: SheetScan): number => Math.max(scan.width, scan.height);
 
-/** Ce pixel peut-il entrer dans le cadre d'un point touché ? (ni décor, ni déjà dans un cadre gardé) */
+/** Ce pixel peut-il entrer dans le cadre d'un point touché ? (ni décor, ni cadre gardé, ni cadre retiré) */
 function isFree(scan: SheetScan, selection: SheetSelection, i: number): boolean {
   if (!scan.mask[i]) return false;
   const o = scan.owner[i];
   if (o === 0) return true;
   if (o === SHEET_SCENERY) return false;
-  return !selection.kept[o - 1];
+  return selection.boxes[o - 1] === 'taken';
 }
 
 /** Pixel du masque le plus proche du point (dans le rayon), ou -1. */
@@ -803,18 +858,21 @@ function clampRect(scan: SheetScan, x0: number, y0: number, x1: number, y1: numb
 }
 
 /**
- * Cadres des points touchés, dans l'ordre des points.
+ * Partage ce qui est libre entre les points touchés. Rend, pour chaque point (dans
+ * l'ordre, retirés compris), son cadre ; et pour chaque pixel, le point qui le tient
+ * (`claimed` : n° du point + 1, 0 pour personne).
  *
  * Chaque point s'étend dans l'objet qu'il touche en commençant par ce qui se traverse
  * sans obstacle (l'intérieur uni), et ne franchit un contour net ou une partie fine
  * qu'en dernier. Deux points posés sur deux leurres qui se touchent se rejoignent donc
  * à leur limite — et non à mi-chemin des deux doigts.
  */
-function manualRects(scan: SheetScan, selection: SheetSelection): SheetRect[] {
+function shareAmongPoints(scan: SheetScan, selection: SheetSelection): { rects: SheetRect[]; claimed: Int16Array } {
   const { width: w, height: h, cost } = scan;
   const L = longSide(scan);
   const points = selection.points;
-  if (points.length === 0) return [];
+  const claimed = new Int16Array(w * h);
+  if (points.length === 0) return { rects: [], claimed };
 
   const sides = scan.boxes.map((b) => Math.max(b.width, b.height));
   const usual = sides.length >= 3 ? median(sides) : 0;
@@ -825,7 +883,6 @@ function manualRects(scan: SheetScan, selection: SheetSelection): SheetRect[] {
   const side = usual > 0 ? usual : S.defaultSide * L;
   const minSide = S.minManualSide * L;
 
-  const claimed = new Int16Array(w * h);
   const steps = new Uint16Array(w * h);
   const extent = points.map(() => ({ x0: w, y0: h, x1: -1, y1: -1 }));
   // Une file d'attente par coût : on vide toujours la moins coûteuse d'abord.
@@ -893,7 +950,7 @@ function manualRects(scan: SheetScan, selection: SheetSelection): SheetRect[] {
     }
   }
 
-  return points.map((point, index) => {
+  const rects = points.map((point, index) => {
     const e = extent[index];
     if (e.x1 < 0) {
       // Rien de visible sous le doigt (leurre peu contrasté) : un cadre de taille courante.
@@ -904,19 +961,20 @@ function manualRects(scan: SheetScan, selection: SheetSelection): SheetRect[] {
     const growY = Math.max(0, (minSide - (e.y1 - e.y0 + 1)) / 2);
     return clampRect(scan, e.x0 - growX, e.y0 - growY, e.x1 + growX, e.y1 + growY);
   });
+  return { rects, claimed };
 }
 
-/** Les cadres actuels : ceux de la proposition encore gardés, et ceux des points touchés. */
+/** Les cadres actuels : ceux de la proposition encore gardés, ceux des points touchés, les cadres réunis. */
 export function selectionFrames(scan: SheetScan, selection: SheetSelection): SheetFrame[] {
   const frames: SheetFrame[] = [];
   scan.boxes.forEach((box, index) => {
-    if (selection.kept[index]) frames.push({ ...box, id: `a${index}`, manual: false });
+    if (selection.boxes[index] === 'kept') frames.push({ ...box, id: `a${index}`, manual: false });
   });
-  manualRects(scan, selection).forEach((rect, index) => {
-    frames.push({ ...rect, id: `m${index}`, manual: true });
+  shareAmongPoints(scan, selection).rects.forEach((rect, index) => {
+    if (!selection.points[index].off) frames.push({ ...rect, id: `m${index}`, manual: true });
   });
-  selection.joined.forEach((rect, index) => {
-    frames.push({ ...rect, id: `j${index}`, manual: true });
+  selection.joined.forEach(({ x, y, width, height, off }, index) => {
+    if (!off) frames.push({ x, y, width, height, id: `j${index}`, manual: true });
   });
   return frames.sort((a, b) => a.y + a.height / 2 - (b.y + b.height / 2) || a.x - b.x);
 }
@@ -937,41 +995,63 @@ export function frameAt(scan: SheetScan, selection: SheetSelection, point: Sheet
   );
 }
 
-/** La sélection sans le cadre `id` (« a3 », « m0 », « j1 »). */
+/**
+ * La sélection sans le cadre `id` (« a3 », « m0 », « j1 »). Ce que le cadre couvrait
+ * ne revient à personne : les autres cadres ne bougent pas.
+ */
 function withoutFrame(selection: SheetSelection, id: string): SheetSelection {
   const index = Number(id.slice(1));
   switch (id[0]) {
     case 'm':
-      return { ...selection, points: selection.points.filter((_, i) => i !== index) };
+      return { ...selection, points: selection.points.map((p, i) => (i === index ? { ...p, off: true } : p)) };
     case 'j':
-      return { ...selection, joined: selection.joined.filter((_, i) => i !== index) };
+      return { ...selection, joined: selection.joined.map((r, i) => (i === index ? { ...r, off: true } : r)) };
     default: {
-      const kept = selection.kept.slice();
-      kept[index] = false;
-      return { ...selection, kept };
+      const boxes = selection.boxes.slice();
+      boxes[index] = 'removed';
+      return { ...selection, boxes };
     }
   }
 }
 
 /**
- * « Il y a un leurre ici. » Si le point tombe sur un objet déjà encadré par la
- * proposition, ce cadre est repris à la main : toucher chacun des leurres d'un
- * cadre qui en réunit plusieurs le partage entre eux.
+ * « Il y a un leurre ici. » Le cadre suit l'objet trouvé sous le doigt.
+ *  • Sur un objet encadré par la proposition (cadre gardé ou retiré) : ce cadre est
+ *    repris à la main — toucher chacun des leurres d'un cadre qui en réunit plusieurs
+ *    le partage entre eux.
+ *  • Sur ce que couvrait un point retiré : ce point laisse la place au nouveau.
  */
 export function addLureAt(scan: SheetScan, selection: SheetSelection, point: SheetPoint): SheetSelection {
   const L = longSide(scan);
   const same = S.touchSame * L;
-  if (selection.points.some((p) => Math.hypot(p.x - point.x, p.y - point.y) < same)) return selection;
   if (point.x < 0 || point.y < 0 || point.x >= scan.width || point.y >= scan.height) return selection;
+  const near = (p: SheetPoint) => Math.hypot(p.x - point.x, p.y - point.y) < same;
+  if (selection.points.some((p) => !p.off && near(p))) return selection; // deux appuis au même endroit
+  const fresh: SheetTouch = { x: point.x, y: point.y };
 
-  const kept = selection.kept.slice();
-  // Le doigt est-il posé sur un objet que la proposition a encadré ?
+  // Un point retiré, touché de nouveau au même endroit : il revient.
+  const again = selection.points.findIndex((p) => p.off && near(p));
+  if (again >= 0) {
+    return { ...selection, points: selection.points.map((p, i) => (i === again ? fresh : p)) };
+  }
+
+  // Qu'y a-t-il sous le doigt ?
   const under = nearestPixel(scan, point, Math.max(2, Math.round(S.touchOn * L)), (i) => scan.mask[i] === 1);
   if (under >= 0) {
     const o = scan.owner[under];
-    if (o > 0 && o !== SHEET_SCENERY && kept[o - 1]) kept[o - 1] = false;
+    if (o > 0 && o !== SHEET_SCENERY && selection.boxes[o - 1] !== 'taken') {
+      const boxes = selection.boxes.slice();
+      boxes[o - 1] = 'taken';
+      return { ...selection, boxes, points: [...selection.points, fresh] };
+    }
+    if (selection.points.some((p) => p.off)) {
+      const holder = shareAmongPoints(scan, selection).claimed[under] - 1;
+      if (holder >= 0 && selection.points[holder].off) {
+        return { ...selection, points: selection.points.map((p, i) => (i === holder ? fresh : p)) };
+      }
+    }
   }
-  return { ...selection, kept, points: [...selection.points, { x: point.x, y: point.y }] };
+  return { ...selection, points: [...selection.points, fresh] };
 }
 
 /** Retire le cadre touché (le plus petit, si plusieurs se recouvrent). Sans cadre sous le doigt : rien ne change. */
@@ -997,15 +1077,8 @@ export function joinFramesAt(
   const y0 = Math.min(a.y, b.y);
   const x1 = Math.max(a.x + a.width, b.x + b.width);
   const y1 = Math.max(a.y + a.height, b.y + b.height);
-  const union: SheetRect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-
-  // Retirer le premier renumérote les cadres de la même sorte qui le suivent
-  // (points touchés, cadres réunis) — pas ceux de la proposition.
-  const kind = b.id[0];
-  let index = Number(b.id.slice(1));
-  if (kind !== 'a' && kind === a.id[0] && index > Number(a.id.slice(1))) index -= 1;
-  const next = withoutFrame(withoutFrame(selection, a.id), `${kind}${index}`);
-  return { ...next, joined: [...next.joined, union] };
+  const next = withoutFrame(withoutFrame(selection, a.id), b.id);
+  return { ...next, joined: [...next.joined, { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }] };
 }
 
 // ─── Découpe ──────────────────────────────────────────────────────────────────

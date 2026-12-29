@@ -8,15 +8,20 @@
 import {
   SHEET_SCENERY,
   addLureAt,
+  clearSelection,
   cropRectFor,
   frameAt as frameUnder,
+  isCorrected,
   joinFramesAt,
   removeFrameAt,
   scanLureSheet,
+  scanLureSheetGently,
   selectionFrames,
   startSelection,
+  type SheetFrame,
   type SheetRect,
   type SheetScan,
+  type SheetSelection,
 } from '@/lib/lureSheet';
 import {
   BLACK,
@@ -184,6 +189,22 @@ describe('photo de plusieurs leurres : proposition', () => {
     expect(() => scanLureSheet(new Uint8Array(10), 4, 4)).toThrow();
   });
 
+  it('l\'analyse « en douceur » rend la main plusieurs fois et donne exactement le même résultat', async () => {
+    const scene = spacedScene();
+    let pauses = 0;
+
+    const gentle = await scanLureSheetGently(scene.data, scene.width, scene.height, async () => {
+      pauses += 1;
+    });
+
+    expect(pauses).toBeGreaterThanOrEqual(3);
+    const direct = scan(scene);
+    expect(gentle.boxes).toEqual(direct.boxes);
+    expect(Array.from(gentle.owner)).toEqual(Array.from(direct.owner));
+    expect(Array.from(gentle.cost)).toEqual(Array.from(direct.cost));
+    await expect(scanLureSheetGently(new Uint8Array(10), 4, 4, async () => undefined)).rejects.toThrow();
+  });
+
   it('la proposition ne dépend pas de la taille de l\'image analysée', () => {
     // La même scène, dessinée deux fois plus petite.
     const small = floorScene(W / 2, H / 2);
@@ -319,8 +340,8 @@ describe('photo de plusieurs leurres : corrections de l\'utilisateur', () => {
 
     const removed = removeFrameAt(result, added, { x: 240, y: 590 });
 
-    expect(removed.points).toEqual([]);
     expect(selectionFrames(result, removed)).toHaveLength(SPACED.length);
+    expect(selectionFrames(result, removed).some((f) => f.manual)).toBe(false);
   });
 
   it('réunir : deux cadres posés sur le même leurre n\'en font plus qu\'un', () => {
@@ -364,9 +385,137 @@ describe('photo de plusieurs leurres : corrections de l\'utilisateur', () => {
       expect(frames).toHaveLength(SPACED.length + 2);
       // Le troisième cadre ajouté n'a pas bougé.
       expect(frames.some((f) => contains(f, 430, 600))).toBe(true);
-      expect(joined.points).toEqual([{ x: 430, y: 600 }]);
+      expect(joined.points.filter((p) => !p.off)).toEqual([{ x: 430, y: 600 }]);
       expect(joined.joined).toHaveLength(1);
     }
+  });
+
+  describe('RÈGLE : retirer ou réunir des cadres ne change jamais les autres', () => {
+    const rectOf = ({ x, y, width, height }: SheetRect) => ({ x, y, width, height });
+    const byId = (frames: SheetFrame[]) => new Map(frames.map((f) => [f.id, rectOf(f)]));
+
+    it('un leurre et le plomb qui le touche : séparés d\'un appui chacun, puis le plomb retiré — le cadre du leurre ne le reprend pas', () => {
+      const result = scan(touchingScene());
+      let selection = startSelection(result);
+      selection = addLureAt(result, selection, { x: 195, y: 290 });
+      selection = addLureAt(result, selection, { x: 250, y: 330 });
+      const before = selectionFrames(result, selection).filter((f) => f.manual).sort((a, b) => a.x - b.x);
+      expect(before).toHaveLength(2);
+
+      // Retirer le second (celui de droite).
+      selection = removeFrameAt(result, selection, { x: 256, y: 330 });
+
+      const after = selectionFrames(result, selection).filter((f) => f.manual);
+      expect(after).toHaveLength(1);
+      expect(rectOf(after[0])).toEqual(rectOf(before[0]));
+    });
+
+    it('retirer un cadre PROPOSÉ ne fait pas grossir le cadre posé à la main juste à côté', () => {
+      const scene = floorScene(W, H);
+      ellipse(scene, 200, 250, 60, 22, GOLD);
+      ellipse(scene, 200, 340, 60, 22, RED);
+      rectangle(scene, 196, 270, 204, 320, BLUE); // les deux se touchent par un passage étroit
+      const result = scan(scene);
+      expect(result.boxes).toHaveLength(2);
+      // Le premier est repris à la main (un appui dessus)…
+      let selection = addLureAt(result, startSelection(result), { x: 200, y: 250 });
+      const manual = selectionFrames(result, selection).find((f) => f.manual) as SheetFrame;
+
+      // …puis le second, proposé, est retiré.
+      selection = removeFrameAt(result, selection, { x: 200, y: 345 });
+
+      const frames = selectionFrames(result, selection);
+      expect(frames).toHaveLength(1);
+      expect(rectOf(frames[0])).toEqual(rectOf(manual));
+    });
+
+    it('ce qui a été retiré revient d\'un appui : un cadre proposé, comme un cadre posé à la main', () => {
+      const result = scan(spacedScene());
+      const original = frameUnder(result, startSelection(result), { x: 120, y: 100 }) as SheetFrame;
+
+      // Cadre proposé retiré, puis le leurre touché de nouveau (ailleurs que la première fois).
+      let selection = removeFrameAt(result, startSelection(result), { x: 120, y: 100 });
+      selection = addLureAt(result, selection, { x: 150, y: 104 });
+      const back = frameUnder(result, selection, { x: 120, y: 100 }) as SheetFrame;
+      expect(back.manual).toBe(true);
+      expect(Math.abs(back.width - original.width)).toBeLessThanOrEqual(4);
+
+      // Ce cadre, posé à la main, retiré à son tour, puis le leurre touché à un autre endroit encore.
+      selection = removeFrameAt(result, selection, { x: 120, y: 100 });
+      expect(frameUnder(result, selection, { x: 120, y: 100 })).toBeNull();
+      selection = addLureAt(result, selection, { x: 95, y: 98 });
+      const again = selectionFrames(result, selection).filter((f) => contains(f, 120, 100));
+      // Un seul cadre, sur le leurre entier — pas une moitié disputée au point retiré.
+      expect(again).toHaveLength(1);
+      expect(Math.abs(again[0].width - original.width)).toBeLessThanOrEqual(4);
+    });
+
+    it('« tout retirer », puis toucher un leurre : son cadre, et seulement le sien', () => {
+      const result = scan(spacedScene());
+      const cleared = clearSelection(result);
+      expect(selectionFrames(result, cleared)).toEqual([]);
+      expect(isCorrected(cleared)).toBe(true);
+      expect(isCorrected(startSelection(result))).toBe(false);
+
+      const frames = selectionFrames(result, addLureAt(result, cleared, { x: 330, y: 110 }));
+
+      expect(frames).toHaveLength(1);
+      expect(contains(frames[0], 330, 110)).toBe(true);
+      expect(frames[0].width).toBeLessThan(2 * 55 + 14);
+    });
+
+    it('au fil de centaines de corrections au hasard, un cadre retiré ou réuni ne modifie aucun autre cadre', () => {
+      // Une scène chargée : leurres espacés, deux qui se touchent, deux reliés par un passage.
+      const scene = spacedScene();
+      ellipse(scene, 60, 560, 22, 40, RED);
+      ellipse(scene, 96, 566, 18, 34, GOLD);
+      ellipse(scene, 400, 560, 40, 14, BLUE);
+      ellipse(scene, 400, 600, 40, 14, GREEN);
+      rectangle(scene, 397, 572, 403, 588, RED);
+      const result = scan(scene);
+
+      // Suite pseudo-aléatoire reproductible.
+      let seed = 12345;
+      const random = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+      const anywhere = () => ({ x: random() * W, y: random() * H });
+      const onFrame = (selection: SheetSelection) => {
+        const frames = selectionFrames(result, selection);
+        if (frames.length === 0) return anywhere();
+        const f = frames[Math.floor(random() * frames.length)];
+        return { x: f.x + f.width / 2, y: f.y + f.height / 2 };
+      };
+
+      let selection = startSelection(result);
+      let checked = 0;
+      for (let step = 0; step < 300; step += 1) {
+        const before = byId(selectionFrames(result, selection));
+        const dice = random();
+        let next: SheetSelection;
+        if (dice < 0.45) {
+          next = addLureAt(result, selection, random() < 0.6 ? onFrame(selection) : anywhere());
+        } else if (dice < 0.8) {
+          next = removeFrameAt(result, selection, onFrame(selection));
+        } else {
+          next = joinFramesAt(result, selection, onFrame(selection), onFrame(selection));
+        }
+        if (dice >= 0.45 && next !== selection) {
+          // Retrait ou réunion : tout cadre encore là est resté le même.
+          const after = byId(selectionFrames(result, next));
+          for (const [id, rect] of after) {
+            if (before.has(id)) expect(rect).toEqual(before.get(id));
+          }
+          checked += 1;
+        }
+        // Les identifiants restent uniques, quoi qu'il arrive.
+        const ids = selectionFrames(result, next).map((f) => f.id);
+        expect(new Set(ids).size).toBe(ids.length);
+        selection = next;
+      }
+      expect(checked).toBeGreaterThan(40);
+    });
   });
 
   it('un leurre posé SUR le ruban à mesurer : le toucher ne ramasse pas le ruban', () => {

@@ -577,11 +577,22 @@ découper photo d'origine, à sa pleine définition ─▶ un fichier par cadre 
 - **Corrections, toutes d'un appui** : toucher un leurre sans cadre — ou CHACUN des leurres d'un cadre qui en
   réunit plusieurs : le groupe est partagé entre les points touchés, le long de leurs limites (contour net, partie
   fine), pas à mi-chemin des doigts ; retirer un cadre ; réunir deux cadres posés sur le même leurre.
-  `SheetSelection` est immuable (« Recommencer » rend la proposition).
+- **Retirer ou réunir des cadres ne change JAMAIS les autres cadres** : ce qui est retiré reste « à personne »
+  (cadre proposé `removed`, point touché `off`) — sinon le cadre voisin s'étendrait dessus, et l'on ne pourrait pas
+  séparer un leurre du plomb qui le touche. Un leurre retiré revient en le touchant. Un test le vérifie sur des
+  centaines de corrections au hasard.
+- **Les corrections sont le travail de l'utilisateur** : `SheetSelection` est immuable, chaque correction
+  s'annule (bouton « Annuler », y compris « Recommencer » et « Tout retirer ») ; quitter une photo corrigée
+  (fermer, « Passer ») demande confirmation ; si rien n'a pu être découpé ou mis à l'abri, l'écran reste ouvert.
 - **La photo d'origine n'est jamais envoyée** : chaque cadre est découpé dans l'original (marge de 14 %), puis
   passe par `addPhotos` → `prepareLurePhoto` comme toute photo de leurre.
-- **Mémoire** : l'original est décodé UNE fois par étape (ouverture, puis découpe) et libéré aussitôt ; sur le
-  téléphone, les découpes partent de l'image déjà décodée (`ImageManipulator.manipulate(image)`).
+- **Mémoire** : le fichier est décodé UNE fois par étape (ouverture, puis découpe) et libéré aussitôt ; sur le
+  téléphone, les découpes partent de l'image déjà décodée (`ImageManipulator.manipulate(image)`). Une photo de
+  plus de 4096 px (`WORK_EDGE`) est d'abord réduite. Sur iOS, l'outil redessine l'image entière à chaque
+  opération (deux fois la photo en mémoire) ; dans un navigateur, `release()` ne rend rien : `free()`
+  (`lib/lurePhoto.ts`) rend lui-même l'adresse « blob: » de chaque image rendue.
+- **L'écran répond pendant l'analyse** : `scanLureSheetGently` rend la main entre ses étapes (quelques secondes
+  de calcul sur un téléphone).
 - **Aucun accès natif aux pixels dans Expo** : l'outil d'image rend une petite image JPEG en base64, décodée en
   JavaScript (`jpeg-js`, sans `Buffer` : `useTArray`). Ne pas grossir l'image d'analyse sans mesurer sur un
   téléphone (le moteur Hermes est bien plus lent que Node sur ces boucles).
