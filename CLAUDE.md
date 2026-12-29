@@ -770,6 +770,9 @@ les scripts — en respectant ces règles, quel que soit l'outil :
 |--------|-------------------------|
 | `supabase/lure_catalog_migration.sql` (leurres, Phase 1) | ✅ **appliqué et vérifié** le 22 décembre 2026 ; compte Google du propriétaire ajouté à `app_admins` |
 | `supabase/lure_media_bucket.sql` (bucket public des photos de leurres) | ✅ **appliqué et vérifié** le 22 décembre 2026 (`catch-media` inchangé, toujours privé) |
+| `supabase/lure_images_migration.sql` (leurres, Phase 2 : photos importées, analyses) | ✅ **appliqué et vérifié** le 29 décembre 2026 (version du commit `308dd9b`) |
+| Fonction serveur `lure-vision` (`supabase/functions/lure-vision/`) | ✅ **déployée** le 29 décembre 2026 — version 1, sans vérification du jeton par la passerelle. À redéployer après toute modification de ses trois fichiers |
+| Secret `ANTHROPIC_API_KEY` (clé de l'IA, pour `lure-vision`) | ❌ **pas encore saisi** — à faire par le propriétaire dans Supabase › Edge Functions › Secrets. D'ici là la fonction répond `503 ai_not_configured` et l'import de photos fonctionne sans proposition |
 | Zones de partage — `shared_zones`, `zone_shares`, RPC (SQL dans DATABASE.md) | ❌ **absent du projet réel**, et pas encore de script versionné dans `supabase/` : la fonctionnalité « Zones » ne peut pas fonctionner tant que ce n'est pas fait |
 
 ### Accès et méthode (en place depuis le 22 décembre 2026)
@@ -794,11 +797,30 @@ les scripts — en respectant ces règles, quel que soit l'outil :
   `api.expo.dev`, compte de service du compte `nitram54`). Commande, variables et historique des compilations :
   `HANDOFF.md`, section « Compiler l'APK Android (EAS) ». **Jamais de compilation sans l'accord de l'utilisateur**
   (quota mensuel).
+- **Déployer une fonction serveur** : `POST https://api.supabase.com/v1/projects/qgkwbjnqzhcesxtucrvt/functions/deploy?slug=<nom>`,
+  en `multipart/form-data` — un champ `metadata` (JSON : `entrypoint_path`, `verify_jwt`, `name`) et un champ `file`
+  par fichier source, nommé par son chemin dans le dépôt (`supabase/functions/<nom>/index.ts`…). C'est ce que fait
+  `supabase functions deploy --use-api`. Vérifier ensuite : `GET …/functions` (état `ACTIVE`, `verify_jwt`), puis un
+  appel sans jeton à `https://qgkwbjnqzhcesxtucrvt.supabase.co/functions/v1/<nom>`. `GET …/secrets` ne rend que
+  les NOMS des secrets — ne jamais appeler `…/api-keys`, dont la réponse contient des clés.
 - Vérification de bout en bout : l'adresse de l'API du projet (`qgkwbjnqzhcesxtucrvt.supabase.co`) est ouverte sur
   l'environnement « PecheLog ». Avec la clé publique de `lib/supabase.ts`, un appel **anonyme** à une fonction
   réservée répond `42501` (elle est connue de l'API et refusée) ; une fonction absente du cache de l'API répond
   `PGRST202`. Une adresse `…/storage/v1/object/public/<bucket>/…` répond « Object not found » pour un bucket
   public et « Bucket not found » pour un bucket privé.
+
+### Relevé du projet réel — Phase 2 (29 décembre 2026)
+
+- Essai à blanc du script (transaction annulée, règles jouées comme le compte ordinaire, l'administrateur et un
+  visiteur anonyme) réussi ; rien n'est resté. Puis application : tables `lure_images` et `lure_ai_usage` (RLS
+  actif, 0 ligne), une règle de lecture sur `lure_images`, cinq fonctions SECURITY DEFINER au `search_path` vide,
+  refusées à `anon` et à `PUBLIC`. `authenticated` : lecture seule sur `lure_images`, rien sur `lure_ai_usage`.
+- Inchangé : 33 prises, 2 voyages, 6 leurres en boîte (aucun lié), catalogue vide, 2 comptes, 1 administrateur ;
+  `catch-media` toujours privé. Aucun fichier dans `lure-media` : rien n'a encore été envoyé depuis un téléphone.
+- De l'extérieur, en visiteur anonyme : les cinq fonctions et les deux tables répondent `42501`.
+- `lure-vision` : sans jeton → `401 not_authenticated` ; avec la seule clé publique → `503 ai_not_configured`
+  (pas de clé d'IA) ; demande mal formée → `400`. ⚠️ **Pas encore vérifié sur le projet réel** : un appel avec la
+  session d'un vrai compte (réservation, lecture de la photo, IA) — il faut la clé de l'IA et une photo envoyée.
 
 ### Relevé du projet réel (22 décembre 2026)
 

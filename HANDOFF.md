@@ -24,6 +24,7 @@ en rafale dans l'app.
 | Scénario navigateur du catalogue (Phase 1) et scénario hors-ligne du dépôt (`e2e/`) | 158 sur 158 et 25 sur 25 : rien n'a régressé |
 | Bundles web et Android | compilés |
 | Essai à blanc du script sur le projet Supabase réel (transaction annulée, règles jouées comme de vrais comptes) | réussi ; rien n'est resté (vérifié en lecture seule) |
+| Application sur le projet réel (29 décembre 2026) : script, puis fonction `lure-vision` | vérifiée en lecture seule et de l'extérieur — détail dans `CLAUDE.md`, « Relevé du projet réel — Phase 2 » |
 
 Le banc d'essai local (PostgreSQL, PostgREST, Deno, doublure du service d'IA, scénarios Playwright) n'est **pas**
 dans le dépôt, comme pour la Phase 1 : il vivait dans le dossier de travail de la session.
@@ -51,8 +52,8 @@ couverts par un test avant l'application :
   l'IA répond « plusieurs leurres » et ne propose rien : il faudra alors découper les photos (à concevoir).
 
 **Pour essayer sur le téléphone**, dans l'ordre :
-1. côté serveur : script `supabase/lure_images_migration.sql` et fonction `lure-vision` — leur état est dans le
-   tableau de `CLAUDE.md`, « 🛠 Appliquer un changement sur Supabase » ;
+1. côté serveur : script `supabase/lure_images_migration.sql` et fonction `lure-vision` — **faits le 29 décembre
+   2026** (état tenu à jour dans `CLAUDE.md`, « 🛠 Appliquer un changement sur Supabase ») ;
 2. la clé d'API de l'IA, créée par l'utilisateur et saisie par lui dans Supabase (Edge Functions › Secrets, nom
    `ANTHROPIC_API_KEY`). Sans elle l'import fonctionne, sans proposition ;
 3. une **nouvelle compilation** de l'APK (nouveau module natif `expo-image-manipulator`) — avec l'accord de l'utilisateur ;
