@@ -94,6 +94,16 @@ describe('lure-vision : schéma demandé au modèle', () => {
       expect(LURE_VISION_INSTRUCTIONS).toContain(field);
     }
   });
+
+  it('les consignes couvrent la photo DÉCOUPÉE dans une photo de plusieurs leurres', () => {
+    // L'app découpe ces photos : des morceaux de leurres voisins dépassent souvent sur les
+    // bords. Sans cette consigne, le modèle répondrait « plusieurs leurres » — et aucune
+    // proposition — pour la plupart d'entre elles.
+    expect(LURE_VISION_INSTRUCTIONS).toMatch(/cadrée sur UN leurre/);
+    expect(LURE_VISION_INSTRUCTIONS).toMatch(/dépasser sur les bords/);
+    expect(LURE_VISION_INSTRUCTIONS).toMatch(/Décris le leurre du centre/);
+    expect(properties.lure_count.description).toMatch(/dépassent sur les bords/);
+  });
 });
 
 describe('lure-vision : vérification de la réponse du modèle', () => {

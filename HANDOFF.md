@@ -5,6 +5,45 @@
 > catalogue de leurres dans `claude/youthful-lovelace-nv8sy5`, puis fusionné dans la branche par défaut (`master`)
 > par la PR nº 4, le 23 décembre 2026, à la demande de l'utilisateur après son essai de l'APK `f4a2708a` sur téléphone.
 
+## ✂️ Leurres, Phase 2 — photos de PLUSIEURS leurres (29 décembre 2026)
+
+L'utilisateur a montré dix de ses photos : chacune porte de 8 à 50 leurres, posés sur un sol peint, avec un ruban
+à mesurer, des plombs, des émerillons, des boîtes, des emballages, des ombres et le reflet d'une lampe. L'hypothèse
+« une photo = un leurre » ne tenait donc pas. Réponse : une **découpe sur l'appareil** (sans réseau, sans IA) avant
+le chemin habituel. Décrite dans `CLAUDE.md` (« Photo de plusieurs leurres : la découpe »).
+
+**Ce qui a été vérifié, et comment** (rien sur un appareil) :
+
+| Vérification | Résultat |
+|---|---|
+| `npm test` | 685 tests réussis (35 fichiers) — dont 24 sur l'analyse, 15 sur la lecture de l'image et la découpe, 17 sur l'écran |
+| Chaque protection cassée exprès, une à la fois (13) | toutes relevées par un test (deux tests trop faibles ont été renforcés) |
+| `npx tsc --noEmit` | seule l'erreur antérieure d'`ExternalLink.tsx` |
+| L'analyse de l'app sur les dix photos de l'utilisateur (hors dépôt), résultat regardé photo par photo | tous les leurres encadrés un par un quand ils sont espacés (3 photos sur 3) ; environ 85 % sur l'ensemble — comptage à l'œil, pas un banc d'essai. Les leurres qui se touchent partagent un cadre ; cadres en trop : plombs, emballages |
+| Scénario navigateur de la découpe, avec deux vraies photos (vrai écran, photos réellement stockées) | 28 contrôles : cadres proposés, retirer, toucher chaque leurre d'un cadre commun, réunir, agrandir, « Recommencer », import ; 34 photos de leurres stockées, en JPEG, sans données de l'appareil |
+| Scénario navigateur de l'import photo par photo, du catalogue (Phase 1) et scénario hors-ligne du dépôt | 112, 158 et 25 : rien n'a régressé |
+| Fonction `lure-vision` sous Deno (consignes modifiées) contre une doublure du service d'IA | 38 contrôles |
+| Bundles web et Android | compilés |
+
+**Ce qui n'a PAS été vérifié** :
+- sur un téléphone : le temps de « Recherche des leurres… » (l'analyse tourne en JavaScript ; ~0,1 s ici sous Node,
+  sans doute quelques secondes sur le téléphone), la position des appuis sur la photo, la mémoire avec une photo
+  de 12 Mpx ou plus, l'orientation des photos prises en portrait ;
+- la réaction de l'IA aux photos découpées (morceaux de leurres voisins sur les bords) : ses consignes le
+  prévoient, mais aucun appel réel n'a été fait (pas de clé) ;
+- d'autres surfaces que ce sol gris uni : les réglages ont été ajustés sur ces dix photos, et vérifiés sur des
+  scènes dessinées (sol clair, sol à gros grain). Sur une surface à motif, la proposition sera mauvaise — tout
+  reste faisable à la main (« Tout retirer », puis toucher chaque leurre).
+
+**Conseil à donner à l'utilisateur** pour de prochaines photos : une surface unie, un doigt d'écart entre deux
+leurres, aucun qui en chevauche un autre.
+
+**Décisions laissées à l'utilisateur** (non faites) :
+- un leurre sans marque lisible arrive avec un « Modèle » vide, à saisir à la main. L'app pourrait proposer un nom
+  descriptif (« Cuillère ondulante rouge et blanc ») pour enregistrer d'un appui — au prix de fiches génériques
+  dans le catalogue commun ;
+- la grosseur : le ruban à mesurer est sur chaque photo ; l'app pourrait en tirer la longueur de chaque leurre.
+
 ## 🪝 Leurres, Phase 2 — « Leurres par photo » (28 décembre 2026)
 
 Branche `claude/youthful-lovelace-nv8sy5`, repartie de `master` (`1a5b7b5`) après la fusion de la PR nº 4.
@@ -48,8 +87,8 @@ couverts par un test avant l'application :
   de leurres et le coût réel par photo sont des estimations ;
 - sur un téléphone : la sélection multiple dans la galerie, la préparation des photos (`expo-image-manipulator`,
   orientation des photos prises en portrait, mémoire sur un lot de 40), l'envoi natif d'un lot ;
-- l'hypothèse « une photo = un leurre » avec les photos de l'utilisateur. Si ses photos montrent plusieurs leurres,
-  l'IA répond « plusieurs leurres » et ne propose rien : il faudra alors découper les photos (à concevoir).
+- ~~l'hypothèse « une photo = un leurre »~~ : infirmée le 29 décembre 2026 par les photos de l'utilisateur — voir
+  la section « photos de PLUSIEURS leurres » ci-dessus.
 
 **Pour essayer sur le téléphone**, dans l'ordre :
 1. côté serveur : script `supabase/lure_images_migration.sql` et fonction `lure-vision` — **faits le 29 décembre
@@ -57,7 +96,7 @@ couverts par un test avant l'application :
 2. la clé d'API de l'IA, créée par l'utilisateur et saisie par lui dans Supabase (Edge Functions › Secrets, nom
    `ANTHROPIC_API_KEY`). Sans elle l'import fonctionne, sans proposition ;
 3. une **nouvelle compilation** de l'APK (nouveau module natif `expo-image-manipulator`) — avec l'accord de l'utilisateur ;
-4. Réglages › Mes leurres › « Ajouter par photos ».
+4. Réglages › Mes leurres › « Ajouter par photos » — pour ses photos de groupe : « Photos de plusieurs leurres ».
 
 **Limites connues**
 - Une photo écartée reste dans le bucket (aucune suppression depuis l'app) ; elle n'est plus listée nulle part.

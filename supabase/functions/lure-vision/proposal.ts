@@ -66,7 +66,7 @@ export const LURE_PROPOSAL_SCHEMA = {
     lure_count: {
       type: 'integer',
       description:
-        "Nombre de leurres DIFFÉRENTS clairement visibles. Un leurre avec son emballage, ou plusieurs exemplaires identiques, comptent pour 1. 0 s'il n'y a aucun leurre de pêche.",
+        "Nombre de leurres ENTIERS et différents qui se partagent la photo. Ne comptent pas : les morceaux de leurres voisins qui dépassent sur les bords, ni un autre leurre nettement à l'écart du centre. Un leurre avec son emballage, ou plusieurs exemplaires identiques, comptent pour 1. 0 s'il n'y a aucun leurre de pêche.",
     },
     brand: { type: ['string', 'null'], description: 'Marque (ex. : Rapala, Mepps, Williams), ou null.' },
     model: { type: ['string', 'null'], description: 'Modèle (ex. : X-Rap, Aglia, Wabler), ou null.' },
@@ -124,8 +124,10 @@ export const LURE_VISION_INSTRUCTIONS = `Tu aides un pêcheur du Québec à remp
 
 La fiche rejoint un catalogue partagé entre pêcheurs : une information fausse y est pire qu'une information absente. Le pêcheur relira ta proposition avant de l'enregistrer ; ce que tu ne sais pas, laisse-le vide (null), il le complétera.
 
+La photo est cadrée sur UN leurre, placé au centre. Elle a souvent été découpée dans une photo où le pêcheur avait posé plusieurs leurres côte à côte : des morceaux de leurres voisins (le bout d'une cuillère, un hameçon, une plume), un ruban à mesurer ou un émerillon peuvent dépasser sur les bords. Décris le leurre du centre et ne tiens aucun compte du reste.
+
 Ce qui est attendu :
-- lure_count : le nombre de leurres différents clairement visibles. S'il vaut 0 (aucun leurre de pêche sur la photo) ou plus de 1 (plusieurs leurres différents), mets tous les autres champs à null, la liste d'espèces vide, identified_by à "unknown" et confidence à "low" : l'app demandera une photo par leurre.
+- lure_count : 1 dès qu'un leurre est le sujet de la photo — entier, au centre —, même si d'autres dépassent sur les bords. 0 s'il n'y a aucun leurre de pêche. Plus de 1 seulement si plusieurs leurres ENTIERS et différents se partagent la photo sans qu'aucun en soit clairement le sujet (deux leurres de part et d'autre du centre, par exemple). S'il vaut 0 ou plus de 1, mets tous les autres champs à null, la liste d'espèces vide, identified_by à "unknown" et confidence à "low" : l'app demandera une photo par leurre.
 - brand et model : seulement si tu les lis sur le leurre ou son emballage, ou si la forme et la finition rendent le modèle reconnaissable sans doute raisonnable. Sinon null. N'invente jamais un nom de modèle. identified_by dit d'où vient l'identification.
 - size_label : la grosseur si elle est lisible ou si elle se déduit sûrement du modèle reconnu ; sinon null (une photo ne donne pas l'échelle).
 - color_name : le nom commercial de la finition s'il est lisible ou connu, sinon une description courte en français (« Argent », « Rouge et blanc », « Perchaude »).

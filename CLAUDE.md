@@ -355,7 +355,7 @@ Le cas à ne jamais oublier est le **signal faible** : le téléphone se dit con
 - **Retour Android sur l'accueil** : l'écran de login est sous les onglets ; l'accueil intercepte « retour » pour quitter l'app.
 
 ### Tests
-- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, import de photos de leurres et fonction serveur `lure-vision`, unités, météo d'une prise, GPS, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écrans natifs (carte, formulaire de prise, détail d'une prise, prise rapide, import de photos de leurres). La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
+- `npm test` — tests Jest (`__tests__/`) : file, synchronisation, moteur, magasin et cache des prises, voyages, leurres et leurs photos, import de photos de leurres, découpe d'une photo de plusieurs leurres et fonction serveur `lure-vision`, unités, météo d'une prise, GPS, calculs de la carte et des statistiques, client Supabase, envoi natif des photos, écrans natifs (carte, formulaire de prise, détail d'une prise, prise rapide, import de photos de leurres, découpe). La suite tourne dans le fuseau du Québec (`jest.globalSetup.js`) ; le faux serveur (`__tests__/helpers/fakeSupabase.ts`) refuse les doublons et les colonnes inconnues comme le vrai.
 - `e2e/` — scénario navigateur contre un faux serveur Supabase : en ligne → serveur injoignable → redémarrage → retour du réseau (voir l'en-tête de `e2e/offline-scenario.mjs`).
 
 ### Non implémenté ❌
@@ -508,11 +508,14 @@ Cuillère tournante, Cuillère ondulante, Poisson nageur, Surface, Jig, Leurre s
 ### Phase 2 — « Leurres par photo » : import en lot + proposition de l'IA ✅
 
 **Principe** — le pêcheur a déjà des photos de ses leurres (ou les prend) : il en choisit plusieurs d'un coup,
-chacune devient une **fiche à vérifier** pré-remplie par l'IA, et il confirme. **Une photo = un leurre.**
+chacune devient une **fiche à vérifier** pré-remplie par l'IA, et il confirme. **Une photo = un leurre** : une
+photo qui en montre plusieurs est d'abord **découpée sur l'appareil** (voir « Photo de plusieurs leurres » plus bas).
 **L'IA propose, l'utilisateur dispose** : rien n'est publié sans relecture, et une valeur que l'IA ne connaît pas
 reste vide plutôt qu'inventée.
 
 ```
+photo de groupe ─▶ lib/lureSheet.ts (un cadre par leurre, corrigé à l'écran) ─▶ une photo par leurre ─┐
+photo choisie ◀───────────────────────────────────────────────────────────────────────────────────────┘
 photo choisie ─▶ lib/lurePhoto.ts (1024 px, JPEG, sans données de l'appareil)
               ─▶ lib/lureIntake.ts (file locale, copie à l'abri) ─▶ bucket lure-media ─▶ create_lure_draft
 brouillon     ─▶ fonction serveur lure-vision ─▶ begin_lure_analysis ─▶ IA ─▶ save_lure_analysis
@@ -520,7 +523,8 @@ vérification  ─▶ LureFormModal (mode « review ») ─▶ publish_lure_from
 ```
 
 **Flux utilisateur** (Réglages › Mes leurres › « 📷 Ajouter par photos », écran `lure-import`)
-1. « Choisir des photos » (sélection multiple, 40 par sélection) ou « Prendre une photo ».
+1. « Photos d'un seul leurre » (sélection multiple, 40 par sélection), « Photos de plusieurs leurres » (10 par
+   sélection ; chacune passe par l'écran de découpe) ou « Prendre une photo ».
 2. **En attente d'envoi** : la photo est visible tout de suite, avec ou sans réseau.
 3. **À vérifier** : la ligne dit toujours où en est la photo — nom proposé et caractéristiques, « Analyse en cours… »,
    « Plusieurs leurres sur la photo », « Analyse impossible pour l'instant » (+ « Réessayer »), « Sans proposition de l'IA ».
@@ -554,6 +558,42 @@ vérification  ─▶ LureFormModal (mode « review ») ─▶ publish_lure_from
   pas tant que les champs ne sont pas ceux de cette photo, puis pendant 0,7 s (`NEXT_PHOTO_SETTLE_MS`) — un appui
   en trop sur « Sauvegarder » ne publie pas la suivante. Le formulaire est verrouillé pendant un rejet.
 
+**Photo de plusieurs leurres : la découpe** (`components/LureSheetCutter.tsx`)
+
+Les photos réelles montrent souvent 10 à 50 leurres posés côte à côte (avec un ruban à mesurer, des plombs, des
+boîtes). L'app les sépare **sur l'appareil, sans réseau et sans IA** :
+
+```
+ouvrir   photo d'origine ─▶ aperçu (affiché) + image de 640 px lue pixel par pixel (jpeg-js) ─▶ scanLureSheet
+corriger un appui : « Ajouter » (toucher un leurre) · « Retirer » (un cadre) · « Réunir » (deux cadres)
+découper photo d'origine, à sa pleine définition ─▶ un fichier par cadre ─▶ file d'import habituelle
+```
+
+- **Proposition** (`scanLureSheet`, `lib/lureSheet.ts`, pur) : ce qui n'est pas la surface (une couleur que le sol
+  n'a pas, la crête d'un contour net, bien plus sombre, ou plus clair AVEC un contour net) ; un objet par « corps »
+  épais du masque, séparés là où il se resserre ; les parties fines (hameçons, fils) rendues au corps le plus
+  proche. Un reflet de lampe et une ombre douce restent du sol. Ce qui est long et étroit, très grand ou coupé par
+  le bord de la photo est du **décor** (ruban à mesurer, plinthe, boîte) : pas de cadre.
+- **Corrections, toutes d'un appui** : toucher un leurre sans cadre — ou CHACUN des leurres d'un cadre qui en
+  réunit plusieurs : le groupe est partagé entre les points touchés, le long de leurs limites (contour net, partie
+  fine), pas à mi-chemin des doigts ; retirer un cadre ; réunir deux cadres posés sur le même leurre.
+  `SheetSelection` est immuable (« Recommencer » rend la proposition).
+- **La photo d'origine n'est jamais envoyée** : chaque cadre est découpé dans l'original (marge de 14 %), puis
+  passe par `addPhotos` → `prepareLurePhoto` comme toute photo de leurre.
+- **Mémoire** : l'original est décodé UNE fois par étape (ouverture, puis découpe) et libéré aussitôt ; sur le
+  téléphone, les découpes partent de l'image déjà décodée (`ImageManipulator.manipulate(image)`).
+- **Aucun accès natif aux pixels dans Expo** : l'outil d'image rend une petite image JPEG en base64, décodée en
+  JavaScript (`jpeg-js`, sans `Buffer` : `useTArray`). Ne pas grossir l'image d'analyse sans mesurer sur un
+  téléphone (le moteur Hermes est bien plus lent que Node sur ces boucles).
+- **L'IA sait que la photo est découpée** : ses consignes (`proposal.ts`) disent de décrire le leurre du centre et
+  d'ignorer les morceaux de voisins qui dépassent sur les bords ; un test le garde.
+- **Limites** — surface unie attendue (sur un motif, tout est à encadrer à la main) ; des leurres qui se touchent
+  ou se chevauchent sont proposés dans le même cadre (à toucher un par un) ; une cuillère tournante dont l'axe
+  n'est pas vu peut recevoir deux cadres (« Réunir ») ; pas de redimensionnement d'un cadre au doigt.
+  Relevé sur les dix photos d'exemple de l'utilisateur (comptage à l'œil, pas un banc d'essai) : tous les leurres
+  encadrés un par un sur les photos où ils sont espacés ; environ 85 % sur l'ensemble ; les cadres en trop sont
+  surtout des plombs et des emballages.
+
 **Hors-ligne** — choisir des photos marche toujours (file `@pechelog_lure_intake_v1`, copie dans `offline_media/`) ;
 elles partent au retour du réseau (moteur de synchronisation + réessais propres à la file), dans l'ordre. Vérifier et
 publier demandent une connexion. Web : la copie locale ne survit pas au rechargement de la page (comme les médias
@@ -578,12 +618,18 @@ de prises) — la photo est alors signalée « introuvable sur cet appareil ».
   lecture de la proposition (`draftPrefill`) ; `lib/lurePhoto.ts` — préparation d'une photo.
 - `publishLurePhotoDraft` (`lib/hooks/useLureBox.ts`) — publication : le leurre entre dans le magasin de la boîte.
 - `components/LureFormModal.tsx`, prop `review` — vérification d'une photo.
+- `lib/lureSheet.ts` (analyse et corrections, pur), `lib/lureSheetImage.ts` (lecture de l'image, découpe) et
+  `components/LureSheetCutter.tsx` (écran) — découpe d'une photo de plusieurs leurres.
 - Tests : `lureVision` (fonction serveur), `lurePhoto`, `lureIntake`, `lureDrafts` (magasin),
-  `lureImportScreen.native` (écran et formulaire) ; serveur de test partagé `__tests__/helpers/lureDraftsServer.ts`.
+  `lureImportScreen.native` (écran et formulaire), `lureSheet` (analyse, sur des scènes dessinées :
+  `__tests__/helpers/lureSheetScene.ts`), `lureSheetImage`, `lureSheetCutter.native` ; serveur de test partagé
+  `__tests__/helpers/lureDraftsServer.ts`.
 
 > ⚠️ **À confirmer sur appareil** : sélection multiple dans la galerie, préparation des photos (orientation des
-> photos prises en portrait), envoi natif d'un lot. Vérifié ici dans un navigateur, de bout en bout, avec la vraie
-> fonction serveur sous Deno et une doublure du service d'IA.
+> photos prises en portrait), envoi natif d'un lot ; pour la découpe : le temps de « Recherche des leurres… »
+> (analyse en JavaScript), la position des appuis sur la photo, la mémoire sur une photo de 12 Mpx ou plus.
+> Vérifié ici dans un navigateur, de bout en bout, avec la vraie fonction serveur sous Deno et une doublure du
+> service d'IA ; la découpe l'a été avec de vraies photos de l'utilisateur.
 > L'état des éléments côté serveur (script, fonction, clé) est tenu à jour dans « 🛠 Appliquer un changement sur Supabase ».
 
 ### Phases suivantes ❌ (pas commencées — chacune démarre après essai de la précédente sur appareil)
@@ -613,7 +659,7 @@ PecheLog/
 │   ├── my-lures.tsx           # ✅ Ma boîte à leurres (liste, création, accès au catalogue)
 │   ├── lure-detail.tsx        # ✅ Détail d'un leurre : fiche + « Mes résultats » (NOUVEAU)
 │   ├── lure-catalog.tsx       # ✅ Catalogue commun : recherche + « Ajouter à ma boîte » (NOUVEAU)
-│   ├── lure-import.tsx        # ✅ Leurres par photo : import en lot + vérification des propositions (Phase 2)
+│   ├── lure-import.tsx        # ✅ Leurres par photo : import en lot, découpe des photos de groupe, vérification (Phase 2)
 │   ├── my-species.tsx         # ✅ Gestion espèces actives + couleurs marqueurs
 │   ├── login.tsx              # ✅ Écran de login OAuth
 │   ├── modal.tsx              # Route modale générique
@@ -623,6 +669,7 @@ PecheLog/
 │   ├── LurePicker.tsx         # ✅ Sélecteur de leurre modal (gère aussi la création)
 │   ├── LureFormModal.tsx      # ✅ Création/édition de leurre : fiche du catalogue + partie privée
 │   ├── LureSpecsView.tsx      # ✅ Caractéristiques d'une fiche en lecture seule (NOUVEAU)
+│   ├── LureSheetCutter.tsx    # ✅ Découpe d'une photo de plusieurs leurres : cadres proposés, corrections d'un appui
 │   ├── SpeciesDetailModal.tsx # ✅ Création/édition d'espèce custom
 │   ├── ConnectionBadge.tsx    # ✅ Badge statut réseau
 │   ├── SyncStatusBanner.tsx   # ✅ Bandeau prises en attente / session expirée
@@ -641,6 +688,8 @@ PecheLog/
 │   ├── lureCatalog.ts         # ✅ Catalogue commun de leurres (recherche, RPC, photos) (NOUVEAU)
 │   ├── lureStorage.ts         # ✅ Ma boîte : table user_lures + cache (jamais vidé), leurres créés hors-ligne
 │   ├── lurePhoto.ts           # ✅ Préparation d'une photo de leurre (1024 px, JPEG) — OBLIGATOIRE avant tout envoi
+│   ├── lureSheet.ts           # ✅ Photo de plusieurs leurres : trouver chaque leurre, corrections (pur)
+│   ├── lureSheetImage.ts      # ✅ Photo de plusieurs leurres : lecture de l'image (jpeg-js), découpe de l'original
 │   ├── lureIntake.ts          # ✅ File d'envoi des photos de leurres importées (Phase 2)
 │   ├── lureDrafts.ts          # ✅ Brouillons (lure_images), fonction serveur lure-vision, lecture de la proposition
 │   ├── dialogs.ts             # ✅ notify / confirmAction (fonctionnent aussi sur le web) (NOUVEAU)
@@ -707,7 +756,8 @@ PecheLog/
 | expo-image-picker | — | Photos/vidéos |
 | expo-camera | — | Caméra |
 | react-native-reanimated | — | Animations |
-| expo-image-manipulator | ~14.0.8 | Réduction / réenregistrement des photos de leurres (module natif → nouvelle compilation) |
+| expo-image-manipulator | ~14.0.8 | Réduction / réenregistrement / découpe des photos de leurres (module natif → nouvelle compilation) |
+| jpeg-js | ^0.4.4 | Lecture des pixels d'une petite image (découpe d'une photo de plusieurs leurres) — JavaScript pur |
 
 ---
 
@@ -870,8 +920,9 @@ les scripts — en respectant ces règles, quel que soit l'outil :
     boîte à leurres liée au catalogue, détail avec « Mes résultats », recherche dans le catalogue.
     Scripts Supabase : voir leur état dans « 🛠 Appliquer un changement sur Supabase ».
 
-16. **Leurres par photo — Phase 2** — import en lot des photos de leurres, proposition de l'IA (marque, modèle,
-    profondeur, vitesse, espèces), vérification puis publication ; file d'envoi hors-ligne.
+16. **Leurres par photo — Phase 2** — import en lot des photos de leurres, découpe sur l'appareil des photos
+    qui en montrent plusieurs, proposition de l'IA (marque, modèle, profondeur, vitesse, espèces), vérification
+    puis publication ; file d'envoi hors-ligne.
     Côté serveur : voir l'état dans « 🛠 Appliquer un changement sur Supabase ».
 
 ### ❌ Pas encore commencé (et pourquoi)
