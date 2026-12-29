@@ -553,8 +553,11 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     borderColor: colors.accent,
   },
+  // Largeur fixe. (Pas de `flex: 0` : dans un navigateur il réduit le bouton à rien.)
   undo: {
-    flex: 0,
+    flexGrow: 0,
+    flexShrink: 0,
+    flexBasis: 46,
     width: 46,
   },
   toolText: {
