@@ -102,7 +102,7 @@ describe('lure-vision : schéma demandé au modèle', () => {
     expect(LURE_VISION_INSTRUCTIONS).toMatch(/cadrée sur UN leurre/);
     expect(LURE_VISION_INSTRUCTIONS).toMatch(/dépasser sur les bords/);
     expect(LURE_VISION_INSTRUCTIONS).toMatch(/Décris le leurre du centre/);
-    expect(properties.lure_count.description).toMatch(/dépassent sur les bords/);
+    expect(LURE_PROPOSAL_SCHEMA.properties.lure_count.description).toMatch(/dépassent sur les bords/);
   });
 });
 
