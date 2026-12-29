@@ -21,7 +21,7 @@ export type PreparedPhoto = { uri: string; width: number; height: number };
  * des dizaines de Mo : dans un lot de 40 photos, attendre le ramasse-miettes
  * suffirait à faire fermer l'app par le système.
  */
-function free(object: { release?: () => void } | null | undefined): void {
+export function free(object: { release?: () => void } | null | undefined): void {
   try {
     object?.release?.();
   } catch {

@@ -56,22 +56,48 @@ jest.mock('expo-file-system/legacy', () => {
   };
 });
 
-// ─── Préparation des photos (réduction + réenregistrement) ───────────────────
-// Rend un fichier « <source>.prepared.jpg » aux dimensions réduites, et garde la
-// trace de ce qui a été demandé. __failOn(uri) simule une image illisible.
+// ─── Outil d'image (réduction, découpe, réenregistrement) ────────────────────
+// Doublure : une image a une taille (3000 × 4000 par défaut), se découpe, se réduit en
+// gardant ses proportions, et se réenregistre dans un fichier nommé d'après sa source :
+// « <source>.prepared.jpg », « <source>.scan.jpg » (contenu demandé en base64) ou
+// « <source>.crop<n>.jpg ». Elle garde la trace de ce qui a été demandé et de ce qui
+// est encore en mémoire. __failOn(uri) simule une image illisible.
 jest.mock('expo-image-manipulator', () => {
-  // Doublure : une image a une taille (3000 × 4000 par défaut), se réduit en gardant
-  // ses proportions, et se réenregistre sous `<source>.prepared.jpg`.
-  const state = { calls: [], failing: new Set(), sizes: new Map(), live: 0, released: 0 };
-  const manipulate = (uri) => {
+  const state = {
+    calls: [], failing: new Set(), sizes: new Map(), base64: new Map(),
+    live: 0, released: 0, crops: 0, failingCrops: new Set(), decoded: [],
+  };
+  // `source` : l'adresse d'un fichier, ou une image déjà décodée (rendue par renderAsync).
+  const manipulate = (source) => {
+    const fromImage = typeof source !== 'string';
+    const uri = fromImage ? source.__uri : source;
     state.live += 1;
     const context = {
       resizeTo: null,
+      cropTo: null,
       resize(size) { context.resizeTo = size; return context; },
+      crop(rect) { context.cropTo = rect; return context; },
+      reset() { context.resizeTo = null; context.cropTo = null; return context; },
       release() { state.live -= 1; state.released += 1; },
       renderAsync: async () => {
         if (state.failing.has(uri)) throw new Error(`image illisible ${uri}`);
-        let { width, height } = state.sizes.get(uri) ?? { width: 3000, height: 4000 };
+        if (fromImage && source.__released) throw new Error('image déjà libérée');
+        // Un fichier est décodé à chaque fois ; une image déjà décodée ne l'est pas de nouveau.
+        if (!fromImage) state.decoded.push(uri);
+        let { width, height } = fromImage ? source : (state.sizes.get(uri) ?? { width: 3000, height: 4000 });
+        const crop = context.cropTo;
+        if (crop) {
+          const index = state.crops;
+          state.crops += 1;
+          if (state.failingCrops.has(index)) throw new Error('découpe impossible');
+          // Comme l'outil réel sur Android : une découpe qui sort de l'image est refusée.
+          const inside = crop.originX >= 0 && crop.originY >= 0 && crop.width > 0 && crop.height > 0 &&
+            crop.originX + crop.width <= width && crop.originY + crop.height <= height &&
+            [crop.originX, crop.originY, crop.width, crop.height].every(Number.isInteger);
+          if (!inside) throw new Error(`découpe hors de l'image ${JSON.stringify(crop)} dans ${width}×${height}`);
+          width = crop.width;
+          height = crop.height;
+        }
         if (context.resizeTo?.width) {
           height = Math.round((height * context.resizeTo.width) / width);
           width = context.resizeTo.width;
@@ -80,18 +106,23 @@ jest.mock('expo-image-manipulator', () => {
           height = context.resizeTo.height;
         }
         state.live += 1;
-        return {
+        const image = {
           width,
           height,
-          release() { state.live -= 1; state.released += 1; },
+          __uri: uri,
+          __released: false,
+          release() { image.__released = true; state.live -= 1; state.released += 1; },
           saveAsync: async (options) => {
-            const result = { uri: `${uri}.prepared.jpg`, width, height };
+            const suffix = crop ? `crop${state.calls.filter((c) => c.crop).length}` : options?.base64 ? 'scan' : 'prepared';
+            const result = { uri: `${uri}.${suffix}.jpg`, width, height };
+            if (options?.base64) result.base64 = state.base64.get(uri) ?? '';
             // Le fichier produit a la taille de l'image rendue (pour une seconde passe).
             state.sizes.set(result.uri, { width, height });
-            state.calls.push({ uri, resize: context.resizeTo, options, result });
+            state.calls.push({ uri, resize: context.resizeTo, crop, options, result });
             return result;
           },
         };
+        return image;
       },
     };
     return context;
@@ -102,10 +133,19 @@ jest.mock('expo-image-manipulator', () => {
     ImageManipulator: { manipulate },
     /** Tests : ce qui a été préparé. */
     __calls: state.calls,
+    /** Tests : fichiers décodés (une image déjà en mémoire n'est pas décodée de nouveau). */
+    __decoded: state.decoded,
     /** Tests : images encore en mémoire (non libérées). */
     __live: () => state.live,
     __setSize(uri, width, height) { state.sizes.set(uri, { width, height }); },
+    /** Tests : contenu (JPEG en base64) rendu pour une image tirée de ce fichier. */
+    __setBase64(uri, base64) { state.base64.set(uri, base64); },
     __failOn(uri) { state.failing.add(uri); },
-    __reset() { state.calls.length = 0; state.failing.clear(); state.sizes.clear(); state.live = 0; state.released = 0; },
+    /** Tests : la n-ième découpe (à partir de 0) échoue. */
+    __failCrop(index) { state.failingCrops.add(index); },
+    __reset() {
+      state.calls.length = 0; state.decoded.length = 0; state.failing.clear(); state.sizes.clear();
+      state.base64.clear(); state.failingCrops.clear(); state.live = 0; state.released = 0; state.crops = 0;
+    },
   };
 });
