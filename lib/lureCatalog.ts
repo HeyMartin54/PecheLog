@@ -232,7 +232,10 @@ export type PublishFailure =
   | 'unavailable'
   | 'no_session'
   | 'invalid'
+  /** Le leurre de ma boîte à relier n'existe plus sur le serveur. */
   | 'not_found'
+  /** La photo importée n'est plus à vérifier (déjà publiée ou écartée, ailleurs). */
+  | 'draft_gone'
   | 'already_in_box'
   | 'error';
 
@@ -253,8 +256,10 @@ function rpcFailure(error: { code?: string | null; message?: string | null }): P
   const msg = error.message ?? '';
   if (msg.includes('not_authenticated')) return 'no_session';
   if (msg.includes('already_in_box')) return 'already_in_box';
-  // Leurre de ma boîte introuvable, ou photo importée déjà publiée / rejetée.
-  if (msg.includes('lure_not_found') || msg.includes('draft_not_found')) return 'not_found';
+  // Photo importée déjà publiée / rejetée — à ne pas confondre avec le leurre de ma
+  // boîte introuvable : dans ce second cas la photo, elle, est toujours à vérifier.
+  if (msg.includes('draft_not_found')) return 'draft_gone';
+  if (msg.includes('lure_not_found')) return 'not_found';
   if (
     msg.includes('model_required') ||
     msg.includes('invalid_payload') ||
@@ -310,7 +315,8 @@ function publishResult(data: unknown): PublishResult {
  * utile que publishLure ; côté serveur, dans la même transaction, la photo du
  * brouillon devient la photo de la fiche et une photo de référence du leurre.
  * Rejouable : un brouillon déjà publié rend le même leurre.
- *   'not_found' = la photo n'est plus un brouillon (publiée ou rejetée ailleurs).
+ *   'draft_gone' = la photo n'est plus un brouillon (publiée ou rejetée ailleurs) ;
+ *   'not_found'  = le leurre privé à relier (`user_lure_id`) n'existe plus sur le serveur.
  */
 export async function publishLureFromDraft(
   imageId: string,

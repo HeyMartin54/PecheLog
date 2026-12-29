@@ -258,6 +258,8 @@ export type AnalysisFailure =
   | 'ai_busy' // service surchargé : réessayer un peu plus tard
   | 'quota' // plafond quotidien atteint
   | 'attempts' // cette photo a déjà été analysée trop de fois
+  | 'already_done' // le serveur a déjà la proposition (une réponse précédente s'est perdue) : relire le brouillon
+  | 'in_progress' // une analyse de cette photo est peut-être encore en cours sur le serveur
   | 'not_found' // brouillon publié ou rejeté entre-temps
   | 'failed'; // échec de cette analyse (réessayable)
 
@@ -270,7 +272,10 @@ function analysisFailure(status: number, code: string): AnalysisFailure {
   // 404 sans notre code = la fonction elle-même n'existe pas (pas encore déployée).
   if (status === 404) return code === 'draft_not_found' ? 'not_found' : 'ai_unavailable';
   if (status === 429) return 'quota';
-  if (status === 409) return 'attempts';
+  if (status === 409) {
+    if (code === 'already_analysed') return 'already_done';
+    return code === 'analysis_in_progress' ? 'in_progress' : 'attempts';
+  }
   if (status === 503) {
     if (code === 'ai_busy') return 'ai_busy';
     return code === 'ai_key_rejected' ? 'ai_rejected' : 'ai_unavailable';

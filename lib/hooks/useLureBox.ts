@@ -249,7 +249,8 @@ export type LureFailure =
   | 'duplicate' // une autre fiche active porte déjà ce nom
   | 'already_in_box' // cette fiche est déjà dans ma boîte
   | 'not_allowed' // je ne suis ni le créateur ni un administrateur
-  | 'not_found' // la fiche n'existe plus
+  | 'not_found' // la fiche (ou le leurre à relier) n'existe plus
+  | 'draft_gone' // la photo importée a déjà été publiée ou écartée
   | 'invalid' // valeurs refusées par la base
   | 'error';
 
@@ -339,14 +340,10 @@ async function attachPhoto(
     if (!(await isOnline())) return false;
     // Photo réduite et réenregistrée avant l'envoi : plus légère, et sans les
     // données de l'appareil (position GPS) — le bucket est public par adresse.
-    // Si la préparation échoue, on envoie le fichier du sélecteur, comme avant.
-    let fileUri = localUri;
-    try {
-      fileUri = (await prepareLurePhoto(localUri)).uri;
-    } catch (e) {
-      console.warn('[Lures] préparation de la photo impossible, fichier d\'origine envoyé:', e);
-    }
-    const { storagePath } = await uploadLureMedia(fileUri, userId);
+    // Si la préparation échoue, RIEN n'est envoyé : le fichier du sélecteur porte
+    // ces données. Le leurre reste sans photo et l'utilisateur est prévenu.
+    const prepared = await prepareLurePhoto(localUri);
+    const { storagePath } = await uploadLureMedia(prepared.uri, userId);
     const photoUrl = publicLureMediaUrl(storagePath);
 
     const current = currentLures(userId).find((l) => l.id === lureId);
@@ -736,6 +733,12 @@ export async function publishLurePhotoDraft(
   });
   if (!result.ok) {
     if (result.reason === 'unavailable' && state.userId === userId) setState({ catalogAvailable: false });
+    if (result.reason === 'not_found' && linked) {
+      // Le serveur ne connaît plus ce leurre (supprimé depuis un autre appareil) : il sort
+      // de la liste, et un nouvel essai publiera la photo sans chercher à le relier.
+      applyLocal(userId, (list) => list.filter((l) => l.id !== linked.id));
+      void refreshFromNetwork(userId, true);
+    }
     return { ok: false, reason: result.reason };
   }
 

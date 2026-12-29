@@ -85,6 +85,10 @@ export function installDraftFunctions(): void {
     server.rows('lure_catalog').push(card);
     const box = server.rows('user_lures');
     let lure = p.user_lure_id ? box.find((r) => r.id === p.user_lure_id) : undefined;
+    // Comme publish_lure : un leurre à relier qui n'existe pas (ou plus) est une erreur.
+    if (p.user_lure_id && !lure) {
+      return { data: null, error: { message: 'lure_not_found', code: 'P0001' }, status: 400 };
+    }
     if (lure) {
       lure.catalog_lure_id = card.id;
       lure.photo_url = p.photo_url ?? lure.photo_url;

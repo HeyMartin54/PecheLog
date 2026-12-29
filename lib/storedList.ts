@@ -20,8 +20,12 @@ export function createStoredList<T>(key: string) {
     }
   };
 
-  /** Relit puis réécrit sous verrou. Ne lève jamais (meilleur effort). */
-  const update = (fn: (list: T[]) => T[]): Promise<void> => {
+  /**
+   * Relit puis réécrit sous verrou. Ne lève jamais ; rend `false` si l'écriture n'a
+   * PAS été enregistrée (stockage plein, par exemple) — à vérifier quand la liste
+   * porte une donnée de l'utilisateur.
+   */
+  const tryUpdate = (fn: (list: T[]) => T[]): Promise<boolean> => {
     const run = chain.then(async () => {
       const list = await read();
       const next = fn(list);
@@ -30,8 +34,17 @@ export function createStoredList<T>(key: string) {
       else await AsyncStorage.setItem(key, JSON.stringify(next));
     });
     chain = run.catch(() => undefined);
-    return run.catch((e) => { console.warn(`[Sync] Écriture de ${key} impossible`, e); });
+    return run.then(
+      () => true,
+      (e) => {
+        console.warn(`[Sync] Écriture de ${key} impossible`, e);
+        return false;
+      },
+    );
   };
 
-  return { read, update };
+  /** Comme `tryUpdate`, sans dire si l'écriture a réussi (meilleur effort). */
+  const update = (fn: (list: T[]) => T[]): Promise<void> => tryUpdate(fn).then(() => undefined);
+
+  return { read, update, tryUpdate };
 }

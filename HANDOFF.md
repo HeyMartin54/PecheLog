@@ -16,17 +16,31 @@ en rafale dans l'app.
 
 | Vérification | Résultat |
 |---|---|
-| `npm test` | 605 tests réussis (30 fichiers) |
+| `npm test` | 627 tests réussis (32 fichiers) |
 | `npx tsc --noEmit` | seule l'erreur antérieure d'`ExternalLink.tsx` |
-| Script SQL sur un PostgreSQL local (exécuté trois fois, dont une sur une base avec des données) | 105 contrôles : droits de chaque rôle, plafonds, rejeu, reprise des photos |
-| Fonction `lure-vision` sous Deno, contre les vraies fonctions SQL (PostgREST local) et une doublure du service d'IA | 33 contrôles : qui peut appeler, proposition, « rien à proposer », pannes du service, clé absente, plafonds |
-| Scénario navigateur de l'import (vrai écran, vraie fonction, photos réellement stockées) | 102 contrôles : envoi sans données GPS, proposition, vérification, hors-ligne, IA indisponible, script absent |
+| Script SQL sur un PostgreSQL local (exécuté trois fois, dont une sur une base avec des données) | 117 contrôles : droits de chaque rôle, plafonds, rejeu, reprise des photos ; plafond global essayé avec deux comptes au même instant |
+| Fonction `lure-vision` sous Deno, contre les vraies fonctions SQL (PostgREST local) et une doublure du service d'IA | 38 contrôles : qui peut appeler, proposition, « rien à proposer », pannes du service, clé absente ou refusée, plafonds, jamais deux analyses pour rien |
+| Scénario navigateur de l'import (vrai écran, vraie fonction, photos réellement stockées) | 112 contrôles : envoi sans données GPS, proposition, vérification, appui en trop, hors-ligne, IA indisponible, clé refusée, script absent |
 | Scénario navigateur du catalogue (Phase 1) et scénario hors-ligne du dépôt (`e2e/`) | 158 sur 158 et 25 sur 25 : rien n'a régressé |
 | Bundles web et Android | compilés |
 | Essai à blanc du script sur le projet Supabase réel (transaction annulée, règles jouées comme de vrais comptes) | réussi ; rien n'est resté (vérifié en lecture seule) |
 
 Le banc d'essai local (PostgreSQL, PostgREST, Deno, doublure du service d'IA, scénarios Playwright) n'est **pas**
 dans le dépôt, comme pour la Phase 1 : il vivait dans le dossier de travail de la session.
+
+**Revue indépendante** (une seconde lecture, sans connaître mes conclusions, avant toute application sur le projet
+réel) : rien trouvé dans les règles de la base ni dans la fonction serveur ; neuf constats, tous corrigés et
+couverts par un test avant l'application :
+- un appui sur « Sauvegarder » pouvait publier la photo SUIVANTE — avec la fiche de la précédente (pendant un
+  rendu), ou sans relecture (double appui, serveur rapide) ;
+- un rejet lent laissait le formulaire actif : il se rouvrait ou changeait de photo tout seul ;
+- une réponse de l'IA perdue après 75 s était redemandée avant que la relecture du brouillon soit appliquée ;
+- « leurre à relier introuvable » était pris pour « photo déjà traitée » : la saisie était perdue ;
+- la photo d'un leurre créé par le formulaire partait telle quelle si sa préparation échouait ;
+- la reprise des photos de la Phase 1 rendait partagée la photo PERSONNELLE d'un leurre lié à la fiche d'un autre ;
+- le plafond global pouvait être dépassé d'une unité par deux réservations simultanées ;
+- « Réessayer » sur une photo ignorait une analyse peut-être encore en cours ;
+- la file d'envoi n'était pas protégée contre un stockage de l'appareil qui n'enregistre plus.
 
 **Ce qui n'a PAS été vérifié** :
 - un vrai appel au service d'IA (aucune clé au moment d'écrire) : la qualité des propositions sur de vraies photos

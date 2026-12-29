@@ -302,6 +302,9 @@ describe('lure-vision : déroulement d\'une analyse', () => {
     ['draft_not_found', 400, 'P0001', 404, 'draft_not_found'],
     ['ai_quota_exceeded', 400, 'P0001', 429, 'ai_quota_exceeded'],
     ['ai_attempts_exceeded', 400, 'P0001', 409, 'ai_attempts_exceeded'],
+    // Rien à refaire, ou analyse peut-être encore en cours : l'IA n'est pas interrogée une seconde fois
+    ['already_analysed', 400, 'P0001', 409, 'already_analysed'],
+    ['analysis_in_progress', 400, 'P0001', 409, 'analysis_in_progress'],
     ['not_authenticated', 400, 'P0001', 401, 'not_authenticated'],
     ['JWT expired', 401, 'PGRST303', 401, 'not_authenticated'],
     ['permission denied for function begin_lure_analysis', 401, '42501', 401, 'not_authenticated'],

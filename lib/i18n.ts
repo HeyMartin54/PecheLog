@@ -467,6 +467,9 @@ const fr: Dict = {
   'lureBox.fail.not_allowed.body': "Seuls l'auteur de cette fiche et l'administrateur peuvent la modifier.",
   'lureBox.fail.not_found.title': 'Leurre introuvable',
   'lureBox.fail.not_found.body': "Ce leurre n'existe plus. Actualisez la liste, puis réessayez.",
+  'lureBox.fail.draft_gone.title': 'Photo déjà traitée',
+  'lureBox.fail.draft_gone.body':
+    "Cette photo a déjà été publiée ou écartée (depuis un autre appareil, peut-être). Elle a été retirée de la liste.",
   'lureBox.fail.invalid.title': 'Valeurs refusées',
   'lureBox.fail.invalid.body':
     'Certaines valeurs ne sont pas acceptées. Vérifiez la profondeur, la vitesse et la longueur des textes.',
@@ -1131,6 +1134,9 @@ const en: Dict = {
   'lureBox.fail.not_allowed.body': 'Only the author of this card and the administrator can edit it.',
   'lureBox.fail.not_found.title': 'Lure not found',
   'lureBox.fail.not_found.body': 'This lure no longer exists. Refresh the list, then retry.',
+  'lureBox.fail.draft_gone.title': 'Photo already handled',
+  'lureBox.fail.draft_gone.body':
+    'This photo was already published or discarded (from another device, perhaps). It has been removed from the list.',
   'lureBox.fail.invalid.title': 'Values rejected',
   'lureBox.fail.invalid.body': 'Some values are not accepted. Check the depth, the speed and the length of the texts.',
   'lureBox.fail.error.title': 'Error',

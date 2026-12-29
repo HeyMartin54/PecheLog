@@ -83,6 +83,9 @@ const MEPPS = {
   usage_notes: '',
 };
 
+/** Un peu plus que le délai pendant lequel « Sauvegarder » n'agit pas après le passage à la photo suivante. */
+const NEXT_PHOTO_DELAY_MS = 800;
+
 async function flush(ms = 30) {
   await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
 }
@@ -280,6 +283,7 @@ describe('leurres par photo : vérification', () => {
     expect(valueOf('lureForm.modelPlaceholder')).toBe('Aglia');
     expect([valueOf('lureForm.min', 1), valueOf('lureForm.max', 1)]).toEqual(['', '']); // pas de vitesse proposée
 
+    await flush(NEXT_PHOTO_DELAY_MS); // le temps de lire la photo suivante (voir le test du double appui)
     await press('detail.save');
     expect(rpcPayload('publish_lure_from_draft')).toHaveLength(2);
     expect(formOpen()).toBe(false); // plus rien à vérifier
@@ -382,9 +386,100 @@ describe('leurres par photo : vérification', () => {
 
     // Enregistrer : le serveur répond que la photo n'est plus à vérifier — c'est dit, sans rien casser
     await press('detail.save');
-    expect(alertSpy).toHaveBeenCalledWith('lureBox.fail.not_found.title', 'lureBox.fail.not_found.body');
+    expect(alertSpy).toHaveBeenCalledWith('lureBox.fail.draft_gone.title', 'lureBox.fail.draft_gone.body');
     expect(formOpen()).toBe(false);
     expect(allText()).toContain('Mepps Aglia #3 Or');
+  });
+
+  it('RÈGLE : un appui en trop sur « Sauvegarder » (double appui, serveur rapide) ne confirme PAS la photo suivante sans relecture', async () => {
+    serverDrafts().push(
+      row(1, { ai_status: 'done', ai_suggestion: XRAP, ai_attempts: 1 }),
+      row(2, { ai_status: 'done', ai_suggestion: MEPPS, ai_attempts: 1 }),
+    );
+    await renderScreen();
+    await press('Rapala X-Rap 10 cm Perch');
+
+    await press('detail.save'); // photo 1 enregistrée ; le formulaire montre maintenant la photo 2
+    expect(valueOf('lureForm.brandPlaceholder')).toBe('Mepps');
+    await press('detail.save'); // l'appui en trop, tout de suite après
+    await press('detail.save');
+
+    expect(rpcPayload('publish_lure_from_draft')).toHaveLength(1);
+    expect(serverDrafts()[1].status).toBe('draft');
+
+    // Après le temps de la lire, l'appui est accepté
+    await flush(NEXT_PHOTO_DELAY_MS);
+    await press('detail.save');
+    expect(rpcPayload('publish_lure_from_draft')).toHaveLength(2);
+    expect(rpcPayload('publish_lure_from_draft')[1]).toMatchObject({ p_image_id: 'img-2', p_payload: { model: 'Aglia' } });
+  });
+
+  it('écarter avec un serveur lent : le formulaire est verrouillé jusqu\'à la réponse — ni « Annuler » ni « Sauvegarder » ne partent', async () => {
+    serverDrafts().push(
+      row(1, { ai_status: 'done', ai_suggestion: XRAP, ai_attempts: 1 }),
+      row(2, { ai_status: 'done', ai_suggestion: MEPPS, ai_attempts: 1 }),
+    );
+    // Le serveur ne répond au rejet que lorsqu'on le décide (signal faible).
+    const realReject = server.rpc.reject_lure_draft;
+    let answer: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { answer = resolve; });
+    server.rpc.reject_lure_draft = async (args) => {
+      await gate;
+      return realReject(args);
+    };
+    await renderScreen();
+    await press('Rapala X-Rap 10 cm Perch');
+
+    await press('lureForm.rejectPhoto'); // confirmation acceptée ; le serveur n'a pas encore répondu
+    expect(serverDrafts()[0].status).toBe('draft');
+
+    await press('common.cancel');
+    expect(formOpen()).toBe(true); // « Annuler » n'agit pas pendant l'appel
+    expect(allText()).not.toContain('detail.save'); // « Sauvegarder » a laissé la place à l'indicateur d'attente
+    await press('lureForm.rejectPhoto'); // un second rejet ne part pas non plus
+
+    await act(async () => { answer(); });
+    await flush(80);
+
+    expect(serverDrafts()[0].status).toBe('rejected');
+    expect(formOpen()).toBe(true);
+    expect(valueOf('lureForm.brandPlaceholder')).toBe('Mepps'); // photo suivante
+    expect(server.count('rpc:reject_lure_draft', 'select')).toBe(1);
+  });
+
+  it('le leurre à relier n\'existe plus (supprimé ailleurs) : le formulaire reste ouvert avec la saisie, la photo reste à vérifier', async () => {
+    const stale: UserLure = {
+      id: '11111111-1111-4111-8111-111111111111', user_id: USER, name: 'Rapala X-Rap 10 cm Perch', size: null, color: null, notes: null,
+      photo_url: null, created_at: '2026-01-01T00:00:00Z', catalog_lure_id: null, catalog: null,
+    };
+    await setCachedLures(USER, [stale]); // dans le cache seulement
+    server.failures.push({
+      table: 'user_lures', op: 'select',
+      result: { data: null, error: { message: 'TypeError: Network request failed', code: '' }, status: 0 },
+    });
+    serverDrafts().push(
+      row(1, { ai_status: 'done', ai_suggestion: XRAP, ai_attempts: 1 }),
+      row(2, { ai_status: 'done', ai_suggestion: MEPPS, ai_attempts: 1 }),
+    );
+    await renderScreen();
+    await flush(80);
+    await press('Rapala X-Rap 10 cm Perch');
+    await type('lureForm.usageNotesPlaceholder', 'Mon conseil tapé à la main');
+
+    await press('detail.save'); // même nom qu'un leurre privé → relié d'office… mais il n'existe plus
+
+    expect(alertSpy).toHaveBeenCalledWith('lureBox.fail.not_found.title', 'lureBox.fail.not_found.body');
+    expect(serverDrafts()[0].status).toBe('draft');
+    expect(formOpen()).toBe(true);
+    expect(valueOf('lureForm.brandPlaceholder')).toBe('Rapala'); // toujours la même photo
+    expect(valueOf('lureForm.usageNotesPlaceholder')).toBe('Mon conseil tapé à la main');
+
+    // Second essai : publié, sans chercher à relier le leurre disparu
+    await press('detail.save');
+    expect(serverDrafts()[0].status).toBe('reference');
+    const sent = rpcPayload('publish_lure_from_draft').map((p) => p.p_payload as Record<string, unknown>);
+    expect(sent[1]).not.toHaveProperty('user_lure_id');
+    expect(sent[1].usage_notes).toBe('Mon conseil tapé à la main');
   });
 
   it('« Annuler » ferme le formulaire et laisse la photo à vérifier', async () => {

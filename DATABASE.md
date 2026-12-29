@@ -170,8 +170,8 @@ coût. Invisible pour l'app (RLS sans policy, aucun privilège).
 
 | Fonction | Rôle | Erreurs propres |
 |----------|------|-----------------|
-| `create_lure_draft(p_storage_path)` | enregistre comme brouillon une photo **déjà envoyée** dans MON dossier du bucket (le fichier doit y être) ; rejouable ; 500 brouillons au plus par compte | `invalid_photo_path`, `photo_not_found`, `too_many_drafts` |
-| `begin_lure_analysis(p_image_id)` | **réserve** une analyse avant tout appel à l'IA : le brouillon est à moi, les plafonds sont respectés. Rend le chemin du fichier — la fonction serveur n'analyse donc jamais une adresse fournie par l'app | `draft_not_found`, `ai_attempts_exceeded`, `ai_quota_exceeded` |
+| `create_lure_draft(p_storage_path)` | enregistre comme brouillon une photo **déjà envoyée** dans MON dossier du bucket (le fichier doit y être) ; rejouable (la même photo rend la même ligne, si elle est à moi) ; 500 brouillons au plus par compte | `invalid_photo_path`, `photo_not_found`, `too_many_drafts` |
+| `begin_lure_analysis(p_image_id)` | **réserve** une analyse avant tout appel à l'IA : le brouillon est à moi, il n'a pas déjà sa proposition, aucune analyse de cette photo ne court peut-être encore (demande de moins de 100 s restée sans résultat), les plafonds sont respectés. Pendant l'analyse, `ai_status` vaut `none`. Rend le chemin du fichier — la fonction serveur n'analyse donc jamais une adresse fournie par l'app | `draft_not_found`, `already_analysed`, `analysis_in_progress`, `ai_attempts_exceeded`, `ai_quota_exceeded` |
 | `save_lure_analysis(p_image_id, p_status, p_suggestion, p_model)` | range la proposition (`done`), l'absence de proposition (`empty`) ou l'échec (`failed` — n'efface jamais une proposition déjà obtenue) ; calcule `suggested_lure_id` | `invalid_payload`, `draft_not_found` |
 | `reject_lure_draft(p_image_id)` | écarte une photo (le fichier reste dans le bucket) ; rejouable | `draft_not_found` |
 | `publish_lure_from_draft(p_image_id, p_payload)` | même charge utile que `publish_lure`, qu'elle appelle. La photo de la fiche est **toujours** celle du brouillon ; `specs_source` = `ai` si une proposition avait été obtenue ; la fiche est marquée vérifiée (son auteur vient de la relire) ; la photo devient `reference`. Rejouable (`replayed: true`) | `draft_not_found`, `invalid_payload`, celles de `publish_lure` |
@@ -179,7 +179,11 @@ coût. Invisible pour l'app (RLS sans policy, aucun privilège).
 Plafonds de `begin_lure_analysis` (constantes en tête de la fonction) : **5** analyses par photo ; **150** par
 utilisateur et par jour ; **2 000** par jour pour l'ensemble des utilisateurs (l'inscription est ouverte : sans ce
 plafond, des comptes créés en nombre feraient monter la facture). Les administrateurs (`app_admins`) sont
-dispensés des deux derniers. Un appel refusé n'est pas compté.
+dispensés des deux derniers. Un appel refusé n'est pas compté. Les réservations passent une à une (verrou
+consultatif le temps de la transaction) : le plafond global est exact même quand plusieurs comptes réservent au
+même instant. Limite assumée : `begin_lure_analysis` étant appelable directement, des comptes créés en nombre
+peuvent épuiser le plafond global du jour sans rien coûter — les propositions de l'IA sont alors indisponibles
+jusqu'au lendemain pour les autres comptes (pas pour l'administrateur), et les fiches se remplissent à la main.
 
 **Fonction serveur `lure-vision`** — `supabase/functions/lure-vision/` (Deno). L'app envoie
 `POST { "action": "analyze", "image_id": "<uuid>" }` avec le jeton de l'utilisateur.
@@ -198,11 +202,17 @@ dispensés des deux derniers. Un appel refusé n'est pas compté.
   Clé présente mais refusée par le service (invalide, crédit épuisé) : `503 ai_key_rejected` — l'analyse a déjà
   été comptée, l'app cesse donc d'envoyer des photos jusqu'à « Réessayer ».
 - Réponses : `200 { status: 'done' | 'empty', reason?, image, remaining_today }` · `400 invalid_request` ·
-  `401 not_authenticated` · `404 draft_not_found` · `409 ai_attempts_exceeded` · `429 ai_quota_exceeded` ·
+  `401 not_authenticated` · `404 draft_not_found` ·
+  `409 ai_attempts_exceeded | already_analysed | analysis_in_progress` (les deux derniers : rien n'est compté,
+  l'app relit le brouillon) · `429 ai_quota_exceeded` ·
   `503 ai_not_configured | ai_key_rejected | ai_busy | not_installed` ·
   `502 ai_unavailable | ai_bad_answer | ai_request_refused | photo_unavailable | database_unavailable`.
 
 Sans la fonction, ou sans la clé, l'import de photos fonctionne quand même : les fiches se remplissent à la main.
+
+**Reprise de la Phase 1** (fin du script) : la photo de référence de chaque fiche (`lure_catalog.photo_path`)
+devient une ligne `reference`, son auteur étant lu dans le chemin du fichier. La photo **personnelle** d'un leurre
+de ma boîte (`user_lures.photo_url`) n'est **pas** reprise : elle est privée tant que son auteur ne l'a pas publiée.
 
 **Vérifier / modérer** (SQL Editor) :
 ```sql

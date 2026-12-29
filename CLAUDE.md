@@ -535,18 +535,24 @@ vérification  ─▶ LureFormModal (mode « review ») ─▶ publish_lure_from
   bandeau le dit, la fiche se remplit à la main, et l'app n'insiste pas (nouvelle vérification après 10 minutes ou
   sur « Réessayer »).
 - **Confidentialité.** Le bucket est public par adresse : **toute** photo de leurre passe par `prepareLurePhoto`
-  avant l'envoi (réenregistrée → plus de position GPS). La photo d'origine n'est jamais envoyée ; une photo
-  illisible est refusée et signalée, pas envoyée telle quelle.
+  avant l'envoi (réenregistrée → plus de position GPS). La photo d'origine n'est jamais envoyée — ni par l'import,
+  ni par le formulaire d'un leurre : une photo impossible à préparer est refusée et signalée, pas envoyée telle quelle.
 - **Rien ne se perd, rien ne se double.** La photo est copiée sur l'appareil avant tout appel réseau ; le nom du
   fichier dans le bucket vient de l'identifiant créé sur l'appareil ; `create_lure_draft` et
   `publish_lure_from_draft` sont rejouables.
 - **Coût borné.** Chaque analyse est réservée par `begin_lure_analysis` AVANT l'appel à l'IA : 5 par photo, 150 par
   utilisateur et par jour, 2 000 par jour au total (administrateurs dispensés des deux derniers). Ordre de grandeur :
   0,1 ¢ par photo, ou moins (`claude-haiku-5-5`) — estimation, pas encore mesurée sur de vraies photos. Une demande restée sans réponse (signal faible) n'est **pas** refaite
-  aussitôt — elle serait payée deux fois : le brouillon est relu d'abord (`SERVER_ANALYSIS_MS`). Après trois échecs
+  aussitôt — elle serait payée deux fois : elle ne l'est qu'après une RELECTURE du brouillon faite une fois passé le
+  temps de traitement du serveur (`SERVER_ANALYSIS_MS`) ; le serveur refuse aussi de son côté (`already_analysed`,
+  `analysis_in_progress`). Après trois échecs
   de suite (service en panne, crédit épuisé), l'app cesse d'envoyer des photos jusqu'à « Réessayer » : le lot n'y passe pas.
 - **Le formulaire ouvert n'appartient qu'à l'utilisateur** : une proposition qui arrive pendant la vérification ne
-  remplit le formulaire que si rien n'y a été saisi ; une photo qui sort de la liste ne le ferme pas.
+  remplit le formulaire que si rien n'y a été saisi ; une photo qui sort de la liste ne le ferme pas ; après une
+  attente (enregistrement, rejet), l'écran ne le déplace que s'il montre encore la même photo.
+- **Rien n'est confirmé sans avoir été lu** : quand le formulaire passe à la photo suivante, ses boutons n'agissent
+  pas tant que les champs ne sont pas ceux de cette photo, puis pendant 0,7 s (`NEXT_PHOTO_SETTLE_MS`) — un appui
+  en trop sur « Sauvegarder » ne publie pas la suivante. Le formulaire est verrouillé pendant un rejet.
 
 **Hors-ligne** — choisir des photos marche toujours (file `@pechelog_lure_intake_v1`, copie dans `offline_media/`) ;
 elles partent au retour du réseau (moteur de synchronisation + réessais propres à la file), dans l'ordre. Vérifier et

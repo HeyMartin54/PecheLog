@@ -51,6 +51,12 @@ import { uploadFileToStorage } from '@/lib/uploadMedia';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const NETWORK_FAILURE = {
+  data: null,
+  error: { message: 'TypeError: Network request failed', code: '' },
+  status: 0,
+};
+
 const net = NetInfo as unknown as { __setState: (s: object) => void; __reset: () => void };
 const fs = FileSystem as unknown as { __addFile: (uri: string) => void; __reset: () => void };
 const manipulator = jest.requireMock('expo-image-manipulator') as { __reset: () => void };
@@ -532,6 +538,37 @@ describe('brouillons : proposition de l\'IA', () => {
     expect(drafts.drafts[0].ai_status).toBe('done');
   });
 
+  it('le serveur a déjà la proposition (liste locale en retard) : elle est relue — ni nouvel appel à l\'IA, ni boucle', async () => {
+    installDrafts();
+    // Sur le serveur la photo a sa proposition ; l'appareil, lui, la croit encore à analyser.
+    serverDrafts().push(row(1, { ai_status: 'done', ai_suggestion: XRAP, ai_attempts: 1 }));
+    await setCachedLureDrafts(USER, [asDraft(row(1))]);
+    server.failures.push({ table: 'lure_images', op: 'select', result: NETWORK_FAILURE }); // première lecture perdue
+    installVision(() => ({ status: 409, body: { error: 'already_analysed' } }));
+
+    await open();
+    await flush(150);
+
+    expect(analysisCalls()).toBe(1);
+    expect(drafts.drafts[0].ai_status).toBe('done');
+    expect(draftProposedName(drafts.drafts[0])).toBe('Rapala X-Rap 10 cm Perch');
+    expect(drafts.ai).not.toBe('unavailable');
+  });
+
+  it('le serveur dit qu\'une analyse de cette photo court peut-être encore : on attend son résultat, sans rien redemander', async () => {
+    installDrafts();
+    installVision(() => ({ status: 409, body: { error: 'analysis_in_progress' } }));
+    serverDrafts().push(row(1));
+
+    await open();
+    await flush(200);
+
+    expect(analysisCalls()).toBe(1);
+    expect(drafts.analyzingIds).toEqual([]);
+    expect(drafts.drafts[0]).toMatchObject({ ai_status: 'none', ai_attempts: 0 }); // ni échec ni essai compté
+    expect(drafts.ai).not.toBe('unavailable');
+  });
+
   it('une photo déjà analysée (proposition, ou « rien à proposer ») n\'est pas renvoyée à l\'IA', async () => {
     installDrafts();
     installVision();
@@ -635,6 +672,46 @@ describe('brouillons : publier, rejeter', () => {
     const call = server.log.find((l) => l.table === 'rpc:publish_lure_from_draft')?.payload as { p_payload: Record<string, unknown> };
     expect(call.p_payload.user_lure_id).toBe('old-2');
     expect(box.lures).toHaveLength(1);
+  });
+
+  it('photo déjà publiée ou écartée ailleurs : c\'est dit, et elle quitte la liste', async () => {
+    const draft = await openWithOneDraft();
+    serverDrafts()[0].status = 'reference'; // traitée depuis un autre appareil
+
+    let outcome!: LureOutcome;
+    await act(async () => { outcome = await drafts.publish(draft, lureDraft()); });
+
+    expect(outcome).toEqual({ ok: false, reason: 'draft_gone' });
+    expect(drafts.drafts).toEqual([]);
+  });
+
+  it('régression à éviter : le leurre à relier n\'existe plus sur le serveur → la PHOTO reste à vérifier (rien n\'est perdu)', async () => {
+    // Un leurre privé encore dans le cache de l'appareil, supprimé depuis un autre appareil.
+    const stale: UserLure = {
+      id: '11111111-1111-4111-8111-111111111111', user_id: USER, name: 'Mon X-Rap', size: null, color: null, notes: null,
+      photo_url: null, created_at: '2026-01-01T00:00:00Z', catalog_lure_id: null, catalog: null,
+    };
+    await setCachedLures(USER, [stale]);
+    server.failures.push({ table: 'user_lures', op: 'select', result: NETWORK_FAILURE }); // la boîte n'a pas pu être relue
+    const draft = await openWithOneDraft();
+    expect(box.lures.map((l) => l.name)).toEqual(['Mon X-Rap']);
+
+    let outcome!: LureOutcome;
+    await act(async () => { outcome = await drafts.publish(draft, lureDraft({ name: 'Mon X-Rap' })); });
+    await flush();
+
+    expect(outcome).toEqual({ ok: false, reason: 'not_found' });
+    expect(drafts.drafts).toHaveLength(1); // la photo est toujours là
+    expect(serverDrafts()[0].status).toBe('draft');
+    expect(box.lures).toEqual([]); // le leurre fantôme, lui, a quitté la boîte
+
+    // Nouvel essai : la photo est publiée, sans chercher à relier ce leurre
+    await act(async () => { outcome = await drafts.publish(draft, lureDraft({ name: 'Mon X-Rap' })); });
+    expect(outcome.ok).toBe(true);
+    const calls = server.log.filter((l) => l.table === 'rpc:publish_lure_from_draft').map((l) => (l.payload as { p_payload: Record<string, unknown> }).p_payload);
+    expect(calls[0].user_lure_id).toBe(stale.id);
+    expect(calls[1]).not.toHaveProperty('user_lure_id');
+    expect(drafts.drafts).toEqual([]);
   });
 
   it('refus du serveur (modèle manquant) : le brouillon reste, rien n\'entre dans la boîte', async () => {

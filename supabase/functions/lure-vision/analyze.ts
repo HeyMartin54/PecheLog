@@ -87,6 +87,10 @@ function replyForRpcFailure(failure: { status: number; code: string | null; mess
   if (message.includes('draft_not_found')) return { status: 404, body: { error: 'draft_not_found' } };
   if (message.includes('ai_quota_exceeded')) return { status: 429, body: { error: 'ai_quota_exceeded' } };
   if (message.includes('ai_attempts_exceeded')) return { status: 409, body: { error: 'ai_attempts_exceeded' } };
+  // Rien à refaire (la proposition est déjà rangée) ou analyse peut-être encore en cours :
+  // rien n'a été compté, l'app relit le brouillon.
+  if (message.includes('already_analysed')) return { status: 409, body: { error: 'already_analysed' } };
+  if (message.includes('analysis_in_progress')) return { status: 409, body: { error: 'analysis_in_progress' } };
   if (
     message.includes('not_authenticated') ||
     failure.status === 401 ||

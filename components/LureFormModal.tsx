@@ -54,6 +54,12 @@ import { colors, radius, spacing, typography } from '@/lib/theme';
 // création retombe sur l'ancien formulaire (leurre privé).
 
 const SPECIES_WITHOUT_FISH = 'Site prometteur';
+/**
+ * Vérification de photos à la suite : après le passage à la photo suivante, les
+ * boutons n'agissent pas tout de suite. Un appui en trop sur « Sauvegarder » (double
+ * appui, serveur rapide) confirmerait sinon la photo suivante sans qu'elle ait été lue.
+ */
+const NEXT_PHOTO_SETTLE_MS = 700;
 const LABEL_MAX = 120;
 const NOTES_MAX = 1000;
 
@@ -108,8 +114,8 @@ export type LureFormReview = {
   notice?: string | null;
   /** Mes leurres privés auxquels ce leurre peut être associé — leur nom est conservé. */
   linkCandidates?: UserLure[];
-  /** Écarter cette photo. */
-  onReject?: () => void;
+  /** Écarter cette photo. Le formulaire reste verrouillé tant que la promesse n'est pas résolue. */
+  onReject?: () => Promise<void> | void;
 };
 
 type Props = {
@@ -227,6 +233,12 @@ export default function LureFormModal({
   const [similar, setSimilar] = useState<CatalogLure[]>([]);
   /** Vérification d'une photo : leurre privé de ma boîte à associer (null = aucun). */
   const [linkLureId, setLinkLureId] = useState<string | null>(null);
+  /** Ce pour quoi les champs AFFICHÉS ont été chargés (null = rien encore). */
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  /** Photo suivante tout juste affichée : les boutons n'agissent pas encore. */
+  const [settling, setSettling] = useState(false);
+  const settlingRef = useRef(false);
+  const settleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const initialForm = useRef<FormState>(EMPTY_FORM);
   /** Ce pour quoi le formulaire est ouvert (null = fermé) : il se réinitialise quand cela change. */
@@ -245,9 +257,14 @@ export default function LureFormModal({
   // autre photo à vérifier) : la liste des leurres et la proposition de l'IA
   // peuvent être rafraîchies en arrière-plan sans effacer ce qui est en cours de saisie.
   const reviewKey = review?.key ?? null;
+  const target = visible ? (reviewKey ?? 'form') : null;
+  // Entre le moment où une autre photo est confiée au formulaire et celui où ses
+  // champs sont chargés (un rendu plus tard), les champs affichés sont encore ceux de
+  // la photo précédente : rien ne doit pouvoir être enregistré pendant ce rendu-là.
+  const ready = target !== null && loadedFor === target;
   useEffect(() => {
-    const target = visible ? (reviewKey ?? 'form') : null;
     if (target !== null && target !== openedFor.current) {
+      const switched = openedFor.current !== null; // d'une photo à la suivante, sans fermeture
       const init = buildInitialForm(lure, initialModel, review?.prefill);
       initialForm.current = init;
       setForm(init);
@@ -261,11 +278,34 @@ export default function LureFormModal({
       prefillApplied.current = !lure && !!review?.prefill;
       // Photo suivante : on repart du haut (la photo, puis la proposition).
       scrollRef.current?.scrollTo({ y: 0, animated: false });
+
+      if (settleTimer.current) clearTimeout(settleTimer.current);
+      settleTimer.current = null;
+      settlingRef.current = switched;
+      setSettling(switched);
+      if (switched) {
+        settleTimer.current = setTimeout(() => {
+          settleTimer.current = null;
+          settlingRef.current = false;
+          setSettling(false);
+        }, NEXT_PHOTO_SETTLE_MS);
+      }
     }
     openedFor.current = target;
+    setLoadedFor(target);
     // `review.prefill` est lu à l'ouverture ; il n'est volontairement pas une dépendance.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, reviewKey, lure, initialModel, startPublishing, catalogEnabled]);
+
+  useEffect(
+    () => () => {
+      if (settleTimer.current) clearTimeout(settleTimer.current);
+    },
+    [],
+  );
+
+  /** Vrai si un appui doit être ignoré : enregistrement en cours, champs pas encore ceux de cette photo, ou photo tout juste affichée. */
+  const locked = () => saving || savingRef.current || !ready || settlingRef.current;
 
   // Photo ouverte AVANT la fin de son analyse : la proposition qui arrive remplit le
   // formulaire seulement si rien n'y a encore été saisi.
@@ -385,18 +425,20 @@ export default function LureFormModal({
   }, [wantSimilar, similarQuery]);
 
   const handleUseExisting = async (catalogLure: CatalogLure) => {
-    if (!onUseExisting || saving) return;
+    if (!onUseExisting || locked()) return;
     const confirmed = await confirmAction({
       title: t('lureForm.useExistingTitle'),
       message: t('lureForm.useExistingBody', { name: catalogLure.display_name }),
       confirmLabel: t('lureForm.useExistingConfirm'),
       cancelLabel: t('common.cancel'),
     });
-    if (!confirmed) return;
+    if (!confirmed || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       await onUseExisting(catalogLure);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -440,7 +482,7 @@ export default function LureFormModal({
   };
 
   const handleSave = async () => {
-    if (saving || savingRef.current) return;
+    if (locked()) return;
     const draft = buildDraft();
     const problem = validateLureDraft(draft, showCatalogFields);
     if (problem) {
@@ -495,7 +537,8 @@ export default function LureFormModal({
   };
 
   const handleReject = async () => {
-    if (!review?.onReject || saving) return;
+    const reject = review?.onReject;
+    if (!reject || locked()) return;
     const confirmed = await confirmAction({
       title: t('lureForm.rejectTitle'),
       message: t('lureForm.rejectBody'),
@@ -503,7 +546,17 @@ export default function LureFormModal({
       cancelLabel: t('common.cancel'),
       destructive: true,
     });
-    if (confirmed) review.onReject();
+    if (!confirmed || savingRef.current) return;
+    // Verrouillé pendant l'appel (il peut durer avec un signal faible) : ni « Annuler »,
+    // ni « Sauvegarder », ni un second rejet ne partent entre-temps.
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await reject();
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   };
 
   const handleClose = () => {
@@ -599,11 +652,11 @@ export default function LureFormModal({
           <Text style={styles.headerTitle}>
             {review ? t('lureForm.titleReview') : isCreate ? t('lureForm.titleNew') : t('lureForm.titleEdit')}
           </Text>
-          <TouchableOpacity onPress={handleSave} hitSlop={hitSlop} disabled={saving}>
+          <TouchableOpacity onPress={handleSave} hitSlop={hitSlop} disabled={saving || !ready || settling}>
             {saving ? (
               <ActivityIndicator color={colors.accent} />
             ) : (
-              <Text style={styles.saveText}>{t('detail.save')}</Text>
+              <Text style={[styles.saveText, (!ready || settling) && styles.saveTextWaiting]}>{t('detail.save')}</Text>
             )}
           </TouchableOpacity>
         </View>
@@ -1003,6 +1056,10 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '600',
     color: colors.accent,
+  },
+  // Photo suivante tout juste affichée : le bouton n'agit pas encore.
+  saveTextWaiting: {
+    opacity: 0.4,
   },
   scrollContent: {
     padding: spacing.lg,

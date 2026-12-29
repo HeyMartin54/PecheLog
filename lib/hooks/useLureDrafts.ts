@@ -53,9 +53,10 @@ const NETWORK_PAUSE_MS = 30 * 1000;
 const OFFLINE_PAUSE_MS = 60 * 1000;
 /**
  * Une demande restée sans réponse (signal faible) a pu arriver au serveur, qui
- * poursuit alors l'analyse — et la facture. On ne la redemande donc pas avant ce
- * délai (plus long que le pire temps de traitement du serveur) : on RELIT d'abord
- * le brouillon, où le serveur range son résultat.
+ * poursuit alors l'analyse — et la facture. On ne la redemande donc pas tant que
+ * le brouillon n'a pas été RELU sur le serveur APRÈS ce délai (le pire temps de
+ * traitement du serveur) : c'est là que le serveur range son résultat.
+ * (Le serveur refuse aussi de son côté : begin_lure_analysis → analysis_in_progress.)
  */
 const SERVER_ANALYSIS_MS = 100 * 1000;
 const REREAD_MS = 30 * 1000;
@@ -173,6 +174,7 @@ function refreshFromNetwork(userId: string, force: boolean): Promise<void> {
   if (!force && Date.now() - lastFetchAt < FRESH_MS) return Promise.resolve();
 
   inFlight = (async () => {
+    const startedAt = Date.now();
     if (state.userId === userId) setState({ refreshing: true });
     try {
       const seqAtStart = mutationSeq;
@@ -185,16 +187,24 @@ function refreshFromNetwork(userId: string, force: boolean): Promise<void> {
       lastFetchAt = Date.now();
       if (state.userId !== userId) return;
       if (seqAtStart !== mutationSeq) {
-        // Un brouillon a changé pendant la lecture : on garde l'état local, plus récent.
+        // Un brouillon a changé pendant la lecture : on garde l'état local, plus récent —
+        // sauf pour les brouillons dont on ATTENDAIT justement le résultat du serveur.
+        const arrived = fetched.drafts.filter((d) => awaitingServer.has(d.id) && d.ai_status !== 'none');
+        if (arrived.length > 0) {
+          setDrafts(userId, (list) => list.map((d) => arrived.find((a) => a.id === d.id) ?? d));
+        }
         setState({ available: true });
-        return;
+      } else {
+        const drafts = [...fetched.drafts].sort(byCreation);
+        setState({ drafts, loaded: true, available: true });
+        void setCachedLureDrafts(userId, drafts);
       }
-      const drafts = [...fetched.drafts].sort(byCreation);
-      setState({ drafts, loaded: true, available: true });
-      void setCachedLureDrafts(userId, drafts);
+      settleAwaited(fetched.drafts, startedAt);
     } finally {
       inFlight = null;
       if (state.userId === userId) setState({ refreshing: false });
+      // Des résultats sont encore attendus : on relira (sans cela, plus rien ne relancerait).
+      if (awaitingServer.size > 0) rereadLater(userId);
       pumpAnalysis();
     }
   })();
@@ -234,8 +244,12 @@ const inAnalysis = new Set<string>();
 /** Demandes réellement parties : ce que l'écran montre comme « analyse en cours ». */
 const sentAnalysis = new Set<string>();
 const sessionTries = new Map<string, number>();
-/** Heure (de l'appareil) d'une demande restée sans réponse, par brouillon. */
-const lostAnswerAt = new Map<string, number>();
+/**
+ * Brouillons dont une analyse est peut-être encore en cours sur le serveur :
+ * identifiant → début de la demande (heure de l'appareil). Tant qu'un brouillon y
+ * figure, on ne redemande rien pour lui.
+ */
+const awaitingServer = new Map<string, number>();
 let pausedUntil = 0;
 let consecutiveFailures = 0;
 let resumeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -245,7 +259,7 @@ function resetAnalysis(): void {
   inAnalysis.clear();
   sentAnalysis.clear();
   sessionTries.clear();
-  lostAnswerAt.clear();
+  awaitingServer.clear();
   pausedUntil = 0;
   consecutiveFailures = 0;
   if (resumeTimer) {
@@ -268,17 +282,36 @@ function rereadLater(userId: string): void {
   }, REREAD_MS);
 }
 
-/** L'analyse de ce brouillon est-elle peut-être encore en cours sur le serveur ? */
-function mayStillRunOnServer(draft: LurePhotoDraft): boolean {
-  const lost = lostAnswerAt.get(draft.id);
-  if (lost != null && Date.now() - lost < SERVER_ANALYSIS_MS) return true;
+/**
+ * L'analyse de ce brouillon est-elle peut-être encore en cours sur le serveur ?
+ * Si oui, il faudra le relire avant de redemander quoi que ce soit.
+ */
+function awaitsServerResult(draft: LurePhotoDraft): boolean {
+  if (awaitingServer.has(draft.id)) return true;
   // App relancée en pleine analyse : demande toute récente d'après le serveur, encore
   // sans résultat. (Horloge de l'appareil déréglée → l'écart est grand, on n'attend pas.)
   if (draft.ai_status === 'none' && draft.ai_attempts > 0 && draft.ai_requested_at) {
-    const age = Date.now() - Date.parse(draft.ai_requested_at);
-    if (Number.isFinite(age) && Math.abs(age) < SERVER_ANALYSIS_MS) return true;
+    const requestedAt = Date.parse(draft.ai_requested_at);
+    const age = Date.now() - requestedAt;
+    if (Number.isFinite(age) && Math.abs(age) < SERVER_ANALYSIS_MS) {
+      awaitingServer.set(draft.id, Math.min(requestedAt, Date.now()));
+      return true;
+    }
   }
   return false;
+}
+
+/**
+ * Après une relecture réussie : pour quels brouillons l'attente est-elle finie ?
+ *  • le serveur a rangé un résultat (ou le brouillon n'existe plus) ;
+ *  • ou la lecture a COMMENCÉ après le délai de traitement du serveur et ne montre
+ *    toujours rien : l'analyse n'aboutira plus, elle peut être redemandée.
+ */
+function settleAwaited(fromServer: LurePhotoDraft[], readStartedAt: number): void {
+  for (const [id, since] of [...awaitingServer]) {
+    const row = fromServer.find((d) => d.id === id);
+    if (!row || row.ai_status !== 'none' || readStartedAt - since >= SERVER_ANALYSIS_MS) awaitingServer.delete(id);
+  }
 }
 
 function pauseAnalysis(ms: number): void {
@@ -338,7 +371,7 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
 
   if (result.ok) {
     const updated = result.draft;
-    lostAnswerAt.delete(draftId);
+    awaitingServer.delete(draftId);
     consecutiveFailures = 0;
     // Une réponse correcte prouve que le service fonctionne : un arrêt décidé entre-temps est levé.
     if (pausedUntil === STOPPED) pausedUntil = 0;
@@ -397,12 +430,24 @@ async function analyzeOne(userId: string, draftId: string): Promise<void> {
       // Rien n'est parti : on attend le réseau, sans compter d'essai.
       pauseAnalysis(OFFLINE_PAUSE_MS);
       break;
+    case 'already_done':
+      // Le serveur a déjà la proposition (une réponse précédente s'est perdue) : on la relit.
+      sessionTries.set(draftId, (sessionTries.get(draftId) ?? 0) + 1);
+      awaitingServer.set(draftId, 0);
+      void refreshFromNetwork(userId, true);
+      break;
+    case 'in_progress':
+      // Le serveur dit qu'une analyse de cette photo court peut-être encore : on attend son résultat.
+      sessionTries.set(draftId, (sessionTries.get(draftId) ?? 0) + 1);
+      awaitingServer.set(draftId, Date.now());
+      rereadLater(userId);
+      break;
     default:
       // Demande partie, pas de réponse à temps : l'analyse a pu aboutir — ou se
-      // poursuit — côté serveur. On ne la redemande pas tout de suite (elle serait
-      // payée deux fois) : on relira d'abord le brouillon.
+      // poursuit — côté serveur. On ne la redemande pas (elle serait payée deux
+      // fois) tant que le brouillon n'a pas été relu après le délai du serveur.
       sessionTries.set(draftId, (sessionTries.get(draftId) ?? 0) + 1);
-      lostAnswerAt.set(draftId, startedAt);
+      awaitingServer.set(draftId, startedAt);
       pauseAnalysis(NETWORK_PAUSE_MS);
       rereadLater(userId);
       break;
@@ -417,15 +462,13 @@ function pumpAnalysis(): void {
 
   while (inAnalysis.size < ANALYSIS_CONCURRENCY) {
     const waiting = state.drafts.filter((d) => needsAnalysis(d) && !inAnalysis.has(d.id));
-    const ready = waiting.filter((d) => !mayStillRunOnServer(d));
+    const ready = waiting.filter((d) => !awaitsServerResult(d));
+    // Des demandes sont peut-être encore en cours sur le serveur : on relira avant d'y revenir.
+    if (waiting.length > ready.length) rereadLater(userId);
     // Les photos jamais analysées d'abord ; celles dont un essai a échoué ensuite :
     // une photo difficile ne retarde pas tout le lot, et son nouvel essai vient plus tard.
     const next = ready.find((d) => d.ai_status === 'none') ?? ready[0];
-    if (!next) {
-      // Il ne reste que des demandes peut-être encore en cours sur le serveur : on relira.
-      if (waiting.length > 0) rereadLater(userId);
-      return;
-    }
+    if (!next) return;
     void analyzeOne(userId, next.id).then(pumpAnalysis, pumpAnalysis);
   }
 }
@@ -450,6 +493,12 @@ function resumeAnalysis(draftId?: string): void {
   const userId = state.userId;
   if (!userId || sessionUser !== userId) return;
   if (draftId && !inAnalysis.has(draftId)) {
+    const draft = state.drafts.find((d) => d.id === draftId);
+    if (draft && awaitsServerResult(draft)) {
+      // Une analyse de cette photo court peut-être encore : on relit, on ne la paie pas deux fois.
+      void refreshFromNetwork(userId, true);
+      return;
+    }
     // Demande explicite pour une photo : au-delà des essais automatiques (le serveur plafonne).
     void analyzeOne(userId, draftId).then(pumpAnalysis, pumpAnalysis);
     return;
@@ -477,7 +526,9 @@ async function publishDraft(
   options: { linkLureId?: string | null },
 ): Promise<LureOutcome> {
   const outcome = await publishLurePhotoDraft(userId, hasSession, draft, lureDraft, options);
-  if (outcome.ok || outcome.reason === 'not_found') {
+  // « draft_gone » : déjà publiée ou écartée ailleurs — elle n'a plus sa place ici.
+  // (« not_found » concerne le leurre à relier : la photo, elle, reste à vérifier.)
+  if (outcome.ok || outcome.reason === 'draft_gone') {
     setDrafts(userId, (list) => list.filter((d) => d.id !== draft.id));
   }
   return outcome;

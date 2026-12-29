@@ -478,15 +478,20 @@ describe('boîte à leurres : photo', () => {
     expect((await getCachedLures(USER))[0].photo_url).toBe(box.lures[0].photo_url);
   });
 
-  it('photo impossible à préparer : le fichier choisi est envoyé tel quel (comme avant), le leurre a sa photo', async () => {
+  it('RÈGLE : photo impossible à préparer → RIEN n\'est envoyé (le fichier d\'origine porte la position GPS) ; l\'utilisateur est prévenu', async () => {
+    const warned: string[] = [];
+    setLurePhotoFailureHandler((l) => warned.push(l.name));
     manipulator.__failOn(PHOTO);
     await open();
 
     await create({ name: 'Cuillère maison', localPhotoUri: PHOTO });
     await flush();
 
-    expect(upload.mock.calls[0][0]).toBe(PHOTO);
-    expect(String(box.lures[0].photo_url)).toContain(`/lure-media/lures/${USER}/`);
+    expect(upload).not.toHaveBeenCalled();
+    expect(warned).toEqual(['Cuillère maison']);
+    // Le leurre, lui, est bien créé — sans photo
+    expect(box.lures[0]).toMatchObject({ name: 'Cuillère maison', photo_url: null });
+    expect(serverLures()[0].photo_url).toBeNull();
   });
 
   it('hors-ligne : rien n\'est tenté, le leurre reste utilisable sans photo et l\'utilisateur est prévenu', async () => {

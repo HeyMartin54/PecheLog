@@ -129,7 +129,12 @@ export async function addPhotosToLureIntake(
         createdAt: new Date().toISOString(),
         attempts: 0,
       };
-      await store.update((items) => [...items, item]);
+      // La photo n'est « ajoutée » que si elle est bien inscrite dans la file : sinon
+      // elle ne partirait jamais, alors qu'on l'aurait annoncée.
+      if (!(await store.tryUpdate((items) => [...items, item]))) {
+        await deleteLocalMedia(stored.uri);
+        throw new Error('inscription dans la file impossible');
+      }
       added += 1;
       // Les fichiers intermédiaires ne servent plus (la copie est ailleurs).
       if (stored.uri !== prepared.uri) await discardTemp(prepared.uri);
@@ -258,10 +263,16 @@ function scheduleRetry(userId: string): void {
 
 async function runOnce(userId: string): Promise<IntakeRun> {
   let sent = 0;
+  // Chaque photo est traitée UNE fois par passage. Si la file ne peut pas être
+  // réécrite (stockage plein), la photo y reste : sans cette garde, le passage la
+  // renverrait au serveur en boucle, sans pause.
+  const seen = new Set<string>();
   for (;;) {
     const waiting = (await getLureIntake(userId)).filter((item) => !item.error);
-    const item = waiting[0];
-    if (!item) return { sent, left: 0, stopped: null };
+    if (waiting.length === 0) return { sent, left: 0, stopped: null };
+    const item = waiting.find((candidate) => !seen.has(candidate.id));
+    if (!item) return { sent, left: waiting.length, stopped: null }; // on y reviendra plus tard
+    seen.add(item.id);
     if (!(await mayReachNetwork())) return { sent, left: waiting.length, stopped: 'offline' };
 
     const outcome = await sendOne(item);

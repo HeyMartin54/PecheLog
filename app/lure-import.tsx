@@ -4,9 +4,8 @@ import { useRouter } from 'expo-router';
 import { useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  FlatList,
   Image,
-  RefreshControl,
-  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -102,6 +101,9 @@ export default function LureImportScreen() {
   const [selected, setSelected] = useState<LurePhotoDraft | null>(null);
   // Sa version à jour : la proposition de l'IA peut arriver pendant que le formulaire est ouvert.
   const current = selected ? (drafts.drafts.find((d) => d.id === selected.id) ?? selected) : null;
+  // Ce que le formulaire montre EN CE MOMENT (lu après une attente : il a pu changer).
+  const shownId = useRef<string | null>(null);
+  shownId.current = selected?.id ?? null;
   // Un seul ajout à la fois (deux appuis rapprochés ouvriraient deux sélecteurs).
   const adding = useRef(false);
 
@@ -167,6 +169,9 @@ export default function LureImportScreen() {
   // ── Vérifier une photo ────────────────────────────────────────────────────
   /** Après un enregistrement ou un rejet : la photo suivante s'ouvre, sinon le formulaire se ferme. */
   const advance = (fromId: string) => {
+    // Seulement si le formulaire montre encore cette photo : entre-temps il a pu être
+    // fermé, ou rouvert sur une autre — on ne le déplace pas sous les doigts.
+    if (shownId.current !== fromId) return;
     const list = drafts.drafts;
     const index = list.findIndex((d) => d.id === fromId);
     const next = index >= 0 ? (list[index + 1] ?? list[index - 1] ?? null) : null;
@@ -176,8 +181,9 @@ export default function LureImportScreen() {
   const finish = (draft: LurePhotoDraft, outcome: LureOutcome): boolean => {
     const notice = lureOutcomeNotice(outcome, t);
     if (notice) notify(notice.title, notice.body);
-    // « Introuvable » : la photo a déjà été traitée ailleurs — elle n'est plus à vérifier.
-    if (!outcome.ok && outcome.reason !== 'not_found') return false;
+    // « draft_gone » : la photo a déjà été traitée ailleurs — elle n'est plus à vérifier.
+    // Tout autre refus laisse le formulaire ouvert, avec ce qui y a été saisi.
+    if (!outcome.ok && outcome.reason !== 'draft_gone') return false;
     advance(draft.id);
     return true;
   };
@@ -212,7 +218,7 @@ export default function LureImportScreen() {
         notice: reviewNotice(stageOf(current, drafts), current, t),
         // Mes leurres pas encore reliés au catalogue : cette photo est peut-être celle de l'un d'eux.
         linkCandidates: box.lures.filter((l) => !l.catalog_lure_id),
-        onReject: () => void handleReject(),
+        onReject: handleReject,
       }
     : undefined;
 
@@ -230,7 +236,11 @@ export default function LureImportScreen() {
     const uri = resolveMediaUri(item.uri);
     return (
       <View key={item.id} style={styles.row}>
-        {uri ? <Image source={{ uri }} style={styles.thumb} resizeMode="cover" /> : <View style={styles.thumb} />}
+        {uri ? (
+          <Image source={{ uri }} style={styles.thumb} resizeMode="cover" resizeMethod="resize" />
+        ) : (
+          <View style={styles.thumb} />
+        )}
         <View style={styles.rowInfo}>
           <Text style={[styles.rowTitle, !!item.error && styles.rowTitleError]} numberOfLines={2}>
             {item.error ? t(`lureImport.err.${item.error}`) : t('lureImport.waiting')}
@@ -315,7 +325,12 @@ export default function LureImportScreen() {
         activeOpacity={0.8}
         accessibilityRole="button"
       >
-        <Image source={{ uri: publicLureMediaUrl(draft.storage_path) }} style={styles.thumb} resizeMode="cover" />
+        <Image
+          source={{ uri: publicLureMediaUrl(draft.storage_path) }}
+          style={styles.thumb}
+          resizeMode="cover"
+          resizeMethod="resize"
+        />
         <View style={styles.rowInfo}>
           <Text style={[styles.rowTitle, stage !== 'proposal' && styles.rowTitleMuted]} numberOfLines={1}>
             {title}
@@ -392,83 +407,90 @@ export default function LureImportScreen() {
         <View style={styles.headerSpacer} />
       </View>
 
-      <ScrollView
+      {/* Une liste « virtualisée » : un lot peut compter des centaines de photos. */}
+      <FlatList
+        data={drafts.drafts}
+        keyExtractor={(draft) => draft.id}
+        renderItem={({ item }) => <View style={styles.listItem}>{renderDraft(item)}</View>}
         contentContainerStyle={[styles.content, { paddingBottom: spacing.xl + insets.bottom }]}
         showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl refreshing={pulling} onRefresh={() => void pullToRefresh()} tintColor={colors.accent} />
-        }
-      >
-        <Text style={styles.intro}>{t('lureImport.intro')}</Text>
-        <Text style={styles.intro}>{t('lureImport.sharedNote')}</Text>
+        initialNumToRender={12}
+        refreshing={pulling}
+        onRefresh={() => void pullToRefresh()}
+        ListHeaderComponent={
+          <View style={styles.listHeader}>
+            <Text style={styles.intro}>{t('lureImport.intro')}</Text>
+            <Text style={styles.intro}>{t('lureImport.sharedNote')}</Text>
 
-        <View style={styles.buttons}>
-          <TouchableOpacity
-            style={[styles.primaryBtn, !!progress && styles.btnDisabled]}
-            onPress={() => void pickFromLibrary()}
-            activeOpacity={0.8}
-            disabled={!!progress || !drafts.canImport}
-            accessibilityRole="button"
-          >
-            <Text style={styles.primaryBtnText}>🖼  {t('lureImport.pick')}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.secondaryBtn, !!progress && styles.btnDisabled]}
-            onPress={() => void takePhoto()}
-            activeOpacity={0.8}
-            disabled={!!progress || !drafts.canImport}
-            accessibilityRole="button"
-          >
-            <Text style={styles.secondaryBtnText}>📷  {t('lureImport.camera')}</Text>
-          </TouchableOpacity>
-        </View>
-
-        {!!progress && (
-          <View style={styles.progressRow}>
-            <ActivityIndicator size="small" color={colors.accent} />
-            <Text style={styles.progressText}>
-              {t('lureImport.preparing', { done: progress.done, total: progress.total })}
-            </Text>
-          </View>
-        )}
-
-        {banners.map((banner) => (
-          <View key={banner.key} style={styles.banner}>
-            <Text style={styles.bannerText}>{banner.text}</Text>
-            {!!banner.action && (
-              <TouchableOpacity onPress={banner.action.onPress} hitSlop={HIT_SLOP}>
-                <Text style={styles.actionText}>{banner.action.label}</Text>
+            <View style={styles.buttons}>
+              <TouchableOpacity
+                style={[styles.primaryBtn, !!progress && styles.btnDisabled]}
+                onPress={() => void pickFromLibrary()}
+                activeOpacity={0.8}
+                disabled={!!progress || !drafts.canImport}
+                accessibilityRole="button"
+              >
+                <Text style={styles.primaryBtnText}>🖼  {t('lureImport.pick')}</Text>
               </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.secondaryBtn, !!progress && styles.btnDisabled]}
+                onPress={() => void takePhoto()}
+                activeOpacity={0.8}
+                disabled={!!progress || !drafts.canImport}
+                accessibilityRole="button"
+              >
+                <Text style={styles.secondaryBtnText}>📷  {t('lureImport.camera')}</Text>
+              </TouchableOpacity>
+            </View>
+
+            {!!progress && (
+              <View style={styles.progressRow}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text style={styles.progressText}>
+                  {t('lureImport.preparing', { done: progress.done, total: progress.total })}
+                </Text>
+              </View>
+            )}
+
+            {banners.map((banner) => (
+              <View key={banner.key} style={styles.banner}>
+                <Text style={styles.bannerText}>{banner.text}</Text>
+                {!!banner.action && (
+                  <TouchableOpacity onPress={banner.action.onPress} hitSlop={HIT_SLOP}>
+                    <Text style={styles.actionText}>{banner.action.label}</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            ))}
+
+            {drafts.intake.length > 0 && (
+              <>
+                <Text style={styles.sectionTitle}>
+                  {t('lureImport.sectionSending', { count: drafts.intake.length })}
+                </Text>
+                {drafts.intake.map(renderIntake)}
+              </>
+            )}
+
+            {drafts.drafts.length > 0 && (
+              <>
+                <Text style={styles.sectionTitle}>
+                  {t('lureImport.sectionReview', { count: drafts.drafts.length })}
+                </Text>
+                <Text style={styles.sectionHint}>{t('lureImport.reviewHint')}</Text>
+              </>
             )}
           </View>
-        ))}
-
-        {drafts.intake.length > 0 && (
-          <>
-            <Text style={styles.sectionTitle}>
-              {t('lureImport.sectionSending', { count: drafts.intake.length })}
-            </Text>
-            {drafts.intake.map(renderIntake)}
-          </>
-        )}
-
-        {drafts.drafts.length > 0 && (
-          <>
-            <Text style={styles.sectionTitle}>
-              {t('lureImport.sectionReview', { count: drafts.drafts.length })}
-            </Text>
-            <Text style={styles.sectionHint}>{t('lureImport.reviewHint')}</Text>
-            {drafts.drafts.map(renderDraft)}
-          </>
-        )}
-
-        {nothingYet && !drafts.loading && !progress && (
-          <View style={styles.emptyState}>
-            <Text style={styles.emptyIcon}>🪝</Text>
-            <Text style={styles.emptyText}>{t('lureImport.empty')}</Text>
-          </View>
-        )}
-      </ScrollView>
+        }
+        ListEmptyComponent={
+          nothingYet && !drafts.loading && !progress ? (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyIcon}>🪝</Text>
+              <Text style={styles.emptyText}>{t('lureImport.empty')}</Text>
+            </View>
+          ) : null
+        }
+      />
 
       <LureFormModal
         visible={!!selected}
@@ -531,7 +553,12 @@ const styles = StyleSheet.create({
   },
   content: {
     padding: spacing.lg,
+  },
+  listHeader: {
     gap: spacing.md,
+  },
+  listItem: {
+    marginTop: spacing.md,
   },
   intro: {
     ...typography.bodySmall,

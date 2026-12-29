@@ -15,7 +15,7 @@
 --   6. reject_lure_draft()       → écarte une photo
 --   7. publish_lure_from_draft() → publie le leurre d'un brouillon (par publish_lure) et fait de
 --                                  sa photo une photo de référence, en une seule transaction
---   8. reprise des photos déjà présentes (fiches et boîtes créées en Phase 1)
+--   8. reprise des photos de référence des fiches créées en Phase 1
 --
 -- Ce que le script NE touche PAS : catches, trips, catch_media, lure_catalog, user_lures,
 -- ni publish_lure() (inchangée : publish_lure_from_draft l'appelle).
@@ -143,9 +143,12 @@ begin
     raise exception 'invalid_photo_path';
   end if;
 
-  -- Déjà enregistrée (envoi rejoué) : on rend la ligne telle qu'elle est.
+  -- Déjà enregistrée (envoi rejoué) : on rend la ligne telle qu'elle est — si elle est à moi.
   select * into v_row from public.lure_images i where i.storage_path = v_path;
   if found then
+    if v_row.user_id is distinct from v_uid then
+      raise exception 'invalid_photo_path';
+    end if;
     return to_jsonb(v_row);
   end if;
 
@@ -170,7 +173,10 @@ begin
   returning * into v_row;
   if not found then
     -- Deux appels au même instant : on prend la ligne gagnante.
-    select * into v_row from public.lure_images i where i.storage_path = v_path;
+    select * into v_row from public.lure_images i where i.storage_path = v_path and i.user_id = v_uid;
+    if not found then
+      raise exception 'invalid_photo_path';
+    end if;
   end if;
 
   return to_jsonb(v_row);
@@ -186,6 +192,12 @@ grant execute on function public.create_lure_draft(text) to authenticated, servi
 -- et rend le chemin du fichier : la fonction serveur n'analyse donc jamais une
 -- adresse fournie par l'app.
 --
+-- Une analyse n'est jamais payée deux fois pour rien :
+--   • la photo a déjà sa proposition                      → already_analysed ;
+--   • une analyse demandée il y a moins de 100 secondes n'a pas encore rendu son
+--     résultat (réponse perdue en route, app relancée)     → analysis_in_progress.
+-- Dans les deux cas rien n'est compté : l'app relit le brouillon.
+--
 -- Trois plafonds (les administrateurs sont dispensés des deux derniers) :
 --   • 5 analyses par photo ;
 --   • 150 analyses par utilisateur et par jour ;
@@ -193,7 +205,8 @@ grant execute on function public.create_lure_draft(text) to authenticated, servi
 --     ouverte : sans ce plafond, des comptes créés en nombre feraient monter la facture.
 --
 -- Retour  : { image_id, storage_path, attempts, remaining_today }
--- Erreurs : not_authenticated, draft_not_found, ai_attempts_exceeded, ai_quota_exceeded
+-- Erreurs : not_authenticated, draft_not_found, already_analysed, analysis_in_progress,
+--           ai_attempts_exceeded, ai_quota_exceeded
 
 create or replace function public.begin_lure_analysis(p_image_id uuid)
 returns jsonb
@@ -205,6 +218,7 @@ declare
   c_daily_limit  constant int := 150;   -- analyses par utilisateur et par jour (UTC)
   c_global_limit constant int := 2000;  -- analyses par jour, tous utilisateurs confondus
   c_max_attempts constant int := 5;     -- analyses d'une même photo
+  c_running      constant interval := interval '100 seconds';  -- durée maximale d'une analyse côté serveur
   v_uid   uuid := auth.uid();
   v_today date := (now() at time zone 'utc')::date;
   v_row   public.lure_images%rowtype;
@@ -223,11 +237,22 @@ begin
   if not found then
     raise exception 'draft_not_found';
   end if;
+  if v_row.ai_status = 'done' then
+    raise exception 'already_analysed';
+  end if;
+  if v_row.ai_status = 'none' and v_row.ai_attempts > 0
+     and v_row.ai_requested_at is not null and v_row.ai_requested_at > now() - c_running then
+    raise exception 'analysis_in_progress';
+  end if;
   if v_row.ai_attempts >= c_max_attempts then
     raise exception 'ai_attempts_exceeded';
   end if;
 
   v_admin := public.is_admin();
+
+  -- Les réservations du jour passent une à une : le plafond global est exact, même
+  -- quand plusieurs comptes réservent au même instant. (Verrou rendu en fin de transaction.)
+  perform pg_advisory_xact_lock(hashtext('public.lure_ai_usage'), (v_today - date '2000-01-01'));
 
   insert into public.lure_ai_usage as u (user_id, day, calls)
   values (v_uid, v_today, 1)
@@ -247,8 +272,11 @@ begin
     end if;
   end if;
 
+  -- Pendant l'analyse, l'état est 'none' avec une demande récente : c'est ce qui permet de
+  -- reconnaître une analyse en cours, y compris quand on réessaie après un échec.
   update public.lure_images i
-     set ai_attempts     = i.ai_attempts + 1,
+     set ai_status       = 'none',
+         ai_attempts     = i.ai_attempts + 1,
          ai_requested_at = now(),
          updated_at      = now()
    where i.id = v_row.id
@@ -477,22 +505,20 @@ revoke all on function public.publish_lure_from_draft(uuid, jsonb) from public, 
 grant execute on function public.publish_lure_from_draft(uuid, jsonb) to authenticated, service_role;
 
 -- ─── 8. Reprise des photos déjà présentes (Phase 1) ───────────────────────────
--- Photo de référence d'une fiche, puis photo personnelle d'un leurre lié à une
--- fiche : chacune devient une photo de référence. Sans effet si elle y est déjà.
+-- La photo de référence d'une fiche devient une ligne « reference ». Sans effet si
+-- elle y est déjà. L'auteur est lu dans le chemin du fichier (lures/<auteur>/…).
+--
+-- La photo PERSONNELLE d'un leurre de ma boîte (user_lures.photo_url) n'est PAS
+-- reprise : elle est privée (« ma photo ») tant que son auteur ne l'a pas publiée,
+-- et ce champ est un texte libre que l'app peut écrire.
 
 insert into public.lure_images (user_id, lure_id, status, storage_path)
-select c.created_by, c.id, 'reference', c.photo_path
+select p.id, c.id, 'reference', c.photo_path
 from public.lure_catalog c
+left join public.profiles p
+  on p.id::text = substring(c.photo_path from '^lures/([0-9a-f-]{36})/')
 where c.photo_path ~ '^lures/[0-9a-f-]{36}/[A-Za-z0-9._-]{1,80}$'
   and c.status = 'active'
-on conflict (storage_path) do nothing;
-
-insert into public.lure_images (user_id, lure_id, status, storage_path)
-select ul.user_id, ul.catalog_lure_id, 'reference',
-       substring(ul.photo_url from '/lure-media/(lures/[0-9a-f-]{36}/[A-Za-z0-9._-]{1,80})$')
-from public.user_lures ul
-where ul.catalog_lure_id is not null
-  and ul.photo_url ~ '/storage/v1/object/public/lure-media/lures/[0-9a-f-]{36}/[A-Za-z0-9._-]{1,80}$'
 on conflict (storage_path) do nothing;
 
 -- ─── 9. Fin ───────────────────────────────────────────────────────────────────

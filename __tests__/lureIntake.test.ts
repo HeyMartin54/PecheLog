@@ -206,6 +206,55 @@ describe('import de photos : ajout à la file', () => {
   });
 });
 
+describe('import de photos : le stockage de l\'appareil ne répond pas', () => {
+  const QUEUE_KEY = '@pechelog_lure_intake_v1';
+  // Le stockage de test est déjà une doublure : on remplace son comportement, puis on le rend.
+  const setItem = AsyncStorage.setItem as unknown as jest.Mock;
+  const removeItem = AsyncStorage.removeItem as unknown as jest.Mock;
+  const realSet = setItem.getMockImplementation() as (key: string, value: string) => Promise<void>;
+  const realRemove = removeItem.getMockImplementation() as (key: string) => Promise<void>;
+
+  afterEach(() => {
+    setItem.mockImplementation(realSet);
+    removeItem.mockImplementation(realRemove);
+  });
+
+  /** Les écritures de la file échouent (stockage plein) ; le reste du stockage fonctionne. */
+  function breakQueueWrites() {
+    setItem.mockImplementation((key: string, value: string) =>
+      key === QUEUE_KEY ? Promise.reject(new Error('stockage plein')) : realSet(key, value),
+    );
+    removeItem.mockImplementation((key: string) =>
+      key === QUEUE_KEY ? Promise.reject(new Error('stockage plein')) : realRemove(key),
+    );
+  }
+
+  it('RÈGLE : une photo qui n\'a pas pu être inscrite dans la file n\'est pas annoncée comme ajoutée', async () => {
+    fs.__addFile(photo(1));
+    fs.__addFile(`${photo(1)}.prepared.jpg`);
+    breakQueueWrites();
+
+    const result = await addPhotosToLureIntake(USER, [{ uri: photo(1), width: 3000, height: 4000 }]);
+
+    expect(result).toEqual({ added: 0, failed: 1 });
+    expect(await getLureIntake(USER)).toEqual([]);
+  });
+
+  it('régression à éviter : si la file ne peut plus être réécrite, la photo n\'est pas renvoyée en boucle', async () => {
+    installDrafts();
+    await pick(2);
+    expect(await getLureIntake(USER)).toHaveLength(2);
+    breakQueueWrites(); // les photos envoyées ne pourront pas être retirées de la file
+
+    const run = await processLureIntake(USER);
+
+    // Un envoi par photo dans ce passage, pas davantage ; on y reviendra plus tard
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(run).toMatchObject({ sent: 2, left: 2 });
+    expect(server.rows('lure_images')).toHaveLength(2); // rejouable : pas de doublon côté serveur
+  });
+});
+
 describe('import de photos : envoi', () => {
   it('chaque photo part dans MON dossier du bucket public des leurres, puis devient un brouillon', async () => {
     installDrafts();
