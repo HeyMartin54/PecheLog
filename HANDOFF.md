@@ -110,8 +110,11 @@ couverts par un test avant l'application :
    2026** (état tenu à jour dans `CLAUDE.md`, « 🛠 Appliquer un changement sur Supabase ») ;
 2. la clé d'API de l'IA, créée par l'utilisateur et saisie par lui dans Supabase (Edge Functions › Secrets, nom
    `ANTHROPIC_API_KEY`). Sans elle l'import fonctionne, sans proposition ;
-3. une **nouvelle compilation** de l'APK (nouveau module natif `expo-image-manipulator`) — avec l'accord de l'utilisateur ;
+3. une **nouvelle compilation** de l'APK (nouveau module natif `expo-image-manipulator`) — **faite le 30 décembre
+   2026** : build `c7c14fa3` du commit `4fddb37` (voir « Compiler l'APK Android (EAS) ») ;
 4. Réglages › Mes leurres › « Ajouter par photos » — pour ses photos de groupe : « Photos de plusieurs leurres ».
+   À relever pendant l'essai : la durée de « Recherche des leurres… », si les cadres tombent bien sur les leurres
+   et si les appuis agissent au bon endroit, la tenue avec une photo de pleine définition.
 
 **Limites connues**
 - Une photo écartée reste dans le bucket (aucune suppression depuis l'app) ; elle n'est plus listée nulle part.
@@ -475,8 +478,16 @@ s'installe **par-dessus** l'app existante, données locales conservées.
 - Compilation du commit `5aa4162` (23 décembre, branche réunie après la seconde fusion, accord de l'utilisateur) :
   build `f4a2708a-b908-49b0-bc7b-e5eae82e6f12`, réussi en 13 minutes
   (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/f4a2708a-b908-49b0-bc7b-e5eae82e6f12).
-  **C'est l'APK de référence** : refonte hors-ligne complète (corrections de la troisième revue comprises),
-  catalogue commun de leurres (Phase 1), photos de prises par adresses signées. Le fichier APK expire le 6 janvier 2027.
+  Refonte hors-ligne complète (corrections de la troisième revue comprises), catalogue commun de leurres
+  (Phase 1), photos de prises par adresses signées. Le fichier APK expire le 6 janvier 2027.
+- Compilation du commit `4fddb37` (30 décembre 2026, 03 h 25 UTC, branche `claude/youthful-lovelace-nv8sy5`, accord
+  de l'utilisateur) : build `c7c14fa3-471c-46c9-829d-12c74c7d90fe`, réussi en 13 minutes et demie
+  (https://expo.dev/accounts/nitram54/projects/PecheLog/builds/c7c14fa3-471c-46c9-829d-12c74c7d90fe).
+  **C'est l'APK de référence** : tout ce qui précède, plus les « Leurres par photo » (Phase 2) — import en lot,
+  découpe d'une photo de plusieurs leurres, vérification des propositions. Premier APK avec le module natif
+  `expo-image-manipulator`. Même clé de signature : il s'installe par-dessus l'app existante.
+  Le fichier APK expire le 13 janvier 2027. Vérifié ici : l'état « terminé » rapporté par Expo ; le fichier
+  lui-même n'a pas pu être téléchargé depuis cette session (hôte `expo.dev` non ouvert sur l'environnement).
 - Le même jeton Expo est aussi enregistré sur l'environnement cloud « PecheLog » (celui de la branche réunie).
 - Pas d'autre compilation depuis `claude/affectionate-curie-utsmwc` (branche figée à `3ae91be`) : le prochain
   build part de la branche réunie, qui contient maintenant les correctifs de la troisième revue.
